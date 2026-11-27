@@ -36,6 +36,8 @@ that trade-off is revisited explicitly.
 - Local fork already has Windows-specific work in
   [WINDOWS.md](WINDOWS.md): copy kernels, recorded rollback, flag waits,
   fast sampling, fused HC down, hot-first upload, and 128 n-gram readers.
+- Every reviewed or compared repository, with its URL and review record:
+  [REVIEW-SOURCES.md](REVIEW-SOURCES.md).
 
 If the review clone is gone:
 
@@ -3143,7 +3145,7 @@ and a per-row logit hash, identical between `--spec 0` and the speculative
 path; lossy knobs are off by default, warn once at startup, and are printed as
 LOSSY by the bench.
 
-### [ ] int8 KV rows for the 12 full-attention layers
+### [-] int8 KV rows for the 12 full-attention layers
 
 Basalt stores K/V as int8 with one fp16 scale per 64 values and dequantizes at
 gather, so the attention kernels are untouched
@@ -3154,6 +3156,32 @@ way. Halving the per-token KV read is the largest decode lever left on a
 bandwidth-starved APU, and it grows with depth (tg128 is 51.6 at d8K and 27.4
 at d256K). Acceptance: identical greedy tokens on the haiku and 1,951-token
 prompts plus the logit hash, and a tg128 sweep at d0/8K/32K/131K.
+
+Implemented and measured 2026-11-25 (UD-Q4_K_XL + shared MTP, MTP bench,
+`-p 2048 -n 128 -r 2`, one engine at a time, before = HEAD `4cd67d3c`):
+
+| depth | F16 KV | int8 KV | delta |
+| --- | ---: | ---: | ---: |
+| 0 | 58.78 ± 1.04 | 55.40 ± 0.46 | −5.8 % |
+| 8,192 | 64.85 ± 0.93 | 56.66 ± 0.82 | −12.6 %* |
+| 32,768 | 99.20 ± 2.12 | 99.14 ± 1.95 | flat |
+| 131,072 | 94.93 ± 1.83 | 94.58 ± 1.73 | flat |
+
+*Both d8K runs ended their turn early (48 vs 28 of 128 tokens), so the two
+cells are not the same workload.
+
+Quality (teacher-forced `--logit-eval`, 1,360 positions, schedules `1:p8`):
+perplexity 12.4351 → 12.4193 on the decode schedule and 11.8957 → 11.8101 on
+p8; mean |Δ target log-prob| 0.111 / 0.092 nats, max 1.35 / 1.24; top-1 moved
+on 73 / 58 positions. Neutral in aggregate but not bit-identical, and the
+per-bucket error is flat (0.26 nats at 0-50, ~0.10 beyond), which is per-token
+quantization noise rather than a positional bug.
+
+Verdict: reverted. The halved KV read is not on the critical path at any
+measured depth — decode is already limited by the weight stream and the
+attention split/merge latency, so the extra unpack (uint2 plus a scale per 8
+values) only adds instructions, which is why d0 loses 6 %. Recorded so the
+format is not written a third time without a new reason.
 
 ### [ ] Shape-fixed sum order, then batched decode windows
 
@@ -3357,13 +3385,18 @@ host counters where those numbers come from (acceptance per chain position in
 `engine.cpp`, experts touched per layer) price most of it from an ordinary run
 on this box.
 
-### [ ] Bounded window on the draft attention
+### [-] Bounded window on the draft attention (implemented 2026-11-23, no win)
 
 strata's `docs/STRIX_HALO.md` lists `--mtp-window`: cap the drafter's own
 attention to recent KV rows, target attention untouched, so output stays exact.
-There is no draft-KV window anywhere in `qwen38_flash_next`. Their own estimate
-is small (~3.5 % at 64 K, since it is one read of ~13) and cheap; it grows with
-depth.
+Implemented as the opt-in `--mtp-window N` (default 0 = full draft context) in
+`qwen38_flash_next`: `AttentionKernel` keeps blocks with `b * ratio >= kv_start`
+where `kv_start = n_kv - window`; the mask-walk compacts only qualifying blocks.
+A/B on this host (UD-Q4_K_XL + shared MTP, tg128, temp 0, 2 reps):
+  depth 0: 59.92 (window 2048) vs 55.00 (baseline) — baseline variance ±6.09,
+  not a reliable win; depth 16384: 96.13 vs 97.12 (flat, within noise).
+Attention is not the bottleneck at 16 K (the Q2_K head proxy already covers the
+dominant read), so the flag stays opt-in and the default remains full context.
 
 ### [-] Already ours, or not porting
 
@@ -3398,6 +3431,8 @@ here instead of being copied.
 2. The 2-bit proxy screen above, gated on the head-pass measurement.
 3. Shape-fixed sum order, then batched decode windows.
 4. The draft-KV window.
+
+Superseded by the open port ledger at the end of this file (2026-11-27).
 
 ## Sweep of upstream, strata and basalt (2026-11-21, Windows)
 
@@ -3434,5 +3469,127 @@ Upstream `f6346864..origin/main` (36 commits), strata `3142b66b9..6e38f588`
   head screen; the port to our head stays ours to write.
 
 Open list unchanged.
+
+Open list 2026-11-25: int8 KV rows are a measured no-win (above), the head
+proxy landed 2026-11-22 and the draft-KV window is a measured no-win
+(2026-11-23), so shape-fixed sum order and batched decode windows are the only
+open port.
+
+## Sweep 2026-11-26 (upstream `f6346864..cead7b61`, 60+ commits)
+
+The 11-21 sweep stopped before this window, so it had never been triaged.
+`origin/main` is `cead7b61`; the review clone fetched to it.
+
+### [x] `3a6897bb` #1369 - advance a deferred token before a multi-token step
+
+`StepDecode` enters `StepMultiTokenDecode` without checking `advance_pending`,
+and `TextRunnerPool::Request::DecodeStep` rejects a pending selection. A
+batched plain advance (a decode batch whose plan exceeds the multi-token
+width, or `batched_multi_token_decode` off) can defer a published token for a
+snapshot capture and leave the request pending; when it later decodes alone
+the request fails with `text runner cannot decode a step with a pending
+token`. Ported as `AdvancePending` plus a guard at the top of
+`StepMultiTokenDecode` (one choke point, so the batch entry points are covered
+too), 18 lines in `text_generation_scheduler.cpp`, with
+`TestDeferredAdvanceResumesMultiTokenDecode` in the scheduler test: it fails
+without the guard with that exact message and passes with it.
+
+Latent here rather than live: `MaximumDecodeBatchWidth()` is derived from the
+context (`clamp(max_context / rows_per_session, 1, 8)`), so with MTP on and any
+real context both capability flags are set and the combination the test builds
+cannot occur. Kept because the scheduler accepts it by API and the failure is a
+hard request error.
+
+### [x] `0ec80e5a` #1321 part 1 - wave32 MoE: measured regression, reverted
+
+Porting `moe_wave32.hip.cpp` into this tree (its `moe_wave64.hip.cpp` parent
+was byte-identical to ours) plus the split group list took an A/B on identical
+prompts, same binary path, `bench -p 1024,2048,8192 -n 0 -r 2 --temperature 0`:
+
+| Prefill | wave64 (baseline) | wave32 | Delta |
+| ------- | ----------------- | ------ | ----- |
+| pp1024  | 1,454.28 tok/s    | 1,424.50 tok/s | -2.0 % |
+| pp2048  | 1,626.91 tok/s    | 1,596.25 tok/s | -1.9 % |
+| pp8192  | 1,674.72 tok/s    | 1,667.22 tok/s | -0.4 % |
+
+Halving the wave halves the rows one weight-row read covers, so on gfx1151 the
+single-request gate/up pass issues twice as many blocks for the same work. It
+only pays upstream alongside the rest of #1321 (packed-K16 WMMA, batched HIP
+graphs), so the file, the split group list and the CMake swap are reverted here.
+
+### [ ] `0ec80e5a` #1321 parts 2-4 - Q8 WMMA, batched Q8 reuse, GPU grammar bitmasks
+
+What is left of the commit, none of it measured upstream: packed-K16 Q8 WMMA in
+`mmvq.hip.cpp`, batched activation-Q8 reuse (`q8t_src_`, `SiluScaleQ8_1`,
+`HcCombineQ8_1`, `moe_gated_vec_preq` in `batch.cpp`) and the GPU grammar
+bitmask in `VerificationCandidates`. The Q8 reuse only pays with more than
+`kDecodeRows` = 8 batched rows, i.e. several concurrent sessions; single-session
+serving never enters it. The grammar bitmask needs a GPU grammar path, which
+this tree does not have (constraints are applied on the host).
+
+### Not applicable (verified against this tree)
+
+- `b8c1f090` #1397 one-row dense Q4_K draft head rounding: there is no
+  `qfn_mmq_q4_K_dense_vec_preq` here (the draft head is Q8_0 with the Q2_K
+  proxy), so the kernel it fixes does not exist.
+- `9c585ace` #1368 split snapshot copies at KV mapping boundaries: only a
+  demand-mapped-state fault mode, and this tree has no demand mapping
+  (2026-11-21 entry above); snapshots here restore 176 MB in ~7 ms.
+- `46500f82` #1299, `c3018d64` #1308, `7314f1d2` #1333, `9cde650f` #1311:
+  built on `src/sched/` and demand-mapped session pages, neither present here.
+- `48d28b08` #1332 client-visible HTTP/SSE latency: a 933-line rewrite of
+  `http_server.cpp`; not a small port and nothing to measure first.
+- The Rust migration (serve, HTTP, JSON, tokenizer, PNG/JPEG, manifests),
+  extension/Loom headers, Inkling 2 and the DeepSeek kernel deletion: other
+  architecture or other models.
+- `b96df972` #1399 reports non-finite router logits instead of a GEMM failure;
+  error text only, no behavior to port.
+
+Open list 2026-11-26: nothing kernel-side is left that this box can measure in
+single-session serving (wave32 MoE measured slower, above, and the other #1321
+parts need multi-session batches or a GPU grammar path), so shape-fixed sum
+order and batched decode windows from 11-19 are the only open ports. See the
+open port ledger below (2026-11-27), which corrects this line.
+
+## Open port ledger (2026-11-27)
+
+Re-checked against the tree rather than the sweep notes, because several items
+the notes still call open had landed. Already in: batched activation-Q8 reuse
+(`ReadyQ8`/`xn_q8_ready_`, `executor.cpp:1413`, consumed by
+`qfn_mmq_moe_gated_vec_preq` at 1841), route tail skip (`tail_skip`,
+`tuning.hpp:60`), relaxed drafting (`mtp_sampling.hpp:103`), exact speculative
+sampling (`SampleMtpProposal`/`SampleResidual`), the calibrated cumulative
+draft-length rule (`MtpLengthController`, `MtpAcceptTable`), K-order sums in the
+HC/GDN kernels (`kernels.hpp:317`) and the skip-vocab-block sampler
+(`kSkipBlock`). The 2-bit draft-head screen landed 2026-11-22, the draft-KV
+window and int8 KV rows are measured no-wins, and this fork has no grammar path,
+so #1321 part 4 is N/A.
+
+Still open, ranked by what it buys:
+
+1. Shape-fixed sum order, then batched decode windows (11-19). Blocked on the
+   batch/serial mismatch (`qwen38_flash_next_session_test --batch-only`, 1e-2 by
+   layer 24), not on a missing path: `batch.cpp` already runs the batched
+   pipeline. Fix each output column's reduction order by `(n_in, n_out)` alone,
+   and add the per-row penalty history and Philox keyed on `(seed, position)`
+   that the sampler lacks. Acceptance: batched logits equal single-row logits,
+   then the 4- and 8-session tg aggregate.
+2. Bubo leader/follower prefix sharing and in-pass boundary capture
+   ([AGENT-SESSION.md](AGENT-SESSION.md) items 6 and 7). The remaining
+   agent-session gap is prompt reuse, not kernels.
+3. Two-stage target head with an interval bound: the ~248k-row head GEMV still
+   reads every row per token. `DistributionFromTop` trims the host row only and
+   `ScreenHead` covers the draft head only.
+4. Host counters: no per-chain-position acceptance counter and no
+   experts-touched-per-layer counter exist, and `prof.py` has no head stage, so
+   the ~676 ms non-routed tier cannot be priced without a Linux `rocprofv3` run.
+5. llama.cpp `#31188`: fuse GLU into the wide pair path. `GatedExperts` writes
+   raw gate/up from `qfn_mmq_q4_K_moe_pair_unique` and a separate `Swiglu` reads
+   it back (`executor.cpp:1870-1884`); prefill-only, low single digit,
+   unmeasured.
+
+Conditional, unchanged: `#1207` `--max-pending 0` fail-fast, `#1181` resume
+captured prefills, `#1176` multipart request heads, and the open-PR watch
+(`#893` int8 KV rows, `#1116` DSpine, `#944` live frontiers).
 
 
