@@ -640,7 +640,8 @@ struct TextRunnerPool::Request::Impl {
        std::vector<std::size_t> shared_prefix_boundaries,
        const sampling::SamplingConfig& sampling_config,
        std::shared_ptr<const TextPromptContext> prompt_context,
-       std::size_t cache_prefix_tokens, std::size_t snapshot_capacity_bytes)
+       std::size_t cache_prefix_tokens, std::size_t snapshot_capacity_bytes,
+       std::size_t shared_prefix_reuse_tokens)
       : runner(std::move(model_runner)),
         disk_store(std::move(persistent_store)),
         lease(std::move(state_lease)),
@@ -651,7 +652,8 @@ struct TextRunnerPool::Request::Impl {
         sampler(sampling_config, prompt),
         context(std::move(prompt_context)),
         retain_fallback(cache_prefix_tokens != 0),
-        snapshot_capacity(snapshot_capacity_bytes) {
+        snapshot_capacity(snapshot_capacity_bytes),
+        shared_prefix_reuse(shared_prefix_reuse_tokens) {
     // Checkpoint at the stable boundary of this prompt even on a warm hit:
     // the previous frontier is already retained, and the new boundary is the
     // prefix the next turn can reuse.
@@ -883,6 +885,15 @@ struct TextRunnerPool::Request::Impl {
     if (position == 0 || position >= prompt.size()) {
       return;
     }
+    // This request's own stable-boundary snapshot already retains a prefix
+    // within `shared_prefix_reuse` tokens of the divergence point: a peer
+    // restores it and prefills the short remainder, so skip the second copy
+    // of nearly the same prefix (see the warm-turn anatomy in BENCHMARKS.md).
+    if (position >= snapshot_tokens.size() &&
+        position - snapshot_tokens.size() <= shared_prefix_reuse &&
+        (retain_snapshot || lease.HasSnapshotFor(snapshot_tokens))) {
+      return;
+    }
     const auto start = std::chrono::steady_clock::now();
     bool failed = false;
     try {
@@ -1098,6 +1109,9 @@ struct TextRunnerPool::Request::Impl {
   std::size_t snapshot_bytes{0};
   bool retain_snapshot{false};
   std::size_t snapshot_capacity{0};
+  /// A shared boundary within this many tokens above the request's own
+  /// stable-boundary snapshot reuses it instead of a second capture.
+  std::size_t shared_prefix_reuse{128};
   std::size_t grid_position{0};
   std::size_t grid_sample_position{0};
   std::size_t grid_sample_bytes{0};
@@ -1915,7 +1929,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
       impl_->validated.runner, impl_->disk_store, std::move(lease),
       std::move(prompt), std::move(boundaries), sampling_config,
       std::move(context), cache_prefix_tokens,
-      impl_->cache.snapshot_capacity_bytes()));
+      impl_->cache.snapshot_capacity_bytes(), impl_->shared_prefix_min_tokens));
 }
 
 TextRunnerPool::Request TextRunnerPool::Acquire(

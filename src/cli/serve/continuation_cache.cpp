@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/logging.hpp"
+
 namespace gufo::server {
 
 namespace {
@@ -316,6 +318,10 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     return std::ranges::equal(
         identity, PrefixInputIdentity(input_identity, input_prefixes, count));
   };
+  // Time the queue transition (waiting for a busy execution slot), which stays
+  // outside the lease's restore_ms: BENCHMARKS.md saw 70-280 ms here
+  // unmeasured.
+  double queue_wait_ms = 0.0;
   while (true) {
     std::unique_lock<std::mutex> lock(impl_->mutex);
 
@@ -475,6 +481,10 @@ ContinuationCache::Lease ContinuationCache::Acquire(
       lease.prompt_tokens_ = prompt.size();
       lease.stable_prefix_tokens_ = stable_prefix_tokens;
       lease.lookup_ = lookup;
+      if (queue_wait_ms >= 1.0) {
+        Logger::Info("cache",
+                     "event=queue_wait ms=" + std::to_string(queue_wait_ms));
+      }
       return lease;
     }
 
@@ -482,8 +492,12 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     if (is_cancelled && is_cancelled()) {
       return {};
     }
+    const auto wait_start = std::chrono::steady_clock::now();
     lock.lock();
     impl_->condition.wait_for(lock, kCancellationPollInterval);
+    queue_wait_ms += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - wait_start)
+                         .count();
   }
 }
 
