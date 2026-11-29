@@ -157,12 +157,23 @@ flow is therefore:
    model fresh (~2–3 min startup), runs turn1 cold (~2064 tokens) / turn2
    (+26 tokens) / turn3 (short). HIP runtime directory must be on PATH (the
    script prepends it; see docs/WINDOWS-DEV.md for the toolchain root).
+4. While the engine holds `gufo.exe` open a full relink is impossible, but
+   changed files still type-check as single objects: serve files are objects
+   of the main target (`ninja -C build\release
+   CMakeFiles/gufo.dir/src/cli/serve/text_model_runner.cpp.obj`), the engine
+   library has its own
+   (`ninja -C build\release
+   src/models/qwen38_flash_next/CMakeFiles/gufo_qwen38_flash_next.dir/engine.cpp.obj`).
+   The engine swap itself (stop → link → probe → relaunch) is what
+   `switch-probe.ps1` sequences; do not run the probe while any engine lives
+   (weights do not fit twice in unified memory).
 
 ## Validation done
 
-- `clang-format --dry-run --Werror` (v21.1.8, repo `.clang-format`) clean on
-  all three touched files; formatting of the diffs matches surrounding style.
-  (`nix` unavailable on this host; same check runs in CI.)
+- `clang-format --dry-run --Werror` clean on all three touched files; the diff
+  formatting matches surrounding style. This host has no nix, so the check ran
+  with `pip install clang-format` (v21.1.8) against the repo `.clang-format`;
+  CI re-runs the canonical `nix shell ... check-format.py`.
 - `ctest --test-dir build/gpu-test -R '^(continuation_cache_test|
   text_generation_scheduler_test)$'` — both Passed.
 - 3-turn probe on the final committed binary (table above), replies sensible,

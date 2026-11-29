@@ -242,6 +242,15 @@ stable-boundary snapshot already retains a prefix within
 `shared_prefix_min_tokens` (128) of the divergence point: today both copies of
 nearly the same 32.5K-token prefix are written every turn.
 
+Update (2026-11-29): that skip shipped, the stable-prefix boundary no longer
+splits a short warm delta into two full-cost prefill passes when it sits
+within `kMinBoundaryStep` (128) of the restored frontier (probe TTFT for a
+26-token follow-up on a 2064-token prefix: 291-320 to 131-157 ms; third turn
+350-385 to 213-235 ms), and freed pinned snapshot blocks are parked and
+reused instead of re-locked (each fresh `hipHostMalloc` had cost 34-40 ms).
+The residual warm floor is the ~114 ms width-independent cost per prefill
+pass. Full anatomy, bisect and probe procedure: TTFT-WARM-PATH.md.
+
 ## Multiple users, autoregressive
 
 Same pp2048 prose prompt as single-user d0, tg128, context 4096 per user.
