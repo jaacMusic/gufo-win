@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -769,22 +770,73 @@ std::atomic<std::uint64_t> pinned_snapshot_bytes{0};
 // once, so charging once per class would pin unbounded memory.
 constexpr std::uint64_t kMinSnapshotBlockBytes = 64ULL << 20;
 
+// The runtime does not hand a freed block back cheaply: a capture re-locking
+// a fresh 256 MiB block pays ~34 ms of page fault and zero-fill every turn.
+// Keep freed blocks on a free list instead and hand them out again; locked,
+// resident pages are reused at zero cost. Parked blocks stay charged to the
+// budget; when it is exhausted they are evicted (unlocked) for the new block.
+struct PinnedBlockPool {
+  std::mutex mu;
+  std::vector<std::pair<std::uint8_t*, std::uint64_t>> parked;
+};
+
+PinnedBlockPool& BlockPool() {
+  static PinnedBlockPool pool;
+  return pool;
+}
+
 std::uint8_t* AllocateSnapshotBytes(std::uint64_t size, std::uint64_t* capacity,
                                     bool* pinned) {
   std::uint64_t block = kMinSnapshotBlockBytes;
   while (block < size) {
     block <<= 1;
   }
+  auto& pool = BlockPool();
+  {
+    const std::lock_guard lock(pool.mu);
+    size_t best = pool.parked.size();
+    for (size_t i = 0; i < pool.parked.size(); ++i) {
+      if (pool.parked[i].second >= block &&
+          (best == pool.parked.size() ||
+           pool.parked[i].second < pool.parked[best].second))
+        best = i;
+    }
+    if (best != pool.parked.size()) {
+      auto* data = pool.parked[best].first;
+      *capacity = pool.parked[best].second;
+      pool.parked.erase(pool.parked.begin() + best);
+      *pinned = true;
+      return data;
+    }
+  }
+  bool charged = false;
   if (block <= kPinnedSnapshotBytes) {
-    const auto used =
-        pinned_snapshot_bytes.fetch_add(block, std::memory_order_relaxed);
-    if (used + block <= kPinnedSnapshotBytes) {
-      void* memory = nullptr;
-      if (hipHostMalloc(&memory, block) == hipSuccess) {
-        *capacity = block;
-        *pinned = true;
-        return static_cast<std::uint8_t*>(memory);
+    for (bool retry = true; retry;) {
+      const auto used =
+          pinned_snapshot_bytes.fetch_add(block, std::memory_order_relaxed);
+      if (used + block <= kPinnedSnapshotBytes) {
+        charged = true;
+        break;
       }
+      pinned_snapshot_bytes.fetch_sub(block, std::memory_order_relaxed);
+      std::pair<std::uint8_t*, std::uint64_t> victim{nullptr, 0};
+      {
+        const std::lock_guard lock(pool.mu);
+        if (pool.parked.empty())
+          break;
+        victim = pool.parked.back();
+        pool.parked.pop_back();
+      }
+      (void)hipHostFree(victim.first);
+      pinned_snapshot_bytes.fetch_sub(victim.second, std::memory_order_relaxed);
+    }
+  }
+  if (charged) {
+    void* memory = nullptr;
+    if (hipHostMalloc(&memory, block) == hipSuccess) {
+      *capacity = block;
+      *pinned = true;
+      return static_cast<std::uint8_t*>(memory);
     }
     pinned_snapshot_bytes.fetch_sub(block, std::memory_order_relaxed);
   }
@@ -796,11 +848,9 @@ std::uint8_t* AllocateSnapshotBytes(std::uint64_t size, std::uint64_t* capacity,
 void ReleaseSnapshotBytes(std::uint8_t* data, bool pinned,
                           std::uint64_t capacity) {
   if (pinned) {
-    (void)hipHostFree(data);
-    // Windows keeps the block in its size-class cache for reuse; it is
-    // accounted as live until then, which the budget tolerates (one cached
-    // block per class, ~2 GiB across the ladder).
-    pinned_snapshot_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+    auto& pool = BlockPool();
+    const std::lock_guard lock(pool.mu);
+    pool.parked.emplace_back(data, capacity);
     return;
   }
   delete[] data;
