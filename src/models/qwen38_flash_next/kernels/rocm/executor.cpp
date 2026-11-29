@@ -127,6 +127,32 @@ bool MatrixRows(std::uint32_t rows) {
 bool ExpertMatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > 4 * kVecBatch;
 }
+// 12 MiB of each attention output projection (16.5 MiB) during the recurrence
+// or attention, with the FFN mixer's down projection (3.5 MiB), and the next
+// attention mixer's down projection after the MoE (tg128 30.5 -> 31.2 tok/s).
+// 24 or 60 blocks, the input projections, and the mixers' up projections with
+// the router measured no better.
+constexpr std::size_t kPrefetchOutputBytes = 12 << 20;
+constexpr std::size_t kPrefetchMixerBytes = 4 << 20;
+constexpr std::uint32_t kPrefetchBlocks = 40;
+// Bytes a prefetch of `w` may read.
+std::size_t WeightBytes(const DeviceTensor& w) {
+  if (w.data == nullptr) {
+    return 0;
+  }
+  const std::size_t n = static_cast<std::size_t>(w.rows) * w.cols * w.experts;
+  switch (w.type) {
+    case GgmlType::kQ8_0:
+      return n / 32 * 34;
+    case GgmlType::kF16:
+    case GgmlType::kBF16:
+      return n * 2;
+    case GgmlType::kF32:
+      return n * 4;
+    default:
+      return 0;
+  }
+}
 /// Prefill passes wider than a vector batch take the fused projections and
 /// the paired routed expert tiles: they win from 9 rows up to the full chunk.
 /// Decode and verification batches keep their single-token arithmetic.
@@ -402,7 +428,11 @@ Executor::~Executor() {
   if (side_stream_ != nullptr) {
     (void)hipStreamDestroy(side_stream_);
   }
-  for (hipEvent_t event : {side_start_, side_done_}) {
+  if (prefetch_stream_ != nullptr) {
+    (void)hipStreamDestroy(prefetch_stream_);
+  }
+  for (hipEvent_t event :
+       {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
     if (event != nullptr) {
       (void)hipEventDestroy(event);
     }
@@ -447,7 +477,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
-             "side stream join", error_msg)) {
+             "side stream join", error_msg) ||
+      !Check(hipStreamCreate(&e->prefetch_stream_), "prefetch stream",
+             error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->prefetch_fork_, hipEventDisableTiming),
+             "prefetch fork event", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
+             "prefetch join event", error_msg)) {
     return nullptr;
   }
   if (hipblasCreate(&e->blas_) != HIPBLAS_STATUS_SUCCESS ||
@@ -822,6 +858,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (!e->CalibrateDecodeOverlap(error_msg)) {
     return nullptr;
   }
+  // Only one stream interleaves decode work with the side stream's overlap
+  // (issue #1107); the weight prefetches add cross-stream dependencies of the
+  // same kind, so they ride along with it.
+  e->decode_prefetch_ = e->decode_overlap_;
   return e;
 }
 
@@ -1725,13 +1765,29 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   std::uint32_t n_tiles = 0;
   routed_tile_rows_ = RoutedTileRows(
       static_cast<std::size_t>(n_tokens) * c.num_experts_used, c);
+  std::uint64_t routed = 0;
   for (std::uint32_t e = 0; e < c.num_experts; ++e) {
     const std::uint32_t padded = (counts_host_[e] + 15u) / 16u * 16u;
     max_rows = std::max(max_rows, counts_host_[e]);
+    routed += counts_host_[e];
     for (std::uint32_t j = 0;
          j < (padded + routed_tile_rows_ - 1) / routed_tile_rows_; ++j) {
       tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
     }
+  }
+  // Top-k over softmax probabilities picks an expert for every slot unless a
+  // token's router logits are not finite: then it picks none, and the expert
+  // GEMMs would run without that token (or, for a whole pass, with no tiles at
+  // all). Name the cause rather than a GEMM failure. A last-row catch-up reads
+  // the counts of the whole batch it follows.
+  const std::uint64_t slots =
+      static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
+  if (counts_tokens_ == n_tokens && routed != slots) {
+    AssignError(error_msg, "router selected no expert for " +
+                               std::to_string(slots - routed) + " of " +
+                               std::to_string(slots) +
+                               " token slots: non-finite router logits");
+    return false;
   }
   routed_max_rows_ = std::max<std::uint32_t>(1, max_rows);
   routed_n_tiles_ = n_tiles;
@@ -2381,6 +2437,49 @@ void Executor::FinishPrefetch() const {
   }
 }
 
+void Executor::Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
+                        std::size_t a_bytes, const DeviceTensor* b,
+                        std::size_t b_bytes) const {
+  if (!decode_prefetch_ || prefill_phase || n_tokens > kVecBatch) {
+    return;
+  }
+  PrefetchRanges ranges{};
+  auto add = [&ranges](const DeviceTensor* w, std::size_t bytes) {
+    if (w == nullptr || w->data == nullptr || bytes == 0 ||
+        ranges.count >= PrefetchRanges::kMax) {
+      return;
+    }
+    bytes = std::min(bytes, WeightBytes(*w)) / 16 * 16;
+    if (bytes == 0) {
+      return;
+    }
+    ranges.data[ranges.count] = w->data;
+    ranges.bytes[ranges.count] = bytes;
+    ++ranges.count;
+  };
+  add(a, a_bytes);
+  add(b, b_bytes);
+  if (ranges.count == 0) {
+    return;
+  }
+  Check(hipEventRecord(prefetch_fork_, stream_), "prefetch fork", nullptr);
+  Check(hipStreamWaitEvent(prefetch_stream_, prefetch_fork_, 0),
+        "prefetch stream wait", nullptr);
+  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks, prefetch_stream_);
+  prefetch_pending_ = true;
+}
+
+void Executor::JoinPrefetch() const {
+  if (!prefetch_pending_) {
+    return;
+  }
+  Check(hipEventRecord(prefetch_done_, prefetch_stream_), "prefetch done",
+        nullptr);
+  Check(hipStreamWaitEvent(stream_, prefetch_done_, 0), "prefetch join",
+        nullptr);
+  prefetch_pending_ = false;
+}
+
 bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
                    bool embeddings_ready) const {
@@ -2605,6 +2704,10 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                 convolved, c.rms_eps, stream_, out_half,
                 out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready);
   MarkPhase(Timeline::kPhGdnScan, n_tokens);
+  if (project_output) {
+    Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
+             kPrefetchOutputBytes);
+  }
   if (!project_output) {
     return true;
   }
@@ -2645,6 +2748,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          bool projections_ready, bool project_output) const {
   const Config& c = config();
   const std::uint32_t kv_row = c.AttentionKvDim();
+  Prefetch(n_tokens, &l.hc_attn.down, kPrefetchMixerBytes, &l.attn_out,
+           kPrefetchOutputBytes);
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
   bool prepared = false;
@@ -2860,6 +2965,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                    stream_);
     }
+    counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
                               c.num_experts * sizeof(std::uint32_t),
                               hipMemcpyDeviceToHost, stream_),
@@ -3287,10 +3393,14 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& body, std::string* error_msg,
                    bool synchronize, bool bump) const {
-  // A batch shape runs eagerly once before it is captured: the first pass
-  // grows the GEMM tier's arena, which capture forbids.
+  // Every pass (and so every capture) ends with its weight prefetches joined.
+  const auto pass = body;
   const auto run_body = [&] {
-    if (!body()) {
+    struct Join {
+      const Executor* executor;
+      ~Join() { executor->JoinPrefetch(); }
+    } join{this};
+    if (!pass()) {
       return false;
     }
     if (bump) {
@@ -3298,6 +3408,8 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     }
     return true;
   };
+  // A batch shape runs eagerly once before it is captured: the first pass
+  // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {
     hipGraphExec_t exec = nullptr;
     if (const auto it = session.graphs_.find(key);
@@ -3877,6 +3989,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
       }
       mark_phase(Timeline::kPhMoe, rows);
+      // The next layer's attention mixer follows the MoE epilogue.
+      if (il + 1 < end_layer) {
+        Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
+      }
       // No PLE step: next_norm is null right before a PLE layer, so no
       // combine is ever left pending across it.
       Combine(s_.res, next_norm, rows, next_inject,
@@ -4048,7 +4164,35 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
         !whole && segment != 0 ? &wide_segments_[segment - 1] : nullptr;
     const std::size_t wide_slot = local - 1;
     const auto restore = [&] {
-      for (std::size_t il = 0; il < session.linear_.size(); ++il) {
+      // The session's own snapshot rows let one launch restore every layer's
+      // state and convolution history (RestoreGdnLayers); a whole-segment
+      // start reads rows that differ per width, so it keeps the per-layer
+      // copies, as does a misaligned layer.
+      GdnRestoreLayers batch;
+      bool batched = start == nullptr &&
+                     session.linear_.size() <= GdnRestoreLayers::kMax &&
+                     conv_elems <= 0xFFFFFFFFULL;
+      for (std::size_t il = 0; batched && il < session.linear_.size(); ++il) {
+        const auto& l = session.linear_[il];
+        if (l.state == nullptr) {
+          continue;
+        }
+        batch.state[batch.count] = l.state;
+        batch.rows[batch.count] = rows ? rows->state[il] : l.state_snapshots;
+        batch.conv[batch.count] = l.conv_state;
+        batch.conv_src[batch.count] =
+            (rows ? rows->conv[il] : l.conv_snapshots).rows[wide_slot];
+        ++batch.count;
+      }
+      if (batched &&
+          !RestoreGdnLayers(batch, local, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                            static_cast<std::uint32_t>(conv_elems), stream_)) {
+        batched = false;
+      }
+      if (batched && !Check(hipGetLastError(), "state rollback", error_msg)) {
+        return false;
+      }
+      for (std::size_t il = 0; !batched && il < session.linear_.size(); ++il) {
         auto& l = session.linear_[il];
         if (l.state == nullptr) {
           continue;

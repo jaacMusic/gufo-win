@@ -536,6 +536,13 @@ private:
                  std::uint32_t max_context, bool sparse, std::string* error_msg,
                  bool last_only = false, bool projections_ready = false,
                  bool project_output = true) const;
+  /// Queues reads of the first `bytes` of each weight on prefetch_stream_
+  /// once the main stream reaches this point (decode passes only).
+  void Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
+                std::size_t a_bytes, const DeviceTensor* b = nullptr,
+                std::size_t b_bytes = 0) const;
+  /// Orders the main stream after the queued prefetches.
+  void JoinPrefetch() const;
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
            bool last_only = false
@@ -635,6 +642,14 @@ private:
   hipEvent_t side_start_{nullptr};
   hipEvent_t side_done_{nullptr};
   mutable bool side_pending_{false};
+  /// Stream running the decode weight prefetches; forked through
+  /// prefetch_fork_, joined back through prefetch_done_.
+  hipStream_t prefetch_stream_{nullptr};
+  hipEvent_t prefetch_fork_{nullptr};
+  hipEvent_t prefetch_done_{nullptr};
+  mutable bool prefetch_pending_{false};
+  /// Whether decode passes prefetch their output projections' weights.
+  bool decode_prefetch_{false};
   /// Whether 1-8-row decode passes run the shared expert on side_stream_.
   /// The fork/join costs depend on the runtime: cheap on Linux/ROCm 10.1
   /// (+1.5% decode), ~50 us per layer on Windows/TheRock 10.0, more than the
@@ -832,6 +847,8 @@ private:
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
   std::uint32_t* counts_host_{nullptr};
+  /// Token rows the last expert-count download covers.
+  mutable std::uint32_t counts_tokens_{0};
   std::int32_t* tiles_host_{nullptr};         ///< routed tile map staging
   mutable std::uint32_t routed_max_rows_{0};  ///< 0 = no readback yet
   mutable std::uint32_t routed_n_tiles_{0};   ///< down projection tiles
