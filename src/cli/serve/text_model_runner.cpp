@@ -660,6 +660,12 @@ struct TextRunnerPool::Request::Impl {
     auto count = cache_prefix_tokens == 0 ? prompt.size() : cache_prefix_tokens;
     if (lease.restored_from_disk() && prefill_offset == prompt.size())
       count = prompt.size();
+    // A stable boundary one short pass from the live frontier checkpoints
+    // almost nothing here, yet splits the suffix into passes that each pay
+    // the full expert sweep and serializes the capture into TTFT. The next
+    // turn falls back to the full-prompt snapshot published after first token.
+    if (count < prefill_offset + kMinBoundaryStep)
+      count = prompt.size();
     snapshot_tokens.reserve(prompt.size());
     snapshot_tokens.assign(prompt.begin(), prompt.begin() + count);
     // A live continuation can already be beyond the desired snapshot point.
