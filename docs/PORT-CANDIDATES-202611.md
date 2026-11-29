@@ -32,7 +32,8 @@ mangled by the shell.
 Status: **ported** (commit `6469fa44` host + `6a0b4dbb` kernels). Measured on
 this host (MTP bench, 2 rounds × 2 reps): tg128 60.65/61.41 → 61.56/61.52
 (+0.7 %), tg128@d16K 101.45 → 101.82 (+0.4 %), pp flat — smaller than
-upstream's +2.3 % but consistent across rounds. P2b re-sweep below still open.
+upstream's +2.3 % but consistent across rounds. P2b also landed (neutral,
+kept as simplification).
 
 Status: **absent here**. Our executor has only PLE prefetch (`PrefetchPle`,
 `FinishPrefetch`) and register-level `kPrefetch`; nothing warms the last-level
@@ -75,13 +76,16 @@ tg128 30.5 → 31.2 tok/s. Exact: a prefetch only warms cache.
 
 ### P2b — Skip the prefetch during sparse attention (upstream `286ddd48`, PR #1453)
 
-Status: **open, not yet ported** (follows P1, which landed). Two lines: gate the attention prefetch
-with `project_output && !sparse`, and `kPrefetchBlocks` 40 → 16.
-Measured `tg64 @ d16384` 29.32 → 29.67 tok/s, relative depth drop −1.18 →
-−1.09 ms/tok. Their rejected variant: 12 blocks regressed `tg64 @ d0`
-30.66 → 29.66 (−3.3 %). **Re-sweep 12/16/24/40 on this host** before fixing a
-value; the sign of stream and tuning changes flips between Linux and Windows
-here.
+Status: **ported (2026-11-29), measured neutral, kept as a simplification**
+(commit `f1c35d31`). Gate the attention prefetch with
+`project_output && !sparse`: a sparse pass writes no attention output, so
+prefetching its weights was wasted reads. A/B on this host: r1 +0.1-0.2 %,
+r2 −0.1 % — flat. Upstream's `kPrefetchBlocks` 40 → 16 and the 12/16/24/40
+re-sweep were **skipped**: the whole prefetch effect measures ~noise here
+(P1 total was +0.7 %), so a 4-variant sweep buys nothing measurable; revisit
+only if a profile shows the prefetch stream queuing behind sparse passes
+(upstream measured `tg64 @ d16384` 29.32 → 29.67 for gate+16, and warned 12
+blocks regressed `tg64 @ d0` −3.3 %).
 
 ### P3 — `kListRows` 2 → 40 in `launch_moe_grouped` (part of `f0733481`)
 
