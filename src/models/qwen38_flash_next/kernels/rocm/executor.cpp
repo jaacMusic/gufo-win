@@ -2748,8 +2748,13 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          bool projections_ready, bool project_output) const {
   const Config& c = config();
   const std::uint32_t kv_row = c.AttentionKvDim();
-  Prefetch(n_tokens, &l.hc_attn.down, kPrefetchMixerBytes, &l.attn_out,
-           kPrefetchOutputBytes);
+  // A sparse pass writes no attention output: nothing to prefetch for it, and
+  // its skipped reads free the prefetch stream's queue (tg64@d16K 29.32 ->
+  // 29.67 upstream).
+  if (project_output && !sparse) {
+    Prefetch(n_tokens, &l.hc_attn.down, kPrefetchMixerBytes, &l.attn_out,
+             kPrefetchOutputBytes);
+  }
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
   bool prepared = false;
