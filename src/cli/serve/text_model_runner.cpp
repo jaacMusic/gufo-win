@@ -627,6 +627,11 @@ void TextModelRunner::StreamPersistentSnapshot(
   sink(payload);
 }
 
+/// A shared-prefix boundary closer than this to the resume point or the prompt
+/// end cannot repay the extra prefill pass it forces: every pass sweeps all
+/// experts (about 130 ms) whatever its width.
+constexpr std::size_t kMinBoundaryStep = 128;
+
 struct TextRunnerPool::Request::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner,
        std::shared_ptr<ContinuationDiskStore> persistent_store,
@@ -658,6 +663,12 @@ struct TextRunnerPool::Request::Impl {
     // A live continuation can already be beyond the desired snapshot point.
     // Keep its existing immutable checkpoint; never snapshot mismatched state.
     prompt_snapshot_attempted = prefill_offset > count;
+    // A boundary one short pass away splits the suffix into passes that each
+    // pay the full expert sweep, and checkpoints almost nothing.
+    std::erase_if(boundaries, [&](std::size_t at) {
+      return at < prefill_offset + kMinBoundaryStep ||
+             at + kMinBoundaryStep > prompt.size();
+    });
     auto& state = dynamic_cast<TextRunnerState&>(lease.state());
     if (lease.cache_hit()) {
       runner->PreparePrefixReuse(

@@ -165,6 +165,8 @@ struct FakeControl {
   std::uint32_t max_context{128};
   std::optional<std::size_t> stop_after;
   std::function<void()> snapshot_callback;
+  // Like `snapshot_callback`, with the label of the state that captures.
+  std::function<void(TextRunnerToken)> labeled_snapshot_callback;
 };
 
 class FakeState final : public TextRunnerState {
@@ -406,6 +408,8 @@ public:
       const TextRunnerState& state) const override {
     if (control_->snapshot_callback)
       control_->snapshot_callback();
+    if (control_->labeled_snapshot_callback)
+      control_->labeled_snapshot_callback(RequireFakeState(state).label);
     return std::make_unique<SnapshotState>(RequireFakeState(state));
   }
   void RestoreOrFork(
@@ -1588,6 +1592,50 @@ void TestSnapshotDoesNotBlockOtherRequests() {
   }
 }
 
+// A speculative runner that batches only plain advances defers a published
+// token while its snapshot captures. When that request later decodes alone,
+// the multi-token step must advance the deferred token first instead of
+// failing with a pending token.
+void TestDeferredAdvanceResumesMultiTokenDecode() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->multi_token_decode = true;
+  control->preview_first_token = true;
+  control->batched_multi_token_decode = false;
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  std::binary_semaphore entered(0), release(0);
+  std::atomic<unsigned> captures{0};
+  control->snapshot_callback = [] {};
+  // Both prompts capture concurrently, so gate the first request's capture by
+  // its label: gating the peer's would keep the peer from finishing.
+  control->labeled_snapshot_callback = [&](TextRunnerToken label) {
+    if (label == 1 && captures.fetch_add(1) == 0) {
+      entered.release();
+      release.acquire();
+    }
+  };
+  auto scheduler = MakeScheduler(control, 2);
+  auto first = scheduler->Submit({1, 10}, 7, 0.0F);
+  control->WaitForPrefill(1);
+  auto second = scheduler->Submit({2, 20}, 2, 0.0F);
+  control->ReleasePrefill();
+  const bool started = entered.try_acquire_for(kTestTimeout);
+  // The peer finishes while the first request still captures, so the first
+  // returns to decoding alone with its published token not yet advanced.
+  auto peer = std::async(std::launch::async, [&] { return second.Wait(); });
+  const bool peer_done =
+      peer.wait_for(kTestTimeout) == std::future_status::ready;
+  release.release();
+  Expect(started && peer_done, "the peer finishes during the first capture");
+  const auto second_result = peer.get();
+  Expect(second_result.tokens == ExpectedTokens(2, 2),
+         "peer finishes during the capture");
+  const auto first_result = first.Wait();
+  Expect(first_result.tokens == ExpectedTokens(1, 7),
+         "deferred advance resumes multi-token decode exactly");
+}
+
 void TestCapturesAtCapacityAllowQueuedProgress() {
   for (const bool multi : {false, true}) {
     for (const std::size_t capacity : {1U, 2U, 4U}) {
@@ -1797,6 +1845,7 @@ int main() {
   TestCapturesAtCapacityAllowQueuedProgress();
   TestShutdownCancelsRunnerAcquisition();
   TestSnapshotDoesNotBlockOtherRequests();
+  TestDeferredAdvanceResumesMultiTokenDecode();
   TestFirstTokenPrecedesSnapshotAndPreservesBudget();
   TestIdlePrefillUsesBulkWorkUnit();
   TestRunnerCanSkipUnusedFinalAdvance();
