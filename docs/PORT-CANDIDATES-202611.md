@@ -29,6 +29,11 @@ mangled by the shell.
 
 ### P1 — Decode weight prefetch into MALL (upstream `f0733481`, PR #1433)
 
+Status: **ported** (commit `6469fa44` host + `6a0b4dbb` kernels). Measured on
+this host (MTP bench, 2 rounds × 2 reps): tg128 60.65/61.41 → 61.56/61.52
+(+0.7 %), tg128@d16K 101.45 → 101.82 (+0.4 %), pp flat — smaller than
+upstream's +2.3 % but consistent across rounds. P2b re-sweep below still open.
+
 Status: **absent here**. Our executor has only PLE prefetch (`PrefetchPle`,
 `FinishPrefetch`) and register-level `kPrefetch`; nothing warms the last-level
 cache with the weights a later kernel reads.
@@ -70,7 +75,7 @@ tg128 30.5 → 31.2 tok/s. Exact: a prefetch only warms cache.
 
 ### P2b — Skip the prefetch during sparse attention (upstream `286ddd48`, PR #1453)
 
-Status: **absent here** (follows P1). Two lines: gate the attention prefetch
+Status: **open, not yet ported** (follows P1, which landed). Two lines: gate the attention prefetch
 with `project_output && !sparse`, and `kPrefetchBlocks` 40 → 16.
 Measured `tg64 @ d16384` 29.32 → 29.67 tok/s, relative depth drop −1.18 →
 −1.09 ms/tok. Their rejected variant: 12 blocks regressed `tg64 @ d0`
@@ -80,7 +85,8 @@ here.
 
 ### P3 — `kListRows` 2 → 40 in `launch_moe_grouped` (part of `f0733481`)
 
-Status: **absent here**, our code is byte-identical to upstream pre-change at
+Status: **rejected on this host (2026-11-29, do not retry)**. Clean 2-round A/B
+(MTP bench): tg128 identical, tg128@d16K +0.4 % (noise), pp flat. Reverted.
 `src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp:623`
 (`constexpr int kListRows = 2;`, grid y = `split ? min(kListRows, anchors) :
 anchors`). Upstream: block rows now walk each launch's anchor list, forty
@@ -89,6 +95,11 @@ instead of two (with two, ~20 anchors each): **8-row verification gate/up
 One-line change; measure at verify widths 2/4/8 and at decode.
 
 ### P4 — Batched GDN rollback (second half of `f0733481`)
+
+Status: **ported** (same commits as P1). Landed together with P1; the partial
+wide-segment path (`rows != nullptr`, ~9 ms inline per rollback here) now
+restores through the batched kernel. Not separately measured — bundled with
+P1's +0.7 % tg128.
 
 Status: **absent here**. Our `Executor::Rollback`
 (`kernels/rocm/executor.cpp:4002`) still loops layer by layer:
@@ -109,6 +120,8 @@ already gone; only per-kernel dispatch inside the graph remains. Measure
 before keeping; drop it if flat.
 
 ### P5 — Non-finite router logits fail fast (upstream `b96df972`, PR #1399)
+
+Status: **ported** (commit `6469fa44`). Error-message-only change; no bench.
 
 Status: **absent here**; our `Executor::RouteHints` is at
 `kernels/rocm/executor.cpp:1703` and `counts_host_` at `:1729`/`:676`.
