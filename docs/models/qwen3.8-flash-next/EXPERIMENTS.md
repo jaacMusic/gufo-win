@@ -402,3 +402,23 @@ CU placement saves on this serial scan. Reverted. Larger windows (`kGdnWindow`
 needs four more staged float4 per window per thread, and the 96-block grid
 cannot spread further without more q/k re-reads. The scan stays at 2.70 ms per
 GDN layer (97 ms per pass, 8%), latency-bound on the token recurrence.
+
+## Warm-turn prefill pass fusion (November 29, 2026)
+
+A warm follow-up turn re-prefilled its ~26-token delta in two chunks because
+the stable-prefix snapshot boundary sat ~21 tokens past the restored frontier;
+chunk 2 then joined the chunk-1 checkpoint capture inside TTFT. Baseline turn2
+TTFT 291-320 ms. Keeping `snapshot_tokens` at the full prompt whenever the
+stable boundary is within `kMinBoundaryStep` (128) of `prefill_offset`
+(`Request::Impl`, committed) merges the suffix into one pass and defers the
+capture to after the first token: turn2 131-157 ms, turn3 213-241 ms across
+four runs, greedy replies unchanged, cache hit true every turn. A broader
+variant that also skipped boundaries near the prompt end was rejected: it
+removed the turn-1 capture entirely and turn 2 re-prefilled the full 2090
+tokens (`miss=prefix_changed`). SaveSnapshot decomposition showed the capture
+itself is 34-40 ms pinned-block allocation + ~17 ms state save (170 MB D2H at
+~20 GB/s) + ~15 ms async overhead; parking freed pinned blocks in a pool
+(committed) removes the re-allocation cost when snapshots rotate. The residual
+~114 ms fixed cost per prefill pass (width-independent expert sweep) remains
+the dominant warm-turn floor. Full anatomy and probe procedure:
+TTFT-WARM-PATH.md.

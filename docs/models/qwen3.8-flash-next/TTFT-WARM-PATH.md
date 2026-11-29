@@ -1,19 +1,22 @@
 # Warm-turn TTFT on qwen3.8-flash-next (gfx1151) — findings log
 
-Status: investigation in progress (2026-11-29). One fix in flight, two open
-questions. All numbers below are `usage.gufo` metrics from the probe harness
-(`tools/serving/ttft-probe/`), greedy `temperature = 0`, one session, model
+Status: closed for this lever (2026-11-29). Two fixes committed (`6d532551`,
+`05f2f00e`), one lever left open (fixed per-pass cost). All numbers below are
+`usage.gufo` metrics from the probe harness (`tools/serving/ttft-probe/`),
+greedy `temperature = 0`, one session, model
 `qwen38-flash-next-v31/UD-Q4_K_XL`, binary built from this repo
 (`build/release/gufo.exe`, RelWithDebInfo). Baseline binary = HEAD `43618f91`.
 
 ## TL;DR
 
 A warm follow-up turn (26 new tokens on a 2064-token shared prefix) took
-291–320 ms TTFT at baseline; with the in-flight fix it takes 152–157 ms
-(−45–48 %). Cause: the stable-prefix snapshot boundary sat ~21 tokens from
-the restored frontier, so the tiny suffix was split into two full-price
-prefill passes and the second pass joined (waited on) the first pass's async
-checkpoint capture inside TTFT.
+291–320 ms TTFT at baseline; with the fix it takes 131–157 ms (−45–55 %), and
+the third turn drops from 350–385 ms to 213–235 ms. Cause: the stable-prefix
+snapshot boundary sat ~21 tokens from the restored frontier, so the tiny
+suffix was split into two full-price prefill passes and the second pass joined
+(waited on) the first pass's async checkpoint capture inside TTFT. Fix: a
+stable boundary closer than `kMinBoundaryStep` (128 tokens) to the live
+frontier no longer clips the prefill — one pass, no join.
 
 ## Anatomy of a warm turn (baseline, from `usage.gufo`)
 
@@ -52,12 +55,15 @@ stable prefix (2064) is. Consequences, measured:
 - Baseline chain: T1 captures@2064 → T2 restores@2064, captures@2085 (own
   boundary) → T3 restores@2085 (57-token pass = one pass).
 - With the fix, warm turns publish no mid-prompt capture (fallback capture is
-  re-armed and published after the first token). T3 restores@2064 instead and
-  pays one 81-token pass — still faster than baseline T3 (232–241 vs 350–385).
-- Full-prompt checkpoints are unusable as the next turn's restore point for
-  exactly the token-merge reason above.
+  re-armed and published after the first token). T3 restores at the re-armed
+  snapshot@2090 — chain intact: the per-turn delta stays ≈ last reply + user
+  message, not cumulative. (An earlier reading that T3 would fall back to
+  2064 was wrong; the probe showed a single 81-token pass, hit=true.)
+- Full-prompt checkpoints taken *before* the tail are unusable as the next
+  turn's restore point for exactly the token-merge reason above; the re-arm
+  snapshot (full turn-2 prompt including reply + new message) is what chains.
 
-## The fix (in flight, uncommitted)
+## The fix (committed `6d532551`)
 
 `src/cli/serve/text_model_runner.cpp`, `Request::Impl` constructor, after
 `count = cache_prefix_tokens == 0 ? prompt.size() : cache_prefix_tokens`:
@@ -66,7 +72,7 @@ stable prefix (2064) is. Consequences, measured:
 // A stable boundary one short pass from the live frontier checkpoints
 // almost nothing here, yet splits the suffix into passes that each pay
 // the full expert sweep and serializes the capture into TTFT. The next
-turn falls back to the full-prompt snapshot published after first token.
+// turn falls back to the full-prompt snapshot published after first token.
 if (count < prefill_offset + kMinBoundaryStep)
   count = prompt.size();
 ```
@@ -87,37 +93,45 @@ condition alone is the whole fix.
 | fix run 1        | 1715            | **152.1**     | 143.6 (1 chunk)      | **241.0**  |
 | fix run 2        | 1772            | **157.4**     | 149.5 (1 chunk)      | **232.2**  |
 | fix run 3        | 2845 (noise)    | 218.8         | 208.4                | 235.3      |
+| clean final run  | 1695.7          | **131.1**     | 124.2 (1 chunk, 26 tok) | **212.9** (1 chunk, 81 tok) |
 
-Replies remained sensible (greedy); cache hit stays true every turn.
+Replies remained sensible (greedy); cache hit stayed true every turn, restore
+6.2–7.8 ms. Instrumentation removed before the final run confirms the win is
+the fix itself, not debug code.
 
-**Open risk (long conversations):** with no mid-prompt captures, the restore
-point is pinned at the last stable-prefix capture and the per-turn delta grows
-by roughly reply size each turn. Not yet quantized beyond 3 turns. Candidate
-mitigations (neither validated): capture at the stable prefix asynchronously
-while the tail-chunk compute runs (the join-before-mutate rule in
-`StartPromptSnapshot` exists because recurrent state updates in place), or
-make the capture cheap enough that the join stops mattering (see below — the
-transfer already is cheap).
+## SaveSnapshot bisect — where the ~115 ms capture gap goes
 
-## Fixed per-pass cost ≈ 114 ms
+Instrumented `Session::SaveSnapshot` (engine.cpp) per capture:
 
-Marginal prefill cost ≈ 1.3 ms/token (26 tok → 143.6 ms, 81 tok → 222.6 ms ⇒
-fixed ≈ 114 + 1.33/token). Every prefill pass pays this regardless of width —
-consistent with earlier cold-prefill findings (~129 ms fixed per pass: width
-below ~2 K tokens is dominated by a ~73 GB expert sweep; see BENCHMARKS.md and
-PERF-REVIEW-PLAN.md). This is the next big lever: profile one small pass with
-`tools/prof/prof.py`.
+- `EnsureFrontier()` — 0.0 ms.
+- **Pinned block allocation — 34–40 ms.** `hipHostMalloc` of a fresh 256 MiB
+  block pays page-lock + zero-fill every time; the old comment claiming
+  Windows returns freed blocks cheaply through its size-class cache was wrong
+  (a freed block is *not* handed back cheaply on a re-malloc).
+- Executor save 17–19 ms, of which the `SnapshotTransfer` D2H walk is 9–10.7 ms
+  for 170 MB (~20 GB/s). The transfer was never the problem.
+- Remaining ~15 ms is `std::async` start/join overhead.
 
-## Capture latency is NOT the D2H copy
+Fix committed `05f2f00e`: `PinnedBlockPool` in engine.cpp — `ReleaseSnapshotBytes`
+parks the block (still charged to the 2 GiB budget) instead of `hipHostFree`,
+and `AllocateSnapshotBytes` best-fit reuses a parked block at ~0 ms; when the
+budget is exhausted a parked victim is unlocked to make room. In the 3-turn
+probe all four snapshots coexist inside the cache byte budget, so no eviction
+happens and the pool shows a miss there by design; it is a steady-state win
+once old snapshots age out (long conversations, more sessions).
 
-Instrumented `src/core/hip/snapshot_transfer.hpp` directly: a 170 MB capture
-copies in **8.6–11.0 ms total (~20 GB/s)**; enqueue 0.1 ms; per-Copy
-`hipStreamSynchronize` sums to the same total (linear walk is fine). Yet
-`cache_snapshot_ms` is 59–135 ms ⇒ **~115 ms is spent inside
-`Session::SaveSnapshot` outside the transfer** — candidates: `EnsureFrontier()`,
-pinned-block allocation/eviction, `std::async` start latency. Not yet
-bisected. This is the second lever: if that gap goes away, a mid-prompt
-capture join costs ~10 ms and the long-convo risk above becomes cheap to fix.
+Long-convo open risk therefore stands as *mitigated-but-unmeasured*: restore
+points chain per turn (delta ≈ reply size), captures stay off the TTFT path,
+and the parked pool removes the re-allocation cost when snapshots do rotate.
+
+## Fixed per-pass cost ≈ 114 ms (remaining lever)
+
+Marginal prefill cost ≈ 1.3 ms/token (26 tok → 124–149 ms, 81 tok → 203–224 ms
+⇒ fixed ≈ 110 + ~1.33/token). Every prefill pass pays this regardless of
+width — consistent with earlier cold-prefill findings (~129 ms fixed per pass:
+width below ~2 K tokens is dominated by a ~73 GB expert sweep; see BENCHMARKS.md
+and PERF-REVIEW-PLAN.md). Removing it requires MoE dispatch redesign for low
+width — a separate project, deliberately not attempted here.
 
 ## How to test (same engine, same machine)
 
@@ -128,35 +142,32 @@ twice in unified memory), and a running engine holds `gufo.exe` open, so a
 relink fails with `lld-link: permission denied` until it is stopped. The A/B
 flow is therefore:
 
-1. `pwsh tools/serving/ttft-probe/switch-probe.ps1 -Root <repo-root>` —
-   captures the running engine's full command line to `engine-before.json`,
-   stops it, rebuilds `build\release` (`cmake --build --target gufo`), runs
-   `probe-turn.ps1`, relaunches the engine from the saved command line. The
-   interrupted interactive session recovers after the engine returns; expect
-   a ~2 min silence window.
+1. `powershell -NoProfile -ExecutionPolicy Bypass -File tools/serving/ttft-probe/switch-probe.ps1`
+   (this host has no `pwsh`) — captures the running engine's full command line
+   to `engine-before.json`, stops it, rebuilds `build\release`
+   (`cmake --build --target gufo`), runs `probe-turn.ps1`, relaunches the
+   engine from the saved command line. The interrupted interactive session
+   recovers after the engine returns; expect a ~2 min silence window.
 2. Read results: `probe-out.txt` (per-turn TTFT lines), `turn2-metrics.json`
-   (full `usage.gufo` dump), `serve-turn.err` (contains `[ttft-dbg]` chunk
-   traces while the instrumentation is in the tree:
-   `grep '[ttft-dbg]' serve-turn.err` shows `prefill in:` per chunk —
-   offset/budget/snapshot_position — which is how the 21+5 split was found).
+   (full `usage.gufo` dump), `switch.log` (run trail). `[ttft-dbg]` chunk
+   traces only exist in instrumented builds (removed from the tree; re-add as
+   needed — they print `prefill in:` per chunk with offset/budget/
+   snapshot_position, which is how the 21+5 split was found).
 3. The probe server binds port 8899 (session engine keeps 8888), loads the
    model fresh (~2–3 min startup), runs turn1 cold (~2064 tokens) / turn2
    (+26 tokens) / turn3 (short). HIP runtime directory must be on PATH (the
    script prepends it; see docs/WINDOWS-DEV.md for the toolchain root).
 
-## Instrumentation currently in the tree (REMOVE before committing the fix)
+## Validation done
 
-1. `src/cli/serve/text_model_runner.cpp` — `#include <cstdio>` + 3 `fprintf`
-   `[ttft-dbg]` in `Request::Prefill` (in / clip / out).
-2. `src/cli/serve/inference_backend.cpp` — `#include <cstdio>` + 1 `fprintf`
-   (`[ttft-dbg] qfn prefill`, post-`ClampPrefillStep`).
-3. `src/core/hip/snapshot_transfer.hpp` — debug counters + timing print in the
-   destructor (bytes, D2H/H2D, enqueue/sync/total ms per capture).
+- `clang-format --dry-run --Werror` (v21.1.8, repo `.clang-format`) clean on
+  all three touched files; formatting of the diffs matches surrounding style.
+  (`nix` unavailable on this host; same check runs in CI.)
+- `ctest --test-dir build/gpu-test -R '^(continuation_cache_test|
+  text_generation_scheduler_test)$'` — both Passed.
+- 3-turn probe on the final committed binary (table above), replies sensible,
+  hit=true every turn.
 
-## Validation still required before commit
-
-- `nix shell --inputs-from . nixpkgs#clang-tools -c python3 tools/ci/check-format.py`
-- Focused serve/cache tests (`ctest --preset gpu-full -R` serve/continuation
-  tests) — a missing-model skip is not a quality pass.
-- Greedy-output A/B (same prompt history, baseline vs fixed) to prove token
-  identity, not just sanity.
+Residual risk, not closed: no byte-exact greedy token-identity A/B between
+baseline and fixed binaries (output was checked for sanity only), and the
+pinned-pool path is exercised in production only when snapshots rotate out.
