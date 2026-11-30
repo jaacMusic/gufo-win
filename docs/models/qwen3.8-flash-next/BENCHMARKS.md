@@ -251,6 +251,21 @@ reused instead of re-locked (each fresh `hipHostMalloc` had cost 34-40 ms).
 The residual warm floor is the ~114 ms width-independent cost per prefill
 pass. Full anatomy, bisect and probe procedure: TTFT-WARM-PATH.md.
 
+Update 2 (2026-11-29, pass 2): that floor is expert/dense weight bandwidth at
+narrow width (~205 distinct experts × 2.77 MB × 48 layers ≈ 27 GB per warm
+pass; extra token ≈ one more touched expert ≈ +1.33 ms), not scheduling. The
+cold-process turn1 (~1.70 s) carries ~200 ms of cold-page PLE n-gram gather
+(33 K random 90 B rows at ~105 K rows/s @128 readers) inside chunk 1; the
+reader plateaus at ~209 K buffered random reads/s at 256 threads in-engine-
+adjacent microbenchmarks but regresses to ~57 K when the engine runs at 256
+(queue convoy), and unbuffered I/O is dead (5.8 K, NTFS serialization). A
+startup table cache-warm stream measured a net loss (turn1 1732→2050) and was
+reverted. Shipped: split-phase snapshot capture with a release-gated scheduler
+drain, two-block pinned prewarm, `timeBeginPeriod(1)`, `TCP_NODELAY` — all
+post-chunk1 stalls, ~50→14 ms. Fresh-prompt floor in a warm process ≈1.48 s;
+next lever is an ngram reader rewrite. Timelines, tables, decisions:
+TTFT-WARM-PATH.md pass-2 section.
+
 ## Multiple users, autoregressive
 
 Same pp2048 prose prompt as single-user d0, tg128, context 4096 per user.

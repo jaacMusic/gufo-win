@@ -1,10 +1,16 @@
-# Warm-turn TTFT on qwen3.8-flash-next (gfx1151) — findings log
+# TTFT on qwen3.8-flash-next (gfx1151) — findings log
 
-Status: closed for this lever (2026-11-29). Two fixes committed (`6d532551`,
-`05f2f00e`), one lever left open (fixed per-pass cost). All numbers below are
-`usage.gufo` metrics from the probe harness (`tools/serving/ttft-probe/`),
-greedy `temperature = 0`, one session, model
-`qwen38-flash-next-v31/UD-Q4_K_XL`, binary built from this repo
+Status: closed (2026-11-29, second pass). Phase 1 (warm turns): fixes
+`6d532551`, `05f2f00e`; warm turn2 at the expert-bandwidth floor. Phase 2
+(cold turn1 anatomy): split-phase snapshot capture + release-gated scheduler
+drain + pinned-block prewarm + clock-resolution fix shipped — they removed
+every post-chunk1 scheduling stall (token2 −36 ms, chunk1→chunk2 gap 39→14 ms,
+per-handoff stalls 6–9→2–3 ms). Turn1 TTFT stays ≈1.70 s because it is
+dominated by the cold-page PLE ngram gather inside chunk 1 (~200 ms) plus the
+2064-token pass itself; a cache-warm attempt measured a net loss and was
+reverted. All numbers below are `usage.gufo` metrics from
+the probe harness (`tools/serving/ttft-probe/`), greedy `temperature = 0`, one
+session, model `qwen38-flash-next-v31/UD-Q4_K_XL`, binary built from this repo
 (`build/release/gufo.exe`, RelWithDebInfo). Baseline binary = HEAD `43618f91`.
 
 ## TL;DR
@@ -149,10 +155,12 @@ flow is therefore:
    engine from the saved command line. The interrupted interactive session
    recovers after the engine returns; expect a ~2 min silence window.
 2. Read results: `probe-out.txt` (per-turn TTFT lines), `turn2-metrics.json`
-   (full `usage.gufo` dump), `switch.log` (run trail). `[ttft-dbg]` chunk
-   traces only exist in instrumented builds (removed from the tree; re-add as
-   needed — they print `prefill in:` per chunk with offset/budget/
-   snapshot_position, which is how the 21+5 split was found).
+   (full `usage.gufo` dump), `switch.log` (run trail). The `[ttft]` anatomy
+   logs are now in-tree and env-gated: `GUFO_TTFT_DEBUG=1` (set by
+   `probe-turn.ps1`) enables `src/core/ttft_probe.hpp` lines per prefill call,
+   per-`Forward` chunk duration + cumulative PLE disk wait, capture
+   begin/release/end, first-token select. `t=0` anchors at the first log call
+   (turn1 `Request::Prefill` entry); the pass-2 section explains the timeline.
 3. The probe server binds port 8899 (session engine keeps 8888), loads the
    model fresh (~2–3 min startup), runs turn1 cold (~2064 tokens) / turn2
    (+26 tokens) / turn3 (short). HIP runtime directory must be on PATH (the
@@ -182,3 +190,103 @@ flow is therefore:
 Residual risk, not closed: no byte-exact greedy token-identity A/B between
 baseline and fixed binaries (output was checked for sanity only), and the
 pinned-pool path is exercised in production only when snapshots rotate out.
+
+## Cold turn1 anatomy (2026-11-29, pass 2)
+
+Turn1 (fresh ~2069-token prompt into a cold engine) runs 1.70–1.75 s. Env-gated
+`[ttft]` timeline (t0 = `Request::Prefill` entry, Run D): chunk 1 Forward
+(2064 tok) 1558.0 ms, cumulative PLE disk wait 228.6 ms inside it → boundary
+capture begins 1582.3, mutable-region release 1590.1 → chunk 2 (5 tok) Feed
+1608.2, Forward 85.9 ms → capture publish-join 1714.6 → first token 1717.4 →
+TTFT 1731.9. Run A (baseline binary, same probe) 1698.5.
+
+Chunk 1 is ~290 ms slower than the standalone pp2048 single-forward bench
+(1268 ms): the PLE n-gram table. The model ships a 26.8 GiB n-gram embedding
+table (`per_layer_token_embd.weight`, 320,001,536 rows × 90 B IQ4_NL,
+`-00004` shard, data at file offset 192). Turn1 gathers 2064 tok × 16 heads =
+33,024 random rows; every one is a page-cache miss on a fresh engine. At 128
+reader threads that is ~105 K rows/s → ~315 ms; the PLE layer consumes its rows
+~116 ms into the pass, so ~200 ms lands in TTFT (Run A 199.0, Run C 239.2, Run
+D 228.6 — page-cache luck). Turns 2–4 gather ~0 (rows cached): PLE wait
+0.0–1.5 ms. The n-gram reader dedups rows, sorts large gathers, and caches
+compressed rows — all already in place before pass 2.
+
+Reader scaling, measured on the real table (random 90 B rows):
+
+| threads | python (GIL-capped) | C++ pool, buffered | C++ pool, unbuffered |
+|---------|--------------------|--------------------|----------------------|
+| 32      | 112 K rows/s       | 94 K clusters/s    | 5.8 K                |
+| 128     | 137 K              | 134 K              | 5.8 K                |
+| 256     | 103 K              | 209 K              | 5.8 K                |
+| 512     | —                  | 192 K              | —                    |
+| 1024    | —                  | 143 K              | —                    |
+
+(`unbuffered` = `FILE_FLAG_NO_BUFFERING`: NTFS hard-serializes direct reads, as
+the code comment already claimed — dead lever. The python row is GIL-capped at
+~6 µs/row and only shows the shape.) Plateau ≈209 K random reads/s at 256
+threads; engine at 128 sits ~105 K.
+
+Two attempted I/O fixes, both settled by measurement:
+
+1. `kWindowsWorkers` 128→256 (Run B): exposed PLE wait **459.9 ms ≈ 57 K
+   rows/s — half the 128-thread rate**. The reader hands work through one
+   mutex/condvar queue with batched jobs (`kReadBatch` 8, sort ≥1024); extra
+   workers convoy instead of scaling. Kept at 128; the constant's comment now
+   records this. Closing the 105→209 K gap needs a reader redesign
+   (per-worker queues, cluster-coalesced delivery) — a separate project.
+2. Startup table cache-warm (detached thread streaming the 26.8 GiB table at
+   ~1.7 GiB/s from `Model::Load`, Run F): **net loss, reverted.** Turn1 starts
+   ~2 s after load — ~13 s before the sweep completes — and the sweep saturates
+   the disk the gather needs: chunk 1 1558→1853 ms, TTFT 1732→2050. It cannot
+   win structurally: turn1's gather *is* the first cold read of those bytes.
+
+Shipped pass-2 mechanisms (verified in Run D):
+
+- **Split-phase capture release (A2/A3/A4).** `Executor::SaveSnapshot` with a
+  release promise walks the snapshot regions twice: pass A stages the mutable
+  regions (all GDN conv + recurrent states, PLE history, pooled block keys,
+  MTP regions) onto the transfer stream, flushes, and fires a
+  `std::promise<void>`; pass B stages the append-only K/V rows (rows
+  `[0, boundary)` — disjoint from anything later passes write) and finishes
+  the snapshot. The scheduler drain wakes the request at release instead of at
+  full capture; `FinishPromptSnapshot` still joins the full future before
+  publishing. Chunk 1→chunk 2 gap 38.9→13.7 ms.
+- **Pinned-block prewarm** now parks two 256 MiB blocks (one per concurrently
+  live snapshot). Post-token capture allocation 38.2→0 ms; token 2 landed
+  67.7 ms after token 1 instead of ~104 ms.
+- **Windows clock resolution.** The serve process calls `timeBeginPeriod(1)`
+  (resolved via `GetProcAddress` from `winmm.dll`, no link dependency).
+  Condition-variable handoffs had been quantizing to the default 15.625 ms
+  tick: every inter-thread hop in the turn1 timeline stalled 5.6–8.7 ms, now
+  2.3–3.4 ms. This also sped the decode handoff chain (~11 ms/token of
+  overhead over the 27.5–27.9 ms forward).
+- `TCP_NODELAY` on accepted HTTP sockets.
+
+Full runs (TTFT ms; A = instrumentation-only baseline, B = A + 256 readers,
+C = A + split-release + gated drain, D = C + 2-block prewarm + tick fix,
+F = D + cache-warm (reverted)):
+
+| run | turn1  | turn2 | turn3 | turn4 (rotated fresh prompt, warm proc) |
+|-----|--------|-------|-------|-----------------------------------------|
+| A   | 1698.5 | 154.6 | 235.5 | 1510.9                                  |
+| B   | 1976.2 | 151.2 | 236.6 | 1479.9                                  |
+| C   | 1746.3 | 157.0 | 238.9 | 1502.5                                  |
+| D   | 1731.9 | 155.0 | 244.2 | 1479.6                                  |
+| F   | 2050.4 | 159.6 | 246.5 | 1491.9                                  |
+
+Run-to-run turn1 variance is page-cache state of the prompt's n-gram rows; the
+mechanisms moved the post-chunk1 tail (gap 50→14 ms) and decode start, not
+chunk 1 physics. Turn4 — a fresh 2064-token pass in a warm process — is the
+honest fresh-prompt floor ≈1.48 s; a cold-process turn1 pays ~200 ms of that
+extra as cold PLE gather.
+
+Warm turns unchanged (26 tok 143–159 ms): that is the expert-bandwidth floor —
+~205 distinct experts × 2.77 MB × 48 layers ≈ 27 GB at ~190 GB/s. Extra token
+≈ +1.33 ms (≈ one more distinct expert touched per token). Decode forward
+27.5–27.9 ms/token (routed experts 1.33 GB/tok).
+
+Open levers (not done, expected value): (1) ngram reader rewrite — per-worker
+queues to reach the ~209 K plateau rate in-engine → −~120 ms cold turn1;
+(2) chunk 2 (5 tok, 85.9 ms, floor ~70) leaves ~15 ms; (3) MTP verify effects
+are not in these probe numbers (probe server runs without `--speculative`; the
+live engine has it).
