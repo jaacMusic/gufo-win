@@ -1,6 +1,9 @@
 #include "src/cli/serve/serve.hpp"
 
 #include <arpa/inet.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <charconv>
 #include <chrono>
@@ -939,7 +942,29 @@ void PrintServeHelp(std::string_view program_name,
       << "  -h, --help             Print help\n";
 }
 
+#ifdef _WIN32
+namespace {
+void RaiseClockResolution() {
+  using Fn = unsigned(__stdcall*)(unsigned);
+  static const Fn begin = []() -> Fn {
+    HMODULE library = LoadLibraryA("winmm.dll");
+    return library == nullptr ? nullptr
+                              : reinterpret_cast<Fn>(
+                                    GetProcAddress(library, "timeBeginPeriod"));
+  }();
+  if (begin != nullptr)
+    (void)begin(1);
+}
+}  // namespace
+#endif
+
 int RunServe(std::span<const char* const> args) {
+#ifdef _WIN32
+  // Raise the system clock resolution. At the default 15.6 ms tick every
+  // short condition-variable handoff on the request path is rounded up by
+  // up to a tick (~6-9 ms observed between logged stages).
+  RaiseClockResolution();
+#endif
   (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
   (void)std::setvbuf(stderr, nullptr, _IONBF, 0);
   std::cout.setf(std::ios::unitbuf);

@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -1332,6 +1333,11 @@ void HttpServer::run(bool handle_signals) {
       gufo::platform::CloseSocket(client_fd);
       break;
     }
+    // Chat replies stream a few dozen bytes per token; Nagle would wait for a
+    // delayed TCP acknowledgement before sending the first one.
+    const int no_delay = 1;
+    (void)gufo::platform::SetSocketOption(client_fd, IPPROTO_TCP, TCP_NODELAY,
+                                          no_delay);
 
     reap_workers();
     auto worker = std::make_unique<ConnectionWorker>();
