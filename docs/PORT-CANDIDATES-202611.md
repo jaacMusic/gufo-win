@@ -626,6 +626,34 @@ an MTP step reads the same 6.3 GB for ~1.6 tokens. The drafter-side items (P18
 sketch head, P8 kept-row head gather) reduce drafter work, not the target's
 6.3 GB, so this bound does not apply to them.
 
+The draft budget is not a lever either, and the arithmetic says why without a
+bench run. The chain stops at the first rejection, so a step accepts
+`sum(a^i for i in 1..L)` drafts for acceptance `a`. `--draft-tokens` is 7 and
+the measured acceptance on free text is `a ≈ 0.63-0.66` (server soak,
+`draft_accepted` 51/77, 62/99, 66/116), giving 1.60 accepted = 2.60 tokens per
+step. The asymptote at the same `a` is 1/(1-a) - 1 = 1.94, so *infinite* drafts
+would add 0.34 tokens. A step already costs 41 ms against 25.4 ms for one row
+(63.2 t/s MTP at 2.60 tokens/step), i.e. ~2 ms per extra verify row, so those
+8 extra rows would cost ~16 ms to save 0.34 × 15.8 ≈ 5.4 ms. The optimum is
+near L ≈ 5 (`a^L` where the marginal acceptance is worth one row); 7 is
+already past it. Raising acceptance itself needs a draft tree or a wider draft
+model (`AGENT-SESSION.md`: "no flag moved it"), which is model work, not a
+port.
+
+## What is left, if anything is
+
+1. **Bytes, at a quality cost.** The F32 router is 251.7 MB/token (4.0 % of the
+   step, ~22 % of it if quantised to Q8_0) because the released quant keeps
+   `ffn_gate_inp` in F32. Quantising it in memory at load is the only
+   self-controlled byte win left, and it changes expert selection, so it needs
+   the quality harness, not just a timing gate.
+2. **Acceptance, at a model cost.** A draft tree or a wider draft head is the
+   only multiplicative win; both are new model work rather than a port.
+3. **Memory, not speed.** `per_layer_token_embd` is 26.8 GiB of the 103.69 GiB
+   and is read 24 rows at a time, so it costs almost no bandwidth but is 26 % of
+   the residency budget — the reason the model barely fits and a second engine
+   instance cannot start.
+
 ## Do not port (decided, with reason)
 
 | Upstream | Change | Why not |
