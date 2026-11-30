@@ -262,9 +262,18 @@ adjacent microbenchmarks but regresses to ~57 K when the engine runs at 256
 startup table cache-warm stream measured a net loss (turn1 1732→2050) and was
 reverted. Shipped: split-phase snapshot capture with a release-gated scheduler
 drain, two-block pinned prewarm, `timeBeginPeriod(1)`, `TCP_NODELAY` — all
-post-chunk1 stalls, ~50→14 ms. Fresh-prompt floor in a warm process ≈1.48 s;
-next lever is an ngram reader rewrite. Timelines, tables, decisions:
-TTFT-WARM-PATH.md pass-2 section.
+post-chunk1 stalls, ~50→14 ms. Fresh-prompt floor in a warm process ≈1.48 s.
+
+Update 3 (2026-11-30, pass 3): the next lever, an ngram reader rewrite, is
+closed. A sharded per-reader job queue with 256 readers held the PLE wait at
+200.5 ms (identical to the 128-reader shared queue) and was reverted; batched
+`PrefetchVirtualMemory` page-ins, strong in isolation (~272 K clusters/s, 1.1 M
+clusters/s after the batch), lost 1.6x in-engine when overlapped with the
+readers (PLE wait 383.2 ms, chunk 1 1875 ms) and was reverted. The ~105 K
+rows/s in-engine rate is a page-fault service limit coupled to the running
+compute pass, not a submission limit. What remains open: ~15 ms in chunk 2 and
+MTP-verify effects not in these probe numbers. Timelines, tables, decisions:
+TTFT-WARM-PATH.md.
 
 ## Multiple users, autoregressive
 

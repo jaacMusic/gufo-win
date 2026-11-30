@@ -1,14 +1,16 @@
 # TTFT on qwen3.8-flash-next (gfx1151) — findings log
 
-Status: closed (2026-11-29, second pass). Phase 1 (warm turns): fixes
+Status: closed (2026-11-30, third pass). Phase 1 (warm turns): fixes
 `6d532551`, `05f2f00e`; warm turn2 at the expert-bandwidth floor. Phase 2
 (cold turn1 anatomy): split-phase snapshot capture + release-gated scheduler
 drain + pinned-block prewarm + clock-resolution fix shipped — they removed
 every post-chunk1 scheduling stall (token2 −36 ms, chunk1→chunk2 gap 39→14 ms,
 per-handoff stalls 6–9→2–3 ms). Turn1 TTFT stays ≈1.70 s because it is
 dominated by the cold-page PLE ngram gather inside chunk 1 (~200 ms) plus the
-2064-token pass itself; a cache-warm attempt measured a net loss and was
-reverted. All numbers below are `usage.gufo` metrics from
+2064-token pass itself. Four gather-side attempts (256 readers, sharded queue,
+startup cache-warm, batched `PrefetchVirtualMemory`) each measured no win or a
+loss and were reverted; the gather is closed as a fault-service limit. All
+numbers below are `usage.gufo` metrics from
 the probe harness (`tools/serving/ttft-probe/`), greedy `temperature = 0`, one
 session, model `qwen38-flash-next-v31/UD-Q4_K_XL`, binary built from this repo
 (`build/release/gufo.exe`, RelWithDebInfo). Baseline binary = HEAD `43618f91`.
@@ -226,19 +228,35 @@ the code comment already claimed — dead lever. The python row is GIL-capped at
 ~6 µs/row and only shows the shape.) Plateau ≈209 K random reads/s at 256
 threads; engine at 128 sits ~105 K.
 
-Two attempted I/O fixes, both settled by measurement:
+Four attempted I/O fixes, all settled by measurement:
 
 1. `kWindowsWorkers` 128→256 (Run B): exposed PLE wait **459.9 ms ≈ 57 K
-   rows/s — half the 128-thread rate**. The reader hands work through one
-   mutex/condvar queue with batched jobs (`kReadBatch` 8, sort ≥1024); extra
-   workers convoy instead of scaling. Kept at 128; the constant's comment now
-   records this. Closing the 105→209 K gap needs a reader redesign
-   (per-worker queues, cluster-coalesced delivery) — a separate project.
-2. Startup table cache-warm (detached thread streaming the 26.8 GiB table at
+   rows/s — half the 128-thread rate**. Kept at 128; the constant's comment
+   records this.
+2. Sharded job queue — one job slice per reader, no shared cursor, 256 readers
+   (Run G): PLE wait **200.5 ms**, identical to the shared queue at 128. The
+   queue was never the limit; the ~60-line rewrite was reverted. Reader count
+   and queue discipline change nothing, so the ~105 K rows/s in-engine rate is
+   a fault-service limit coupled to the running pass, not a submission limit.
+3. Startup table cache-warm (detached thread streaming the 26.8 GiB table at
    ~1.7 GiB/s from `Model::Load`, Run F): **net loss, reverted.** Turn1 starts
    ~2 s after load — ~13 s before the sweep completes — and the sweep saturates
    the disk the gather needs: chunk 1 1558→1853 ms, TTFT 1732→2050. It cannot
    win structurally: turn1's gather *is* the first cold read of those bytes.
+4. `PrefetchVirtualMemory` over the gather's clusters (Run H): **regression,
+   reverted.** A helper thread issued the deduped, cluster-aligned page list
+   (≈25 K 4 KiB pages for turn1) as one batched prefetch at gather start, then
+   the readers read as usual. In isolation the batched path is strong — the
+   microbench paged in 19.6 K clusters in 65–72 ms (~272 K clusters/s, and
+   steady, where plain first touches measured 78–434 K clusters/s by readahead
+   luck), with post-prefetch touches at ~1.1 M clusters/s. Overlapped with the
+   readers it loses: both sides claim the same pages and wait on each other's
+   in-flight faults, so the gather fell to ~66 K rows/s and PLE wait rose to
+   **383.2 ms** in a *longer* pass (chunk 1 1874.8 ms; Run D 1558.0). A
+   readers-wait-for-prefetch variant was not tried: it must beat the current
+   ~315 ms gather with the prefetch call alone, and three in-engine
+   measurements say the idle microbench rate is not reachable while the
+   compute pass runs.
 
 Shipped pass-2 mechanisms (verified in Run D):
 
@@ -264,7 +282,8 @@ Shipped pass-2 mechanisms (verified in Run D):
 
 Full runs (TTFT ms; A = instrumentation-only baseline, B = A + 256 readers,
 C = A + split-release + gated drain, D = C + 2-block prewarm + tick fix,
-F = D + cache-warm (reverted)):
+F = D + cache-warm (reverted), G = D + sharded queue/256 readers (reverted),
+H = D + batched `PrefetchVirtualMemory` (reverted)):
 
 | run | turn1  | turn2 | turn3 | turn4 (rotated fresh prompt, warm proc) |
 |-----|--------|-------|-------|-----------------------------------------|
@@ -273,20 +292,24 @@ F = D + cache-warm (reverted)):
 | C   | 1746.3 | 157.0 | 238.9 | 1502.5                                  |
 | D   | 1731.9 | 155.0 | 244.2 | 1479.6                                  |
 | F   | 2050.4 | 159.6 | 246.5 | 1491.9                                  |
+| G   | 1870.0 | 184.9 | 305.7 | 2171.4                                  |
+| H   | 2037.0 | 183.7 | 296.0 | 2150.5                                  |
 
 Run-to-run turn1 variance is page-cache state of the prompt's n-gram rows; the
 mechanisms moved the post-chunk1 tail (gap 50→14 ms) and decode start, not
 chunk 1 physics. Turn4 — a fresh 2064-token pass in a warm process — is the
 honest fresh-prompt floor ≈1.48 s; a cold-process turn1 pays ~200 ms of that
-extra as cold PLE gather.
+extra as cold PLE gather. G and H also ran on a slower machine state than D:
+every non-gather number moved together (turn 2 +19 %, turn 3 +25 %, turn 4
++46 %, decode 27.5→28.1 ms/token in G), so a gather change is judged by the PLE
+wait against the length of the pass it hides in (chunk 1 dt), never by TTFT.
 
 Warm turns unchanged (26 tok 143–159 ms): that is the expert-bandwidth floor —
 ~205 distinct experts × 2.77 MB × 48 layers ≈ 27 GB at ~190 GB/s. Extra token
 ≈ +1.33 ms (≈ one more distinct expert touched per token). Decode forward
 27.5–27.9 ms/token (routed experts 1.33 GB/tok).
 
-Open levers (not done, expected value): (1) ngram reader rewrite — per-worker
-queues to reach the ~209 K plateau rate in-engine → −~120 ms cold turn1;
-(2) chunk 2 (5 tok, 85.9 ms, floor ~70) leaves ~15 ms; (3) MTP verify effects
-are not in these probe numbers (probe server runs without `--speculative`; the
-live engine has it).
+Open levers: (1) chunk 2 (5 tok, 85.9 ms, floor ~70) leaves ~15 ms; (2) MTP
+verify effects are not in these probe numbers (probe server runs without
+`--speculative`; the live engine has it). The cold-PLE gather lever is closed:
+neither reader count, queue shape nor page-in path moved it.

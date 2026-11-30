@@ -28,7 +28,10 @@ constexpr std::size_t kWorkers = 32;
 // Plain-file microbenchmarks scale to ~209K random reads/s at 256 threads,
 // but in-engine gathers are slower at 256 than at 128 (~57K vs ~105K rows/s
 // measured on the served turn): the batched queue plus cache-manager faults
-// convoy with more workers. Keep 128 until the gather model changes.
+// convoy with more workers. Keep 128 until the gather model changes. Sharded
+// per-reader queues and batched PrefetchVirtualMemory page-ins were measured
+// on the served turn too: no change and a regression - the rate is a
+// fault-service limit of the running pass, not a submission limit.
 constexpr std::size_t kWindowsWorkers = 128;
 constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kBatchJobs = 1024;
