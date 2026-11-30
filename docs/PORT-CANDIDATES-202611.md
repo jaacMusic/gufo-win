@@ -414,9 +414,17 @@ Measured on `bench -p 128 -n 256 -r 1 -v`, three rounds per side, both orders
 
 MTP is neutral within noise (63.20/63.17 chained against 63.04/63.07 baseline,
 +0.2 %): a speculative pass verifies `n` tokens and materializes, so only the
-decode pass between steps chains. d4096 and d32768 were not measured; upstream
-saw +1.9 % MTP at d4096 and flat at d32768, where wide verifications keep their
-snapshots. **P14 is not subsumed by this port**: our rollback still rebuilds
+decode pass between steps chains.
+
+Re-measured at depth `-d 32768` with the same harness
+(`%LOCALAPPDATA%\Temp\opencode\depth-ab\bench-p13d32k-ar.txt` and
+`bench-p13d32k-mtp.txt`, two rounds, chained first): AR 34.75/34.80 chained
+against 34.12/34.07 baseline, **+1.9/+2.1 %** — the gain survives where
+attention dominates the per-token cost, diluted from +2.8 % as expected. MTP
+100.76/101.38 against 101.19/101.66, i.e. −0.4/+0.2 % across rounds: no
+regression but no gain, matching upstream's result that wide verifications keep
+their snapshots. d4096 is still unmeasured; nothing here suggests it differs in
+kind from either endpoint. **P14 is not subsumed by this port**: our rollback still rebuilds
 state from the snapshot rows (as one captured graph per kept length), because the
 chain covers plain decode passes only.
 
