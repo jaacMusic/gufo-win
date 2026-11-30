@@ -11,6 +11,10 @@ activity recorded in `docs/REVIEW-SOURCES.md`. The open port ledger in
 `docs/LINUX-PERF-PORT.md` (heading `## Open port ledger (2026-11-27)`) still
 holds for the items it lists; this file is the newer, narrower list.
 
+Second sweep, 2026-11-30, from fork base `aea665bc`: upstream PR #1459
+(`524c5bd0`, single-user Flash-Next decode) plus the rest of `cead7b61..main`
+through Nov 30. Those items continue the numbering as **P10-P19**.
+
 ## How to fetch upstream diffs in this repo
 
 The review clones under `%LOCALAPPDATA%\Temp\opencode` (`gufo-linux`,
@@ -35,9 +39,9 @@ this host (MTP bench, 2 rounds × 2 reps): tg128 60.65/61.41 → 61.56/61.52
 upstream's +2.3 % but consistent across rounds. P2b also landed (neutral,
 kept as simplification).
 
-Status: **absent here**. Our executor has only PLE prefetch (`PrefetchPle`,
-`FinishPrefetch`) and register-level `kPrefetch`; nothing warms the last-level
-cache with the weights a later kernel reads.
+Pre-change state here (reference): our executor had only PLE prefetch
+(`PrefetchPle`, `FinishPrefetch`) and register-level `kPrefetch`; nothing warmed
+the last-level cache with the weights a later kernel reads.
 
 Upstream adds a read-only side stream that reads the head of the next weights
 the pass will need:
@@ -105,8 +109,8 @@ wide-segment path (`rows != nullptr`, ~9 ms inline per rollback here) now
 restores through the batched kernel. Not separately measured — bundled with
 P1's +0.7 % tg128.
 
-Status: **absent here**. Our `Executor::Rollback`
-(`kernels/rocm/executor.cpp:4002`) still loops layer by layer:
+Pre-change state here (reference): `Executor::Rollback`
+(`kernels/rocm/executor.cpp:4002`) looped layer by layer:
 `RestoreGdnState(l.state, state_rows, local, …)` (`:4071`) plus a
 `CopyFloats` of the convolution history per layer.
 
@@ -214,6 +218,168 @@ separate body 1-2 % faster), and a `--tails N,...` bench mode that times
 follow-up turns of N tokens at each depth, with a logits hash. Relates to open
 item 2 (prompt reuse), which is still the real gap for agent workloads.
 
+## Sweep 2026-11-30: upstream PR #1459 (`524c5bd0`) — single-user decode
+
+Same model, same quant (`UD-Q4_K_XL`), same host class: upstream's fourteen
+retained changes moved their autoregressive decode 30.45 → ~31.9 tok/s and MTP
+69.70 → 73.4 (`bench -p 128 -n 256 -r 1`) with greedy token hashes identical.
+
+**Toolchain first.** Upstream moved the Windows build to TheRock **10.1.0**
+(`c14cef2d`, #1410) and every number in this section is ROCm 10.1 Linux; this
+tree builds TheRock 10.0 / clang 23. Either bump here first — a codegen change,
+so every exact-sum kernel needs its re-gate and P6's contraction hazard gets a
+new compiler to re-test against — or expect each delta below to arrive smaller.
+Decide before porting, not after.
+
+Per-file diffs of `524c5bd0` re-fetch with
+`%LOCALAPPDATA%\Temp\opencode\pr1459-files.ps1` (one patch per upstream file
+under `%LOCALAPPDATA%\Temp\opencode\pr1459\`).
+
+### P10 — Lone-request greedy MTP gate 0.75 (part of `524c5bd0`)
+
+Status: **in the tree, unmeasured (2026-11-30)**. Best ratio in the PR:
+**+3.1 % MTP, d4096 +2.4 %, concurrent unchanged**. A request decoding alone
+(no planned batch, `occupancy <= 1`) gates greedy drafts at 0.75 instead of
+0.85; a batched or shared pass keeps 0.85. Output cannot change: the target
+model still verifies every token, so only chain length moves (their greedy
+hashes stayed byte-identical).
+
+Applied as `kMtpAloneGateProbability = 0.75F` (`mtp_policy.hpp:21-24`), a `gate`
+field on `Session::PendingDecode` (`engine.cpp:1261-1262`), `GateStops`
+comparing `pending.gate` (`engine.cpp:1314`), and the choice in `PrepareDecode`
+right after `pending->gated = true` (`engine.cpp:1521-1523`). The sampled path
+(`mtp_survival`, `kMtpSampledGateProbability` 0.95) is untouched. Gate: MTP
+bench A/B on this host plus greedy token identity — landing needs a measured
+win on TheRock 10.0.
+
+### P11 — Non-temporal stores of GDN state, rollback snapshot, restored state
+
+Status: **in the tree, unmeasured (2026-11-30)**. Upstream wrote the three GDN
+write-back sites with `__builtin_nontemporal_store` (state store and restored
+state 94.3/63.5 → 87.7/61.8 µs, AR 30.97 → 31.10). Applied at our three
+equivalents: the per-token snapshot row and the state store in `GdnKernel`
+(`kernels/rocm/kernels.hip.cpp:1866-1868`, `:1885-1888`) and
+`RestoreGdnState4` (`:1915-1918`). Stores only — arithmetic and its order are
+untouched, so greedy output must stay bit-identical. Every reader is a later
+launch (`GdnEpilogueKernel`, the next token's recurrence) and L1 is invalidated
+at each dispatch, inside a captured graph too. Gate:
+`qwen38_flash_next_gdn_ops_test`, the logit-eval hash, decode A/B.
+
+### P12 — `NgramTable::KeepWarm` (part of `524c5bd0`)
+
+Status: **open, drop-in ready**. Upstream added one thread per direct-IO table
+that reads one aligned page every 10 ms while decode-sized gathers keep
+arriving and stops 250 ms after the last: an idle NVMe leaves its active power
+state — on their WD SN7100 a 4 KiB direct read cost 0.15 ms within 24 ms of the
+previous read, 0.95 ms from 33 ms on. Net 32.77 → 32.35 ms per step
+(≈0.4 ms/token).
+
+This is **not** the lever closed in `docs/models/qwen3.8-flash-next/TTFT-WARM-PATH.md`
+pass 3: that one is turn-1's cold gather, a page-fault service limit coupled to
+the running pass and insensitive to reader count or queue discipline. This is a
+decode-step keep-alive on a warm table, so it is orthogonal to those results.
+Nothing equivalent exists here today.
+
+Every hook our port needs already exists: `kPage`/`kWindowsWorkers`/
+`kReadBatch`/`kBatchJobs` (`src/models/qwen38_flash_next/ngram.cpp:24-38`),
+`Worker()` at `:284`, the arm site at `StartRead`'s `active_ = true` (`:392`),
+`~NgramTable`, and the members `direct_`, `base_offset_`, `pending_`,
+`active_`, `stop_`, `mutex_` (`ngram.hpp:134-155`). Port: `warm_` condvar +
+`warm_armed_` + `warm_until_` + a `warmer_` thread + `KeepWarm()`; arm when
+`direct_ && rows.size() < kBatchJobs`; skip a tick while a gather is in flight
+(`active_ && pending_ != 0`); notify and join in the destructor. Gate: decode
+t/s at tg128. **Before any of it**: time a 4 KiB direct read 40 ms after the
+previous one on this host's drive — if it is still ~0.15 ms there is nothing to
+win and the item closes here.
+
+### P13 — Chained recurrent state `GdnChainWords` (part of `524c5bd0`)
+
+Status: **open, largest item in the PR**. Instead of storing 112 MB of recurrent
+state per pass, keep a 24-slot ring of update rows and replay them: AR +1.4 %
+(→31.76-31.98), MTP +1.6 % (→72.96-73.45), d4096 MTP +1.9 %. The host flushes a
+chain past 16 rows and every other state reader goes through `ApplyGdnChains`;
+their fused GDN launch costs 23.4 µs empty plus 0.8 µs per chained row. Largest
+diff in the PR (kernel + executor + every reader) — its own session and the full
+quality gate, not a ride-along.
+
+### P14 — Deferred rollback `GdnPending` (part of `524c5bd0`)
+
+Status: **open, test redundancy first**. `Rollback` leaves only the kept-row
+count in a control block; the next fused GDN launch rebuilds state and conv
+history from the rollback rows, with a per-session device address table and
+`Executor::MaterializeGdn` applying it first for prefill/batch/snapshot
+(+0.85 % MTP, d4096 +0.9 %). Same caveat as P4: this fork already replays
+rollback as one captured graph per kept length (`Tune().recorded_rollback`), so
+part of the upstream saving may already be ours. Price the rollback first.
+
+### P15 — Fused decode launches (part of `524c5bd0`)
+
+Status: **open, expect shrinkage**. `GdnDecodeFusedKernel` (conv + q/k norms +
+recurrence + epilogue for 1-8 rows in one grid, −108 launches/token, +0.6 %),
+`RouterFusedKernel` with alpha/beta folded inside it (802 → 718 launches/token,
+AR +0.2 %, MTP +0.3 %), `IndexerDecodeFusedKernel` (six launches → one past 2048
+tokens, +0.3 %). Upstream was launch-bound; our decode replays recorded graphs,
+which already removes most host launch cost (see P4's outcome). Port only what
+survives a measurement here.
+
+### P16 — Read-ahead dense GEMV and one-row HC down tiles (part of `524c5bd0`)
+
+Status: **open**. `mul_mat_vec_q8_ahead` — a one-row dense GEMV reading 5
+iterations ahead at K2560, 4 at K6144 (head 2.98 → 2.90 ms, AR +0.3 %) — and
+one-row `HcMix` down tiles with four iterations in flight (AR +0.4 %). Note why
+the second needed care: fast math had contracted its accumulation into
+`fma(dw*dot, dx, sum)`, so the fix spells the product and the FMA separately
+behind a register barrier. That is P6's class of bug: run P6's width-invariance
+test before this item touches the same kernels.
+
+### P17 — MoE epilogue as the next layer's mixer phase (part of `524c5bd0`)
+
+Status: **open**. Their MoE epilogue becomes the first phase of the next layer's
+fused mixer (`HcFusedMix::moe_out`, AR +0.5 %); the GDN recurrence publishes raw
+rows before its state stores so the epilogue runs while state drains (+0.2 %);
+idle fused-mixer blocks prefetch the first 1 MiB of the next projection (AR
+31.20 → 31.39). Sequencing work in `executor.cpp` — do it after P13/P15 settle,
+or not at all.
+
+### P18 — Two-bit sketch draft head (part of `524c5bd0`)
+
+Status: **open, do not stack on our proxy head**. `SketchQ4K` +
+`mul_mat_vec_sketch2` + `mul_mat_vec_q4k_rescore` — 71.2 MB, four levels per
+weight plus an 8-bit log scale per 32, rescoring only rows within 10 of the max
+sketch logit, sampled drafts keeping the dense head (602 → 361 µs, MTP +1.3 %).
+Our tree already screens the draft head (`--mtp-head-proxy`, screened-logit seal
+and canonical proxy requant, `a61250d0`), so their +1.3 % is measured against
+*no* sketch at all. A/B theirs against ours and keep one.
+
+### P19 — Split snapshot copies at KV mapping boundaries (upstream `9c585ace`, #1368)
+
+Status: **open, small**. Their qwen `arena.cpp` (+70/−20) splits a snapshot copy
+at KV mapping boundaries instead of copying the whole span. Price it against our
+SDMA path (`LaunchDeviceCopy27`) with the ttft-probe harness. Relates to
+`docs/LINUX-PERF-PORT.md` open item 2 (prompt reuse) — still the real gap for
+agent work.
+
+### Measured rejections inside #1459 — do not try these
+
+Upstream tried and reverted all of these on the same model and host class:
+fused-GDN reschedules (five variants); the attention chain in fewer launches
+(weight prefetch already fills the gaps — only +0.3 % without it); shared expert
+serial (32.0 → 31.51); routed-down prefetch on the prefetch stream;
+block-barrier expert gate/up + quant + down fusion (158 vs 153 µs); four rows
+per wave in the gated Q4_K expert kernel; dependent launches on two streams with
+in-kernel counters; mixer down tiles reading 40/24/10/8/5/4 ahead; the 2-8 row
+read-ahead Q8 GEMV `mul_mat_vec_q8_rows_ahead` (not exact); router projection
+and top-k as mixer phases; `quantize_q8_1_by_expert` as down-launch blocks; raw
+AQL packets without acquire (≤0.3 µs); a draft-vocab prefix of 65536 or 49152
+(lost acceptance); entropy coding of Q8 weights (≤8 %); length-controller cost
+rescaling; native AIO for the decode gather; pricing lone greedy MTP with the
+small-head curve.
+
+Their measured ceilings for planning: a routed expert read runs 222-224 GB/s on
+random 0.92 MB blocks; a token reads ≈6.55 GB (27.2 ms at 241 GB/s) plus 112 MB
+of recurrent state per pass; a GDN fused launch is 23.4 µs empty plus 0.8 µs per
+chained row; at 121 VGPRs only 98-120 of 156 blocks are resident.
+
 ## Do not port (decided, with reason)
 
 | Upstream | Change | Why not |
@@ -230,6 +396,11 @@ item 2 (prompt reuse), which is still the real gap for agent workloads.
 | sangharshadhyeta/Strata-HotRod | learned expert profile | still no local trigger (no SSD-streaming regime here) |
 | HazyResearch/ncm | — | docs and citations only |
 | `5347f9c2` #1466 | base64 without zero-fill | we have no shared base64 encoder hot path (ad hoc encode sites in `src/cli/serve/*`, `src/core/image.cpp`) |
+| `be799822` #1493 | tool-argument matcher storage reuse | edits `src/core/json_schema_lexeme.cpp`, which does not exist in this fork |
+| `b893671b` #1450 | HTTP head terminator | Rust server path; this fork's HTTP layer is not that code |
+| `3a6897bb` #1369 | — | already ours (`0060c411`) |
+| `18376314` #1494, `80cee6f9` #1485 | bench timing fixes | their bench harness; ours measures differently. Revisit only if our bench numbers drift |
+| inkling2 perf/fixes, Rust refactors (#1393 #1398 #1400 #1411 #1514-1526), cache fixes #1444 #1448 #1449 #1471 #1474 #1476 #1478 #1479 #1480 #1482 #1490, rerank #1443, Prometheus #1416 #1456, realtime #1422 #1426 | — | other model, other core, or subsystems absent here (same reason as the cache rows above) |
 
 ## Rules that apply to every port above
 
@@ -248,3 +419,9 @@ item 2 (prompt reuse), which is still the real gap for agent workloads.
   python3 tools/ci/check-format.py` (add `--fix`, then rerun).
 - Smallest check for the touched code, e.g.
   `nix develop -c ctest --preset gpu-full -R '^qwen38_flash_next_mtp_ops_test$' --output-on-failure`.
+- Working tree as of 2026-11-30: **P10 and P11 are applied but uncommitted and
+  unmeasured** (`engine.cpp`, `mtp_policy.hpp`, `kernels/rocm/kernels.hip.cpp`,
+  all four hunks pass `clang++ -fsyntax-only` on the recorded compile commands).
+  No bench ran because this session is served by the engine binary and a second
+  engine cannot load. Once it stops: measure the two items separately, commit
+  each on its own merits, revert either one that measures flat.
