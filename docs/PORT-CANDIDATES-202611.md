@@ -464,10 +464,10 @@ default on Windows, `src/core/platform/tuning.hpp:84`), which also fuses the
 mixer's SiluScale into the write. Only one token is held at 2, deliberately:
 raising it to their 4 changed greedy `output_sha256` (`e865c6e9…` →
 `7101b733…`, two rounds each,
-`%LOCALAPPDATA%\Temp\opencode\depth-ab\bench-p16d0-ar.txt`) and ran 0.4/0.2 %
-slower (38.86/39.29 against 39.00/39.36) — fast math still contracts the
-one-token chain once the unroll deepens, exactly the hazard the upstream note
-describes. That is P6's class of bug: P6's width-invariance check is
+`%LOCALAPPDATA%\Temp\opencode\depth-ab\bench-p16d0-ar.txt`) and was a wash on
+speed (38.86/39.29 against 39.00/39.36, inside the 1.1 % the same binary moves
+when re-run against itself) — fast math still contracts the one-token chain once
+the unroll deepens, exactly the hazard the upstream note describes. That is P6's class of bug: P6's width-invariance check is
 `routed_wmma_ops_test`'s `CheckVectorGrouping`, which already runs in this tree.
 
 ### P17 — MoE epilogue as the next layer's mixer phase (part of `524c5bd0`)
