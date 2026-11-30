@@ -641,6 +641,110 @@ void CheckSplitPasses(std::uint32_t tokens) {
   std::cout << "GDN prefill splits of " << tokens << " rows: exact\n";
 }
 
+// A decode pass that appends its update row to the chain ring instead of
+// writing the state row must match the pass that writes it, bit for bit, at
+// every token and across the flushes that wrap the ring.
+void CheckChainedPasses(std::uint32_t tokens) {
+  const std::size_t qkv_count = std::size_t{tokens} * kChannels;
+  const std::size_t state_count = std::size_t{kVHeads} * kDim * kDim;
+  const std::size_t conv_count = std::size_t{kKernel - 1} * kChannels;
+  const std::size_t out_count = std::size_t{tokens} * kZ;
+  const auto qkv = MakeValues(qkv_count, 0x5B117011U, 1.0F);
+  const auto z = MakeValues(out_count, 0x5B117012U, 2.0F);
+  const auto alpha_beta =
+      MakeValues(std::size_t{tokens} * 2 * kVHeads, 0x5B117013U, 2.0F);
+  const auto conv_w =
+      MakeValues(std::size_t{kChannels} * kKernel, 0x5B117014U, 0.5F);
+  const auto a = MakeValues(kVHeads, 0x5B117015U, 1.0F, -1.5F);
+  const auto dt = MakeValues(kVHeads, 0x5B117016U, 1.0F);
+  const auto norm_w = MakeValues(kDim, 0x5B117017U, 0.5F, 1.0F);
+  const auto conv_state = MakeValues(conv_count, 0x5B117018U, 1.0F);
+  const auto state = MakeValues(state_count, 0x5B117019U, 0.1F);
+  const auto tuple = q::GdnChainRowFloats(kKHeads, kVHeads, kDim);
+  HipBuffer<float> d_qkv(qkv_count), d_z(out_count);
+  HipBuffer<float> d_alpha_beta(alpha_beta.size()), d_conv_w(conv_w.size());
+  HipBuffer<float> d_a(kVHeads), d_dt(kVHeads), d_norm_w(kDim);
+  HipBuffer<float> d_scratch(std::size_t{kKernel + 1} * kChannels);
+  HipBuffer<float> d_qn(kKHeads * kDim), d_kn(kKHeads * kDim);
+  HipBuffer<float> d_raw(std::size_t{kVHeads} * kDim);
+  HipBuffer<float> d_conv_state(conv_count), d_state(state_count);
+  HipBuffer<float> d_out(kZ);
+  HipBuffer<float> d_chain(2 * q::kGdnChainSlots * tuple);
+  HipBuffer<std::uint32_t> d_words(2);
+  Upload(&d_qkv, qkv);
+  Upload(&d_z, z);
+  Upload(&d_alpha_beta, alpha_beta);
+  Upload(&d_conv_w, conv_w);
+  Upload(&d_a, a);
+  Upload(&d_dt, dt);
+  Upload(&d_norm_w, norm_w);
+  const auto pass = [&](std::uint32_t row, bool chained, float* chain) {
+    q::GatedDeltaNet(
+        d_qkv.get() + std::size_t{row} * kChannels, kChannels,
+        d_z.get() + std::size_t{row} * kZ, kZ,
+        d_alpha_beta.get() + std::size_t{row} * 2 * kVHeads, d_conv_w.get(),
+        d_a.get(), d_dt.get(), d_norm_w.get(), d_conv_state.get(),
+        d_scratch.get(), d_qn.get(), d_kn.get(), d_raw.get(), d_state.get(),
+        d_out.get(), nullptr, {}, {}, 1, kKHeads, kVHeads, kDim, kKernel, false,
+        false, kEps, nullptr, nullptr, nullptr, nullptr,
+        chained ? chain : nullptr, chained ? d_words.get() : nullptr);
+  };
+  std::vector<float> outs;
+  std::vector<float> reference;
+  Upload(&d_conv_state, conv_state);
+  Upload(&d_state, state);
+  for (std::uint32_t row = 0; row < tokens; ++row) {
+    pass(row, false, nullptr);
+    const auto out = Download(&d_out, kZ);
+    outs.insert(outs.end(), out.begin(), out.end());
+  }
+  reference = Download(&d_state, state_count);
+  const auto reference_conv = Download(&d_conv_state, conv_count);
+  const auto chain_run = [&](std::uint32_t slots, std::vector<float>* state_out,
+                             std::vector<float>* out_out) {
+    Upload(&d_conv_state, conv_state);
+    Upload(&d_state, state);
+    // Upload() fills the whole ring, but a run uses only its own slots.
+    const std::vector<float> ring(std::size_t{slots} * tuple, 0.0F);
+    CheckHip(hipMemcpy(d_chain.get(), ring.data(),
+                       std::size_t{slots} * tuple * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "chain ring");
+    std::cout << "chain: run " << slots << " ready" << std::endl;
+    std::uint32_t rows = 0;
+    std::uint32_t flushes = 0;
+    for (std::uint32_t row = 0; row < tokens; ++row) {
+      const bool flush = rows + 1 >= slots || row + 1 == tokens;
+      const std::array<std::uint32_t, 2> words{rows, flush ? 1U : 0U};
+      CheckHip(hipMemcpy(d_words.get(), words.data(), d_words.bytes(),
+                         hipMemcpyHostToDevice),
+               "chain words");
+      pass(row, true, d_chain.get());
+      rows = flush ? 0 : rows + 1;
+      flushes += flush ? 1 : 0;
+      const auto out = Download(&d_out, kZ);
+      out_out->insert(out_out->end(), out.begin(), out.end());
+    }
+    *state_out = Download(&d_state, state_count);
+    return flushes;
+  };
+  std::vector<float> got, got_out;
+  const std::uint32_t flushes = chain_run(q::kGdnChainSlots, &got, &got_out);
+  if (got != reference || got_out != outs ||
+      Download(&d_conv_state, conv_count) != reference_conv)
+    throw std::runtime_error("GDN chain replay changed the state");
+  if (flushes < 2)
+    throw std::runtime_error("GDN chain case never wrapped its ring");
+  // A rollback is a shorter chain, so the same rows replayed at a wider ring
+  // must land on the same state as the executor's flush schedule.
+  std::vector<float> wide, wide_out;
+  chain_run(2 * q::kGdnChainSlots, &wide, &wide_out);
+  if (wide != reference || wide_out != outs)
+    throw std::runtime_error("GDN chain depends on its ring size");
+  std::cout << "GDN chained decode over " << tokens << " rows, " << flushes
+            << " flushes: exact\n";
+}
+
 }  // namespace
 
 int main() {
@@ -656,6 +760,7 @@ int main() {
     if (RunCase(1, true) != 0 || RunCase(8, true) != 0)
       return 1;
     CheckSplitPasses(99);
+    CheckChainedPasses(40);
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -348,13 +348,77 @@ tick while `active_ && pending_ != 0`, notified and joined in `~NgramTable`
 
 ### P13 — Chained recurrent state `GdnChainWords` (part of `524c5bd0`)
 
-Status: **open, largest item in the PR**. Instead of storing 112 MB of recurrent
-state per pass, keep a 24-slot ring of update rows and replay them: AR +1.4 %
-(→31.76-31.98), MTP +1.6 % (→72.96-73.45), d4096 MTP +1.9 %. The host flushes a
-chain past 16 rows and every other state reader goes through `ApplyGdnChains`;
-their fused GDN launch costs 23.4 µs empty plus 0.8 µs per chained row. Largest
-diff in the PR (kernel + executor + every reader) — its own session and the full
-quality gate, not a ride-along.
+Status: **in the tree (2026-11-30), measured +2.8 % AR here, output bit-identical.**
+Upstream keeps a 24-slot ring of update rows instead of storing 112 MB of
+recurrent state per pass, flushes past 16 rows, and routes every other state
+reader through `ApplyGdnChains`: AR +1.4 % (→31.76-31.98), MTP +1.6 %
+(→72.96-73.45), d4096 MTP +1.9 %; their fused GDN launch costs 23.4 µs empty
+plus 0.8 µs per chained row.
+
+Priced before implementing, here: removing **only** the final `S[i] = row[i]`
+state store in `GdnKernel` (inexact — the state never advances, so the output
+diverges — but it prices the traffic) gave +3.1 % AR (39.44/39.54/39.54 against
+38.36/38.31/38.25), where upstream's same bound was +2.2 %: the store costs more
+on this part, so the port was worth its risk.
+
+Our shape is simpler than theirs, and that is what made it small. The state
+buffer itself is the chain base — it is never overwritten until a flush — so the
+ring needs no state row at all, only the per-token update tuple the rollback
+snapshot already carried: keys `[kh*d + k]`, decay, beta, error, i.e.
+`k_heads*d + 2*v_heads + v_heads*d` = 8,288 floats (33 KB); `kGdnChainSlots` = 16
+slots ≈ 530 KB per layer ≈ 19 MB per session across the 36 linear layers. Replay
+is therefore not new arithmetic: it is `RestoreGdnStateKernel`'s
+`GdnLastUpdate`/two-rounding-FMA form, moved into `GdnApplyChainRows` and shared
+by `GdnKernel` and a new `GdnChainReplay`.
+
+The chain words ride the existing `Session::Control` block (`gdn_chain_rows`,
+`gdn_chain_flush`), uploaded by the `CopyPinned` that already runs before every
+pass, so a captured graph replays at any position. `gdn_chain_flush` is
+three-valued: `0` chain and append, `1` append, replay and store this pass, `2`
+no chain at all (ignore the ring, store immediately) — so `LinearAttention` can
+always hand the kernel the ring and the words pointer. `Forward` decides: a pass
+with `n == 1`, not speculative, not `MatrixRows(n)` chains, otherwise it
+materializes first. `Run` executes exactly one pass per `Forward` in every branch
+(reuse, capture + `hipGraphLaunch`, eager), so the host counter stays right
+inside captured graphs.
+
+Every other reader of the state materializes first: the non-decode `Forward`
+branch (`MaterializeGdn` replays the rows into each layer's state and zeroes the
+count), the batch item loop in `batch.cpp` (which covers both `GatedDeltaNetBatch`
+and its single-item fallback), and both `WalkSnapshot` capture paths; the restore
+walk zeroes the count because it rewrites the state the chain sat on.
+
+What gates it here: `qwen38_flash_next_gdn_ops_test` grew `CheckChainedPasses` —
+40 single-token passes run unchained, then chained with 16 and with 32 slots
+(flushing when the ring would wrap), asserting state, conv state and every
+pass's output are **bit-identical**, which also shows the answer does not depend
+on the ring size (a rollback can be a shorter chain). And greedy `output_sha256`
+is unchanged against a pre-change build: AR
+`e865c6e9e4c630b8b82faf544be3bb969655ad13693d388a8af4a480804fb636`, MTP
+`4b18d78fbefa73cc9a6bcd502e802903c25c7434f174069e842024c531e4dda0`. A
+teacher-forced `--logit-eval` dump was not obtained: twice the run passed its
+30-minute window during first-load page-in of the 103 GiB model, so the greedy
+identity plus the chained-vs-unchained case are the evidence, not a distribution
+dump.
+
+Measured on `bench -p 128 -n 256 -r 1 -v`, three rounds per side, both orders
+(`%LOCALAPPDATA%\Temp\opencode\p10p11-ab\bench-p13ar.txt`, `bench-p13ar2.txt`,
+`bench-p13mtp.txt`):
+
+| order | AR chained | AR baseline | delta |
+|---|---|---|---|
+| chained first, r1 (cold) | 38.22 | 38.27 | 0.0 % |
+| chained first, r2/r3 | 39.30 / 39.30 | 38.10 / 38.36 | +3.1 / +2.4 % |
+| baseline first, r1 | 39.07 | 38.37 | +1.8 % |
+| baseline first, r2/r3 | 39.33 / 39.30 | 38.10 / 38.37 | +3.2 / +2.4 % |
+
+MTP is neutral within noise (63.20/63.17 chained against 63.04/63.07 baseline,
++0.2 %): a speculative pass verifies `n` tokens and materializes, so only the
+decode pass between steps chains. d4096 and d32768 were not measured; upstream
+saw +1.9 % MTP at d4096 and flat at d32768, where wide verifications keep their
+snapshots. **P14 is not subsumed by this port**: our rollback still rebuilds
+state from the snapshot rows (as one captured graph per kept length), because the
+chain covers plain decode passes only.
 
 ### P14 — Deferred rollback `GdnPending` (part of `524c5bd0`)
 

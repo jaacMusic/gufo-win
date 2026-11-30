@@ -371,6 +371,7 @@ void Session::Reset() {
   ngram_.Reset();
   mtp_.position = 0;
   mtp_.blocks = 0;
+  gdn_chain_rows_ = 0;
   const Config& c = owner_->config();
   for (auto& l : linear_) {
     if (l.state != nullptr) {
@@ -980,6 +981,11 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.conv_state =
           Alloc<float>(a, conv_elems, error_msg, &s->allocated_bytes_);
       l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
+      l.chain = Alloc<float>(
+          a,
+          kGdnChainSlots * GdnChainRowFloats(c.ssm_num_k_heads,
+                                             c.ssm_num_v_heads, c.ssm_head_dim),
+          error_msg, &s->allocated_bytes_);
     } else {
       auto& at = s->attention_[il];
       at.k_cache =
@@ -2539,7 +2545,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                const float* x, float* out,
                                std::uint32_t n_tokens, bool speculative,
                                std::string* error_msg, bool projections_ready,
-                               bool project_output
+                               bool project_output,
+                               const std::uint32_t* chain_words
 #ifdef GUFO_NPU
                                ,
                                bool npu_prefill, int layer
@@ -2708,7 +2715,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                 c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
                 c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative,
                 convolved, c.rms_eps, stream_, out_half,
-                out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready);
+                out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready, s.chain,
+                chain_words);
   MarkPhase(Timeline::kPhGdnScan, n_tokens);
   if (project_output) {
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
@@ -3478,6 +3486,22 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
          Check(hipStreamSynchronize(stream_), "forward", error_msg);
 }
 
+void Executor::MaterializeGdn(const Session& session) const {
+  if (session.gdn_chain_rows_ == 0) {
+    return;
+  }
+  const Config& c = config();
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (!c.IsLinearLayer(il)) {
+      continue;
+    }
+    const auto& l = session.linear_[il];
+    GdnChainReplay(l.state, l.chain, session.gdn_chain_rows_, c.ssm_num_k_heads,
+                   c.ssm_num_v_heads, stream_);
+  }
+  session.gdn_chain_rows_ = 0;
+}
+
 bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::uint32_t n_logits, float* logits, ForwardMode mode,
                        std::string* error_msg, bool verify_candidates,
@@ -3567,6 +3591,19 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   control_host_->mtp_position = session.mtp_.position;
   control_host_->mtp_blocks = session.mtp_.blocks;
   control_host_->hidden_row = -1;
+  // A plain decode pass keeps its update row in the ring and leaves the state
+  // alone; every other pass reads a state the ring rebuilds first.
+  if (n == 1 && !speculative && !MatrixRows(n)) {
+    const std::uint32_t rows = session.gdn_chain_rows_;
+    const bool flush = rows + 1 >= kGdnChainSlots;
+    control_host_->gdn_chain_rows = rows;
+    control_host_->gdn_chain_flush = flush ? 1 : 0;
+    session.gdn_chain_rows_ = flush ? 0 : rows + 1;
+  } else {
+    MaterializeGdn(session);
+    control_host_->gdn_chain_rows = 0;
+    control_host_->gdn_chain_flush = 2;
+  }
   if (c.ple_layer >= 0 && ngram_ == nullptr) {
     AssignError(error_msg, "n-gram table is not open");
     return false;
@@ -3942,7 +3979,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                 il + 1 == c.num_layers && n_logits == 1;
     if (l.linear) {
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
-                           speculative, error_msg, false, true
+                           speculative, error_msg, false, true,
+                           &session.control_->gdn_chain_rows
 #ifdef GUFO_NPU
                            ,
                            WidePrefill(n), static_cast<int>(il)
@@ -4524,6 +4562,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
   std::size_t regions = 0;
   bool walked = false;
   if (release == nullptr) {
+    MaterializeGdn(session);
     walked =
         WalkSnapshot(h, &session,
                      [&](void* device, std::uint64_t offset,
@@ -4540,6 +4579,7 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     // host-visible, then release the request for its next pass. The
     // append-only caches hold rows the request cannot overwrite.
     auto walk_pass = [&](bool append_only_pass) {
+      MaterializeGdn(session);
       return WalkSnapshot(
           h, &session,
           [&](void* device, std::uint64_t offset, std::uint64_t bytes,
@@ -4664,6 +4704,9 @@ bool Executor::RestoreSnapshot(Session& session,
     session.TrimRollback(std::min({next_drafts, options_.max_speculative - 1,
                                    remaining ? remaining - 1 : 0}));
   }
+  // The restore rewrites the recurrent state, so any chain it replaces is
+  // gone: the ring starts empty over the restored rows.
+  session.gdn_chain_rows_ = 0;
   if (WalkSnapshot(h, &session,
                    [&](void* device, std::uint64_t offset, std::uint64_t bytes,
                        const char* what, bool append_only) {

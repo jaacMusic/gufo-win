@@ -1776,6 +1776,31 @@ __device__ __forceinline__ float GdnLastUpdate(float state, float decay,
   return value;
 }
 
+/// Applies the chained update rows a layer still holds to one state slice,
+/// the arithmetic RestoreGdnStateKernel replays from a rollback row.
+template<std::uint32_t kSlice>
+__device__ __forceinline__ void GdnApplyChainRows(
+    float (&row)[kSlice], const float* chain, std::uint32_t rows,
+    std::uint32_t tuple, std::uint32_t k_heads, std::uint32_t v_heads,
+    std::uint32_t h, std::uint32_t kh, std::uint32_t j, std::uint32_t i0) {
+  for (std::uint32_t slot = 0; slot < rows; ++slot) {
+    const float* update = chain + static_cast<std::size_t>(slot) * tuple;
+    const float decay = update[k_heads * kGdnDim + h];
+    const float beta = update[k_heads * kGdnDim + v_heads + h];
+    const float error =
+        update[k_heads * kGdnDim + 2 * v_heads + h * kGdnDim + j];
+    const float last = row[kSlice - 1];
+#pragma unroll
+    for (std::uint32_t i = 0; i < kSlice; ++i) {
+      const float key = update[kh * kGdnDim + i0 + i];
+      const float correction = __fmul_rn(error, key);
+      row[i] = i + 1 == kSlice
+                   ? GdnLastUpdate(last, decay, error, key, beta)
+                   : __fmaf_rn(beta, correction, __fmul_rn(row[i], decay));
+    }
+  }
+}
+
 template<bool kBatch>
 __global__ void GdnKernel(const float* conv_out, const float* qn,
                           const float* kn, const float* alpha_beta,
@@ -1783,7 +1808,8 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
                           float* raw, RollbackRows snapshots,
                           std::uint32_t n_tokens, std::uint32_t k_heads,
                           std::uint32_t v_heads, const GdnBatchItem* batch,
-                          std::uint32_t active) {
+                          std::uint32_t active, float* chain,
+                          const std::uint32_t* chain_words) {
   if constexpr (kBatch) {
     if ((active & (1U << blockIdx.z)) == 0)
       return;
@@ -1814,6 +1840,20 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
     row[i] = S[i];
   }
   const float q_scale = rsqrtf(static_cast<float>(d));
+  const std::uint32_t tuple = k_heads * d + 2 * v_heads + v_heads * d;
+  std::uint32_t chain_rows = 0;
+  std::uint32_t chain_flush = 1;
+  const bool chained = chain != nullptr && chain_words != nullptr;
+  if (chained) {
+    chain_rows = chain_words[0];
+    chain_flush = chain_words[1];
+    if (chain_flush != 2) {
+      // Replay the passes since the last flush: the state row in `S` is still
+      // the chain's base.
+      GdnApplyChainRows(row, chain, chain_rows, tuple, k_heads, v_heads, h, kh,
+                        j, i0);
+    }
+  }
   for (std::uint32_t t = 0; t < n_tokens; ++t) {
     const float* q = qn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
     const float* k = kn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
@@ -1881,10 +1921,27 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
         }
       }
     }
-  }
+    if (chained && chain_flush != 2) {
+      float* update = chain + static_cast<std::size_t>(chain_rows + t) * tuple;
+      if (j == 0 && h < k_heads) {
 #pragma unroll
-  for (std::uint32_t i = 0; i < slice; ++i) {
-    S[i] = row[i];
+        for (std::uint32_t i = 0; i < slice; ++i)
+          update[h * d + i0 + i] = kr[i];
+      }
+      if (lane == 0) {
+        if (j == 0) {
+          update[k_heads * d + h] = decay;
+          update[k_heads * d + v_heads + h] = b;
+        }
+        update[k_heads * d + 2 * v_heads + h * d + j] = error;
+      }
+    }
+  }
+  if (!chained || chain_flush != 0) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < slice; ++i) {
+      S[i] = row[i];
+    }
   }
 }
 
@@ -6375,7 +6432,7 @@ __global__ void RequantQ8ToQ2_KKernel(const Q8_0Block* __restrict__ src,
       const int l_new =
           sxx > 0.0F
               ? std::min(15, std::max(1, int(sxy / (sxx * d) + 0.5F)))
-              : l;
+                     : l;
       if (l_new == l) {
         break;
       }
@@ -8134,6 +8191,43 @@ void CopyMapped(const void* src, void* dst, std::size_t bytes,
   }
 }
 
+/// Applies a layer's chained update rows to its state, for paths that are not
+/// chaining: the arithmetic the pass ran, without its next token.
+__global__ void GdnChainReplayKernel(float* state, const float* chain,
+                                     std::uint32_t rows, std::uint32_t k_heads,
+                                     std::uint32_t v_heads,
+                                     std::uint32_t tuple) {
+  constexpr std::uint32_t d = kGdnDim;
+  constexpr std::uint32_t slice = d / kGdnLanes;
+  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t kh = h % k_heads;
+  const std::uint32_t j =
+      blockIdx.y * kGdnRowsPerBlock + threadIdx.x / kGdnLanes;
+  const std::uint32_t i0 = (threadIdx.x % kGdnLanes) * slice;
+  float* S = state + static_cast<std::size_t>(h) * d * d + j * d + i0;
+  float row[slice];
+#pragma unroll
+  for (std::uint32_t i = 0; i < slice; ++i) {
+    row[i] = S[i];
+  }
+  GdnApplyChainRows(row, chain, rows, tuple, k_heads, v_heads, h, kh, j, i0);
+#pragma unroll
+  for (std::uint32_t i = 0; i < slice; ++i) {
+    S[i] = row[i];
+  }
+}
+
+void GdnChainReplay(float* state, const float* chain, std::uint32_t rows,
+                    std::uint32_t k_heads, std::uint32_t v_heads,
+                    hipStream_t stream) {
+  const std::uint32_t tuple =
+      k_heads * kGdnDim + 2 * v_heads + v_heads * kGdnDim;
+  hipLaunchKernelGGL(GdnChainReplayKernel,
+                     dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
+                     dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, state,
+                     chain, rows, k_heads, v_heads, tuple);
+}
+
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream) {
@@ -8176,7 +8270,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t k_heads, std::uint32_t v_heads,
                    std::uint32_t d, std::uint32_t kernel, bool row_split,
                    bool convolved, float eps, hipStream_t stream,
-                   __half* out_half, void* out_q8_1, hipEvent_t z_ready) {
+                   __half* out_half, void* out_q8_1, hipEvent_t z_ready,
+                   float* chain, const std::uint32_t* chain_words) {
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
@@ -8248,11 +8343,11 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                      dim3((n_tokens * k_heads + waves - 1) / waves),
                      dim3(kThreads), 0, stream, conv_scratch, qn, kn,
                      n_tokens * k_heads, k_heads, channels, eps, nullptr, 0);
-  hipLaunchKernelGGL(GdnKernel<false>,
-                     dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
-                     dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream,
-                     conv_scratch, qn, kn, alpha_beta, a, dt, state, raw,
-                     state_snapshots, n_tokens, k_heads, v_heads, nullptr, 0);
+  hipLaunchKernelGGL(
+      GdnKernel<false>, dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
+      dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, conv_scratch, qn, kn,
+      alpha_beta, a, dt, state, raw, state_snapshots, n_tokens, k_heads,
+      v_heads, nullptr, 0, chain, chain_words);
   if (z_ready != nullptr &&
       hipStreamWaitEvent(stream, z_ready, 0) != hipSuccess)
     return false;
@@ -8287,7 +8382,7 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
       GdnKernel<true>, dim3(v_heads, kGdnDim / kGdnRowsPerBlock, count),
       dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream, nullptr, nullptr, nullptr,
       nullptr, a, dt, nullptr, nullptr, RollbackRows{}, max_tokens, k_heads,
-      v_heads, items, active);
+      v_heads, items, active, nullptr, nullptr);
   hipLaunchKernelGGL(GdnEpilogueKernel<true>,
                      dim3((max_tokens * v_heads + waves - 1) / waves, 1, count),
                      dim3(kThreads), 0, stream, nullptr, nullptr, z_stride,

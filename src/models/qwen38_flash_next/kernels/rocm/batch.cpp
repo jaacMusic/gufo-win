@@ -979,6 +979,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     const auto& item = items[i];
     auto& session = *item.session;
     ++session.mutation_epoch_;
+    MaterializeGdn(session);
     session.spec_base_ = session.position_;
     session.spec_tokens_ = item.speculative ? item.tokens.size() : 0;
     batch_controls_[i] = {session.position_, session.blocks_,

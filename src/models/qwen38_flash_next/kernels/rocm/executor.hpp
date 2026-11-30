@@ -79,6 +79,7 @@ private:
     float* state{nullptr};         ///< [v_heads][d][d]
     RollbackRows conv_snapshots;   ///< [max_spec-1][kernel-1][channels]
     RollbackRows state_snapshots;  ///< [max_spec-1][v_heads][d][d]
+    float* chain{nullptr};  ///< [kGdnChainSlots][chain row], the update ring
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
@@ -90,11 +91,13 @@ private:
   /// Per-launch values the kernels read from device memory, so a captured
   /// graph replays at any position.
   struct Control {
-    std::uint32_t position;      ///< first position of the trunk batch
-    std::uint32_t blocks;        ///< indexer blocks pooled so far
-    std::uint32_t mtp_position;  ///< first position of the draft batch
-    std::int32_t hidden_row;     ///< kept trunk row the draft reads, or -1
-    std::uint32_t mtp_blocks;    ///< complete predictor indexer blocks
+    std::uint32_t position;         ///< first position of the trunk batch
+    std::uint32_t blocks;           ///< indexer blocks pooled so far
+    std::uint32_t mtp_position;     ///< first position of the draft batch
+    std::int32_t hidden_row;        ///< kept trunk row the draft reads, or -1
+    std::uint32_t mtp_blocks;       ///< complete predictor indexer blocks
+    std::uint32_t gdn_chain_rows;   ///< update rows the ring already holds
+    std::uint32_t gdn_chain_flush;  ///< 0 chain, 1 flush after, 2 no chain
   };
   struct MtpState {
     __half* k_cache{nullptr};
@@ -132,7 +135,8 @@ private:
   std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
   MtpState mtp_;
   Control* control_{nullptr};
-  std::uint32_t blocks_{0};  ///< host shadow of Control::blocks
+  std::uint32_t blocks_{0};                  ///< host shadow of Control::blocks
+  mutable std::uint32_t gdn_chain_rows_{0};  ///< shadow of Control field
   /// Captured decode graphs by batch shape, and the shapes that ran eagerly
   /// once (the GEMM tier's arena must be grown before capture).
   std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
@@ -532,7 +536,8 @@ private:
                        const float* x, float* out, std::uint32_t n_tokens,
                        bool speculative, std::string* error_msg,
                        bool projections_ready = false,
-                       bool project_output = true
+                       bool project_output = true,
+                       const std::uint32_t* chain_words = nullptr
 #ifdef GUFO_NPU
                        ,
                        bool npu_prefill = false, int layer = -1
@@ -603,6 +608,9 @@ private:
                    std::uint32_t start_pos, std::uint32_t pool_grid,
                    std::uint32_t first_layer, std::uint32_t end_layer,
                    std::string* error_msg) const;
+  /// Applies the session's chained GDN update rows to its state, so a path
+  /// that is not chaining reads the state the last pass left behind.
+  void MaterializeGdn(const Session& session) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,

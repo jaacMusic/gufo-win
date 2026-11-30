@@ -31,6 +31,15 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
   return row == 0 ? std::size_t{v_heads} * dim * dim
                   : std::size_t{k_heads} * dim + v_heads * (dim + 2);
 }
+/// Chained decode: a pass appends its update row to a ring of this many slots
+/// instead of writing the whole state row; the caller flushes before it wraps.
+constexpr unsigned kGdnChainSlots = 16;
+/// Floats in one chained update row: the tuple a rollback row holds.
+constexpr std::size_t GdnChainRowFloats(std::uint32_t k_heads,
+                                        std::uint32_t v_heads,
+                                        std::uint32_t dim) {
+  return GdnRollbackRowFloats(1, k_heads, v_heads, dim);
+}
 /// Rollback inputs of every linear-attention layer (RestoreGdnLayers).
 struct GdnRestoreLayers {
   static constexpr int kMax = 40;
@@ -52,6 +61,11 @@ bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
+/// Applies a layer's chained update rows to its state, the arithmetic the
+/// pass would have run, so paths that do not chain see the same state.
+void GdnChainReplay(float* state, const float* chain, std::uint32_t rows,
+                    std::uint32_t k_heads, std::uint32_t v_heads,
+                    hipStream_t stream);
 /// Device-to-device float copy as a kernel on `stream`. A hipMemcpyAsync
 /// between device buffers runs on the copy engine, and every switch between
 /// it and the compute queue costs a cross-engine wait.
@@ -474,7 +488,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t d, std::uint32_t kernel, bool row_split,
                    bool convolved, float eps, hipStream_t stream,
                    __half* out_half = nullptr, void* out_q8_1 = nullptr,
-                   hipEvent_t z_ready = nullptr);
+                   hipEvent_t z_ready = nullptr, float* chain = nullptr,
+                   const std::uint32_t* chain_words = nullptr);
 
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.
