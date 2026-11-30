@@ -245,38 +245,65 @@ under `%LOCALAPPDATA%\Temp\opencode\pr1459\`).
 
 ### P10 — Lone-request greedy MTP gate 0.75 (part of `524c5bd0`)
 
-Status: **in the tree, unmeasured (2026-11-30)**. Best ratio in the PR:
-**+3.1 % MTP, d4096 +2.4 %, concurrent unchanged**. A request decoding alone
-(no planned batch, `occupancy <= 1`) gates greedy drafts at 0.75 instead of
-0.85; a batched or shared pass keeps 0.85. Output cannot change: the target
-model still verifies every token, so only chain length moves (their greedy
+Status: **closed — rejected on measurement here (2026-11-30), the port is out.**
+Best ratio in the PR: **+3.1 % MTP, d4096 +2.4 %, concurrent unchanged**. A request
+decoding alone (no planned batch, `occupancy <= 1`) gates greedy drafts at 0.75
+instead of 0.85; a batched or shared pass keeps 0.85. Output cannot change: the
+target model still verifies every token, so only chain length moves (their greedy
 hashes stayed byte-identical).
 
-Applied as `kMtpAloneGateProbability = 0.75F` (`mtp_policy.hpp:21-24`), a `gate`
-field on `Session::PendingDecode` (`engine.cpp:1261-1262`), `GateStops`
-comparing `pending.gate` (`engine.cpp:1314`), and the choice in `PrepareDecode`
-right after `pending->gated = true` (`engine.cpp:1521-1523`). The sampled path
-(`mtp_survival`, `kMtpSampledGateProbability` 0.95) is untouched. Gate: MTP
-bench A/B on this host plus greedy token identity — landing needs a measured
-win on TheRock 10.0.
+Ported as `kMtpAloneGateProbability = 0.75F` (`mtp_policy.hpp:21-24`), a `gate`
+field on `Session::PendingDecode` (`engine.cpp:1261-1262`), `GateStops` comparing
+`pending.gate` (`engine.cpp:1314`), and the choice in `PrepareDecode` right after
+`pending->gated = true` (`engine.cpp:1521-1523`); the sampled path
+(`mtp_survival`, `kMtpSampledGateProbability` 0.95) untouched. Measured on this
+host, `bench -p 128 -n 256 -r 1 --speculative mtp`, three interleaved rounds with
+the candidate first (the order that favours it — the same order flatters P11 by
+nothing, see below): **62.75 / 62.81 / 62.86 t/s against the baseline binary's
+63.03 / 63.00 / 62.99, −0.32 %**, every round separated by more than the spread
+within a side. The gate is not a free prune here: our draft head already runs
+behind the screened proxy (`a61250d0`), so pruned drafts were drafts that would
+have been accepted. A lower gate trades accepted tokens for fewer wasted
+verifications, and on this model that trade does not pay at 0.75. No variant was
+tried — it is a tuning knob, not a port, and the headline shape is already
+negative. Re-open only if the draft head's cost per proposal grows enough to
+change that trade, and then sweep 0.80/0.85/0.90 rather than jumping to 0.75.
 
 ### P11 — Non-temporal stores of GDN state, rollback snapshot, restored state
 
-Status: **in the tree, numerically gated, throughput unmeasured (2026-11-30)**.
+Status: **closed — rejected on measurement here (2026-11-30), the port is out.**
 Upstream wrote the three GDN write-back sites with `__builtin_nontemporal_store`
-(state store and restored state 94.3/63.5 → 87.7/61.8 µs, AR 30.97 → 31.10).
-Applied at our three equivalents: the per-token snapshot row and the state store
-in `GdnKernel` (`kernels/rocm/kernels.hip.cpp:1866-1868`, `:1885-1888`) and
-`RestoreGdnState4` (`:1915-1918`). Stores only — arithmetic and its order are
-untouched, so greedy output must stay bit-identical. Every reader is a later
-launch (`GdnEpilogueKernel`, the next token's recurrence) and L1 is invalidated
-at each dispatch, inside a captured graph too. Numerically checked here on the
-tree carrying P10 and P11: `qwen38_flash_next_gdn_ops_test` exited 0, conv versus
-CPU worst relative error 9.6e-06 (n=1) to 1.9e-05 (n=99), row-split state
-8.3e-06 to 1.7e-05, "GDN prefill splits of 99 rows: exact". What is still
-outstanding is the part only a stopped engine can answer — the logit-eval hash
-and the decode A/B, which decide whether their −6.6/−1.7 µs exists on this part
-at all.
+(state store and restored state 94.3/63.5 → 87.7/61.8 µs, AR 30.97 → 31.10). We
+applied it at our three equivalents — the per-token snapshot row and the state
+store in `GdnKernel` (`kernels/rocm/kernels.hip.cpp:1866-1868`, `:1885-1888`) and
+`RestoreGdnState4` (`:1915-1918`) — and it lost 1.7 % of AR on this part.
+
+Quality was never the question: `qwen38_flash_next_gdn_ops_test` exited 0 on the
+patched tree (conv versus CPU worst relative error 9.6e-06 at n=1 to 1.9e-05 at
+n=99, row-split state 8.3e-06 to 1.7e-05, "GDN prefill splits of 99 rows:
+exact"), and greedy output stayed byte-identical — `bench` printed the same
+`output_sha256` (`e865c6e9…` AR, `4b18d78f…` MTP) from the patched and the
+baseline exe over three rounds. Stores only, so that had to be true.
+
+Throughput, `bench -p 128 -n 256 -r 1 -v`, tg256, patched and baseline
+interleaved in both orders (patched-first and baseline-first, three rounds each,
+so process order cannot explain it): baseline 38.34/38.37/38.37 and
+38.27/38.39/38.39, patched 37.67/37.72/37.74 and 37.50/37.77/37.75 — **−1.6 to
+−1.7 % AR**, and MTP −1.3 % (baseline 62.97-63.05, patched 62.15-62.20).
+
+The obvious mechanism was instruction count: a lane owns `slice = 32` floats
+(`kGdnDim` 128, `kGdnLanes` 4), and the plain unrolled `S[i] = row[i]` vectorises
+to 4-wide stores while `__builtin_nontemporal_store(row[i], S + i)` on a scalar
+`float` emits one dword store per element. Vectorising it — `StoreGdnRow()`
+writing `float __attribute__((ext_vector_type(4)))` in 16-byte NT stores, the
+same shape upstream uses in `RestoreGdnState4` — changed nothing: 37.67/37.72/
+37.74. So the loss is the non-temporal hint itself, not its codegen, and it is
+consistent with the traffic: each layer's 3.1 MB state row is written and then
+read back by the next token's pass, so writing it through instead of leaving it
+in cache costs more than it saves. Their −6.6 µs does not transfer to gfx1151.
+Ported again only if a host's store-buffer pressure is high enough that the
+state stream visibly evicts something else — measure the AR A/B first, in both
+orders.
 
 ### P12 — `NgramTable::KeepWarm` (part of `524c5bd0`)
 
@@ -428,6 +455,14 @@ random 0.92 MB blocks; a token reads ≈6.55 GB (27.2 ms at 241 GB/s) plus 112 M
 of recurrent state per pass; a GDN fused launch is 23.4 µs empty plus 0.8 µs per
 chained row; at 121 VGPRs only 98-120 of 156 blocks are resident.
 
+Rejected here as well, not only upstream: non-temporal GDN state stores (P11)
+cost -1.6 % AR on this host in both run orders. A layer's state row is written by
+one token's pass and read back by the next, so write-through loses to staying in
+cache. Do not retry the hint, scalar or 16-byte vectorised. Superseded from the
+same session: the lone-request 0.75 MTP gate (P10) is -0.32 % MTP here — our
+draft head is already cheap, so the drafts that gate prunes are drafts that would
+have been accepted.
+
 ## Sweep 2026-11-30b: upstream after #1459 (`524c5bd0..db13f9a7`)
 
 19 commits, Nov 29 15:11 → Nov 30 14:17. One touches a technique this fork
@@ -515,9 +550,8 @@ rather than assumed, and both are already our shape:
   python3 tools/ci/check-format.py` (add `--fix`, then rerun).
 - Smallest check for the touched code, e.g.
   `nix develop -c ctest --preset gpu-full -R '^qwen38_flash_next_mtp_ops_test$' --output-on-failure`.
-- Working tree as of 2026-11-30: **P10 and P11 are applied but uncommitted and
-  unmeasured** (`engine.cpp`, `mtp_policy.hpp`, `kernels/rocm/kernels.hip.cpp`,
-  all four hunks pass `clang++ -fsyntax-only` on the recorded compile commands).
-  No bench ran because this session is served by the engine binary and a second
-  engine cannot load. Once it stops: measure the two items separately, commit
-  each on its own merits, revert either one that measures flat.
+- Working tree as of 2026-11-30, after the #1459 gate: **clean.** P10 and P11 were
+  applied, built and benched separately against the pre-change binary; both
+  measured negative here (−0.32 % MTP and −1.6 % AR / −1.3 % MTP) and both were
+  reverted, with the numbers recorded in their sections. Nothing from that sweep
+  lands on this host.
