@@ -590,6 +590,42 @@ rather than assumed, and both are already our shape:
   `mixed_q8_ready_`; the no-padding rule they rely on is at
   `kernels/rocm/executor.cpp:164-168`).
 
+## Decode byte budget (2026-11-30): the AR step is already at the memory ceiling
+
+Summed every tensor a single decode token must read from the GGUF, scaled by
+what is actually touched (routed experts × 10/512, embeddings × 1 row, PLE × 24
+rows), from the shard tensor tables (`%LOCALAPPDATA%\Temp\opencode\tensor-budget.py`,
+`byte-budget.py` → `tensors.tsv`):
+
+| group | MB/token | share |
+|---|---|---|
+| dense attention + GDN projections (`attn_*`, `ssm_*`) | 2882.4 | 45.5 % |
+| HC mixers (`hc_*`) | 688.1 | 10.9 % |
+| LM head (`output.weight` 248,320 × 2560 Q8_0) | 682.4 | 10.8 % |
+| routed `ffn_down_exps` (10 of 512) | 615.4 | 9.7 % |
+| routed `ffn_gate_exps` / `ffn_up_exps` | 444.4 each | 7.0 % each |
+| router F32 | 251.7 | 4.0 % |
+| shared expert | 251.2 | 4.0 % |
+| indexer | 39.3 | 0.6 % |
+| PLE | 35.1 | 0.6 % |
+| **total** | **6334** | |
+
+One AR token at depth 0 takes 25.5 ms (39.3 t/s), so the step sustains
+**248.4 GB/s** against the measured gfx1151 ceiling of ~250 GB/s
+(`tools/bench/gfx1151_peak.hip`): **99 % of peak**. The whole non-bandwidth
+part of a token — every launch, every wait, every sampler — is bounded by
+25.34 ms vs 25.5 ms measured, i.e. **0.16 ms, 0.6 %**.
+
+Consequence for the rest of this ledger: P14, P15 and P17 are launch and
+sequencing savings worth +0.5-0.9 % on upstream's build; here they cannot find
+0.6 % of headroom, which is why P16's timing came out a wash. Further porting
+of kernel micro-optimizations is not worth doing. What is left is bytes and
+speculation: fewer bytes per token (a smaller head, a cheaper router, more
+aggressive expert quantisation) or more accepted tokens per weight read, since
+an MTP step reads the same 6.3 GB for ~1.6 tokens. The drafter-side items (P18
+sketch head, P8 kept-row head gather) reduce drafter work, not the target's
+6.3 GB, so this bound does not apply to them.
+
 ## Do not port (decided, with reason)
 
 | Upstream | Change | Why not |
