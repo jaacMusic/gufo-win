@@ -144,7 +144,8 @@ drops tokens silently or fails as an opaque GEMM error.
 
 ### P6 — Batch-width-invariant draft-head rounding (upstream `b8c1f090`, PR #1397)
 
-Status: **partly applicable**. Our tree has no `mul_mat_vec_q4k_dense` (our
+Status: **contract already covered in tree; port only if the check fails**. Our
+tree has no `mul_mat_vec_q4k_dense` (our
 draft head runs as one routed expert, `executor.cpp:1598`), but the fragile
 pattern is ours too: `kernels/rocm/mmq/mmvq.hip.cpp:505-506`
 `sum[t][0] += w0.Dot(x, kqs); sum[t][1] += w1.Dot(x, kqs);` inside the Q4_K
@@ -158,14 +159,17 @@ that writes the fast-math contraction out explicitly
 logits changed with batch width and a seeded sampled draft depended on how many
 sessions decoded at the time.
 
-Port in this order:
-1. Add a width-invariance check to `tests/models/qwen38_flash_next/mtp_ops_test.cpp`
-   (ours has none): same input rows, widths 1..8, byte-compare against the
-   single-row projection. Run it on the current binary first — if it passes,
-   only the test lands.
-2. Otherwise add `Load`/`Accumulate` to our `Q4MoeFragment` and switch the
-   `+=` sites (both the `split && !single_request` branch and the `else`
-   branch below `:505`) to `Accumulate`.
+The width-invariance test this item asked for already exists, byte-exact and in
+the right place: `CheckVectorGrouping` in
+`tests/models/qwen38_flash_next/routed_wmma_ops_test.cpp` projects every token by
+itself (`qfn_mmq_moe_vec(..., tokens = 1, ...)`) and again at widths
+2,3,4,7,8,9,16,31,32,33,64, then `memcmp`s the whole output. Its ids make each
+expert shared by two tokens, which is exactly what routes work into the `split`
+path's `Q4MoeFragment::Dot`. So: run `qwen38_flash_next_routed_wmma_ops_test` at
+the gate. If it passes on the current binary, nothing lands for P6. If it fails
+from width 3 (where `split` starts) or wider, add `Load`/`Accumulate` to our
+`Q4MoeFragment` and switch the `+=` sites (both the `split && !single_request`
+branch and the `else` branch below `:505`) to `Accumulate`.
 
 ### P7 — Qwen3 (non-3.5) pre-tokenizer split (upstream `a6a3d1be`, PR #1442)
 
@@ -267,30 +271,44 @@ at each dispatch, inside a captured graph too. Gate:
 
 ### P12 — `NgramTable::KeepWarm` (part of `524c5bd0`)
 
-Status: **open, drop-in ready**. Upstream added one thread per direct-IO table
-that reads one aligned page every 10 ms while decode-sized gathers keep
-arriving and stops 250 ms after the last: an idle NVMe leaves its active power
-state — on their WD SN7100 a 4 KiB direct read cost 0.15 ms within 24 ms of the
-previous read, 0.95 ms from 33 ms on. Net 32.77 → 32.35 ms per step
-(≈0.4 ms/token).
+Status: **closed — no win available on this drive; the port was applied and
+taken back out.** Upstream added one thread per direct-IO table that reads one
+aligned page every 10 ms while decode-sized gathers keep arriving and stops
+250 ms after the last: an idle NVMe leaves its active power state — on their WD
+SN7100 a 4 KiB direct read cost 0.15 ms within 24 ms of the previous read,
+0.95 ms from 33 ms on. Net 32.77 → 32.35 ms per step (≈0.4 ms/token).
 
-This is **not** the lever closed in `docs/models/qwen3.8-flash-next/TTFT-WARM-PATH.md`
-pass 3: that one is turn-1's cold gather, a page-fault service limit coupled to
-the running pass and insensitive to reader count or queue discipline. This is a
-decode-step keep-alive on a warm table, so it is orthogonal to those results.
-Nothing equivalent exists here today.
+The cliff that feeds that gain is not this host's drive. Timing single 4 KiB
+reads of distinct pages of a model shard against the idle gap since the previous
+read (synchronous `FileStream` with `WriteThrough`, 40 reads per spacing, two
+passes that agreed): 5 ms → 0.054 ms, 10 ms → 0.062, 25 ms → 0.124, 40 ms →
+0.131, 80 ms → 0.167, 150 ms → 0.154-0.178; a page read over and over costs
+0.007 ms, so the numbers above are drive reads, not cache. That is a ~3× ramp to
+a 0.17 ms floor, saturated by ~40 ms, not a 6× jump to 0.95 ms. Our decode step
+is ≈16 ms — shorter than the saturation point — so each gather read pays ≈0.1 ms
+where a warmed read would cost ≈0.05 ms: a ticker recovers ≈0.05 ms out of
+16 ms, ≈0.3 %, below what our bench can resolve. A paired gather test (eight
+rounds of eight-burst eight-page reads, warmer off then on, interleaved so drift
+cancels, every page cold) saw burst medians swing 1.0-14 ms on identical work
+and the sign of the delta flip between runs: no measurable effect either way.
 
-Every hook our port needs already exists: `kPage`/`kWindowsWorkers`/
-`kReadBatch`/`kBatchJobs` (`src/models/qwen38_flash_next/ngram.cpp:24-38`),
-`Worker()` at `:284`, the arm site at `StartRead`'s `active_ = true` (`:392`),
-`~NgramTable`, and the members `direct_`, `base_offset_`, `pending_`,
-`active_`, `stop_`, `mutex_` (`ngram.hpp:134-155`). Port: `warm_` condvar +
-`warm_armed_` + `warm_until_` + a `warmer_` thread + `KeepWarm()`; arm when
-`direct_ && rows.size() < kBatchJobs`; skip a tick while a gather is in flight
-(`active_ && pending_ != 0`); notify and join in the destructor. Gate: decode
-t/s at tg128. **Before any of it**: time a 4 KiB direct read 40 ms after the
-previous one on this host's drive — if it is still ~0.15 ms there is nothing to
-win and the item closes here.
+Two structural reasons not to want it even at that size: the gather is
+asynchronous (`StartRead` → `ngram_counters_`), so its service time is largely
+hidden behind the rest of the step; and a ticker is a competing request on the
+device at the moment the gather wants the device. This is a different question
+from `docs/models/qwen3.8-flash-next/TTFT-WARM-PATH.md` pass 3 (turn-1's cold
+gather, a page-fault service limit insensitive to reader count): same table,
+steady decode instead of the first pass.
+
+Probes: the method above is the whole probe (single-read gap sweep, then paired
+cold-page gathers with a ticker thread); both touch only model-shard pages and no
+engine, so they are cheap to redo on any host. Re-open only if a host measures a
+real idle cliff — a single 4 KiB read ≥0.5 ms after ≥30 ms idle. The port shape
+if it ever comes back: `warm_` condvar + `warm_armed_`/`warm_until_` + a
+`warmer_` thread + `KeepWarm()` reading one page aligned from `base_offset_ &
+~(kPage - 1)`, armed at `StartRead` when `rows.size() < kBatchJobs`, skipping a
+tick while `active_ && pending_ != 0`, notified and joined in `~NgramTable`
+(anchors `ngram.cpp:24-38`, `Worker()` at `:284`, members `ngram.hpp:134-155`).
 
 ### P13 — Chained recurrent state `GdnChainWords` (part of `524c5bd0`)
 
