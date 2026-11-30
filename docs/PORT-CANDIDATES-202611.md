@@ -144,7 +144,7 @@ drops tokens silently or fails as an opaque GEMM error.
 
 ### P6 — Batch-width-invariant draft-head rounding (upstream `b8c1f090`, PR #1397)
 
-Status: **contract already covered in tree; port only if the check fails**. Our
+Status: **closed by measurement here (2026-11-30); the port is not needed**. Our
 tree has no `mul_mat_vec_q4k_dense` (our
 draft head runs as one routed expert, `executor.cpp:1598`), but the fragile
 pattern is ours too: `kernels/rocm/mmq/mmvq.hip.cpp:505-506`
@@ -165,11 +165,15 @@ the right place: `CheckVectorGrouping` in
 itself (`qfn_mmq_moe_vec(..., tokens = 1, ...)`) and again at widths
 2,3,4,7,8,9,16,31,32,33,64, then `memcmp`s the whole output. Its ids make each
 expert shared by two tokens, which is exactly what routes work into the `split`
-path's `Q4MoeFragment::Dot`. So: run `qwen38_flash_next_routed_wmma_ops_test` at
-the gate. If it passes on the current binary, nothing lands for P6. If it fails
-from width 3 (where `split` starts) or wider, add `Load`/`Accumulate` to our
-`Q4MoeFragment` and switch the `+=` sites (both the `split && !single_request`
-branch and the `else` branch below `:505`) to `Accumulate`.
+path's `Q4MoeFragment::Dot`. Measured on this host: that test ran on the current
+tree (the `gpu-test` build, assertions on) with P10 and P11 in it and exited 0 —
+every vector and routed case within its stated tolerance, so the batch width of a
+decode pass does not move our draft-head logits and nothing lands for P6. The
+fix stays on the shelf in case a future change to `mmvq.hip.cpp:505-506` or
+`vecdotq.hpp:1305` breaks the invariant: add `Load`/`Accumulate` to our
+`Q4MoeFragment` and switch both `+=` sites (the `split && !single_request`
+branch and the `else` branch below `:505`) to `Accumulate`, spelling the product
+and the FMA as two `__builtin_fmaf`s.
 
 ### P7 — Qwen3 (non-3.5) pre-tokenizer split (upstream `a6a3d1be`, PR #1442)
 
@@ -258,16 +262,21 @@ win on TheRock 10.0.
 
 ### P11 — Non-temporal stores of GDN state, rollback snapshot, restored state
 
-Status: **in the tree, unmeasured (2026-11-30)**. Upstream wrote the three GDN
-write-back sites with `__builtin_nontemporal_store` (state store and restored
-state 94.3/63.5 → 87.7/61.8 µs, AR 30.97 → 31.10). Applied at our three
-equivalents: the per-token snapshot row and the state store in `GdnKernel`
-(`kernels/rocm/kernels.hip.cpp:1866-1868`, `:1885-1888`) and
+Status: **in the tree, numerically gated, throughput unmeasured (2026-11-30)**.
+Upstream wrote the three GDN write-back sites with `__builtin_nontemporal_store`
+(state store and restored state 94.3/63.5 → 87.7/61.8 µs, AR 30.97 → 31.10).
+Applied at our three equivalents: the per-token snapshot row and the state store
+in `GdnKernel` (`kernels/rocm/kernels.hip.cpp:1866-1868`, `:1885-1888`) and
 `RestoreGdnState4` (`:1915-1918`). Stores only — arithmetic and its order are
 untouched, so greedy output must stay bit-identical. Every reader is a later
 launch (`GdnEpilogueKernel`, the next token's recurrence) and L1 is invalidated
-at each dispatch, inside a captured graph too. Gate:
-`qwen38_flash_next_gdn_ops_test`, the logit-eval hash, decode A/B.
+at each dispatch, inside a captured graph too. Numerically checked here on the
+tree carrying P10 and P11: `qwen38_flash_next_gdn_ops_test` exited 0, conv versus
+CPU worst relative error 9.6e-06 (n=1) to 1.9e-05 (n=99), row-split state
+8.3e-06 to 1.7e-05, "GDN prefill splits of 99 rows: exact". What is still
+outstanding is the part only a stopped engine can answer — the logit-eval hash
+and the decode A/B, which decide whether their −6.6/−1.7 µs exists on this part
+at all.
 
 ### P12 — `NgramTable::KeepWarm` (part of `524c5bd0`)
 
@@ -342,13 +351,17 @@ survives a measurement here.
 
 ### P16 — Read-ahead dense GEMV and one-row HC down tiles (part of `524c5bd0`)
 
-Status: **open**. `mul_mat_vec_q8_ahead` — a one-row dense GEMV reading 5
-iterations ahead at K2560, 4 at K6144 (head 2.98 → 2.90 ms, AR +0.3 %) — and
-one-row `HcMix` down tiles with four iterations in flight (AR +0.4 %). Note why
-the second needed care: fast math had contracted its accumulation into
-`fma(dw*dot, dx, sum)`, so the fix spells the product and the FMA separately
-behind a register barrier. That is P6's class of bug: run P6's width-invariance
-test before this item touches the same kernels.
+Status: **half already ours**. Their half that is gone: `mul_mat_vec_q8_ahead`, a
+one-row dense GEMV reading 5 iterations ahead at K2560 / 4 at K6144 (head 2.98 →
+2.90 ms, AR +0.3 %), exists here as `mul_mat_vec_q8_ahead<20>`
+(`src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp:96`, dispatched at
+`:656`) — a deeper read-ahead than upstream asked for, so that half needs no
+port. What remains is the one-row `HcMix` down tile with four iterations in
+flight (their AR +0.4 %). Note why it needed care: fast math had contracted its
+accumulation into `fma(dw*dot, dx, sum)`, so the fix spells the product and the
+FMA separately behind a register barrier. That is P6's class of bug: P6's
+width-invariance check is `routed_wmma_ops_test`'s `CheckVectorGrouping`, which
+already runs in this tree — run it before this item touches the same kernels.
 
 ### P17 — MoE epilogue as the next layer's mixer phase (part of `524c5bd0`)
 
@@ -368,6 +381,23 @@ sketch logit, sampled drafts keeping the dense head (602 → 361 µs, MTP +1.3 %
 Our tree already screens the draft head (`--mtp-head-proxy`, screened-logit seal
 and canonical proxy requant, `a61250d0`), so their +1.3 % is measured against
 *no* sketch at all. A/B theirs against ours and keep one.
+
+A second, independent implementation landed six hours later on their other
+model (`f79f98a0`, #1500, inkling2 DSpark), which is why this item stays open
+rather than being written off as one engine's quirk: a 42.7 MB sketch replaces a
+160 MB dense head read per drafter step, four levels per 32-weight group with an
+8-bit log step taken under the row's largest value, and every row within 10 of
+the largest sketched logit is handed the dense head's logit bit for bit
+(`RescoreArgmax` repeats the GEMV's FMA chains and the argmax sum). Measured
+there: the dense argmax sat at most 4.9 below the sketch's largest (mean sketch
+error 1.2 logits), about 200 rows were rescored per step, and proposals and
+acceptance were identical to the dense head. Sampled proposals keep the dense
+head, as here. Their check is a model-free GPU test
+(`inkling2_dspark_head_test`: every rescored row equals the dense logit bit for
+bit, the others keep their sketched logits, an infinite margin reproduces the
+dense token and confidence) — a good template if this item is ever taken here,
+where the head GEMV reads every row of a ≈248k-row matrix per token
+(`docs/LINUX-PERF-PORT.md` open item 3).
 
 ### P19 — Split snapshot copies at KV mapping boundaries (upstream `9c585ace`, #1368)
 
@@ -398,6 +428,40 @@ random 0.92 MB blocks; a token reads ≈6.55 GB (27.2 ms at 241 GB/s) plus 112 M
 of recurrent state per pass; a GDN fused launch is 23.4 µs empty plus 0.8 µs per
 chained row; at 121 VGPRs only 98-120 of 156 blocks are resident.
 
+## Sweep 2026-11-30b: upstream after #1459 (`524c5bd0..db13f9a7`)
+
+19 commits, Nov 29 15:11 → Nov 30 14:17. One touches a technique this fork
+shares: `f79f98a0` #1500 (inkling2 DSpark drafter), recorded under P18 as a
+second confirmation of the sketch head. Its two other techniques were checked
+rather than assumed, and both are already our shape:
+
+- *Per-KV-head drafter attention* (their kept kernel: one block per KV head and
+  split, each 32-key tile of K and V loaded to LDS once for the group's 24 query
+  rows; 356 µs at a 16,384-token context and 657 µs at 32,000, against 747 and
+  1,415 when every query head read its KV head). Ours already groups the query
+  heads of one KV head per block: `AttentionKernel<kGroup>`
+  (`kernels/rocm/kernels.hip.cpp:3206`) derives `kvh = h0 / (heads / kv_heads)`
+  (`:3227`) and dispatches `<2>` for one or two rows, `<4>` for wider
+  verification batches (`:8429-8444`: "Query heads sharing a KV head share each
+  block's K/V loads"). What is untested here is the *width*: their step from 32
+  to 64 or 128 splits was +13 % and +36 % on that kernel at 16K. Recorded as
+  **P20 — attention group width**, a tuning pass over the existing template
+  (`kGroup` 2/4 and an 8 variant at d32K and d128K), not a port. Their flat
+  variants from the same batch, so nobody re-tries them here: per-query-head with
+  keys across lanes 725-849 µs against 718; one KV head plus its three query
+  heads reading through L0 instead of LDS 887-1,095 against 812; drafter Q8_0
+  rows repacked at load into 16-row tiles of aligned 32-byte quants with the
+  scales apart — equal (gate/up 204 against 206 GB/s, qkv 163 against 194);
+  value sums in F16 WMMA 375 against 354-364 at 16K; and target decode attention
+  issuing the next tile's K after the score WMMA and its V after the value sums —
+  slower everywhere (20.20/23.09/25.51 → 20.79/24.14/26.60 ms per token).
+- *Producer-side Q8 quantization* (the kernels producing a Q8_0 product's input
+  also quantize it in the product's scratch layout, so the product launches
+  alone). Ours already: the projection epilogue writes the exact Q8_1 rows that a
+  decode-sized projection consumes (`kernels/rocm/batch.cpp:158-167`,
+  `mixed_q8_ready_`; the no-padding rule they rely on is at
+  `kernels/rocm/executor.cpp:164-168`).
+
 ## Do not port (decided, with reason)
 
 | Upstream | Change | Why not |
@@ -418,6 +482,10 @@ chained row; at 121 VGPRs only 98-120 of 156 blocks are resident.
 | `b893671b` #1450 | HTTP head terminator | Rust server path; this fork's HTTP layer is not that code |
 | `3a6897bb` #1369 | — | already ours (`0060c411`) |
 | `18376314` #1494, `80cee6f9` #1485 | bench timing fixes | their bench harness; ours measures differently. Revisit only if our bench numbers drift |
+| `db13f9a7` #1496 | skip clearing context fit scratch arrays | edits `src/sched/prefill_rate.hpp`; this fork has no `src/sched/` |
+| `c17b9e77` #1501 | Base64 decode loop without string fill | same reason as `5347f9c2` above: no `src/core/base64.*` here |
+| `87c68079` #1487 | bound the wait for a partial keep-alive request head | their Rust `http_server/src/connection.rs`; our HTTP layer is `src/cli/serve/http_server.cpp`. Re-open only if a stalled keep-alive connection is actually observed here |
+| `7a5fc512` #1440 | ban the tool-call marker under `tool_choice: none` | their fix sits in the constraint automaton (`src/core/json_constraint.{cpp,hpp}`) and `src/core/sampling.cpp`, neither of which exists here, and our parse path is already gated: `ParseQwenCalls`/`ParseDsmlCalls` run only when `choice != ToolChoice::kNone` (`src/cli/serve/openai_chat.cpp:1304-1310`) |
 | inkling2 perf/fixes, Rust refactors (#1393 #1398 #1400 #1411 #1514-1526), cache fixes #1444 #1448 #1449 #1471 #1474 #1476 #1478 #1479 #1480 #1482 #1490, rerank #1443, Prometheus #1416 #1456, realtime #1422 #1426 | — | other model, other core, or subsystems absent here (same reason as the cache rows above) |
 
 ## Rules that apply to every port above
@@ -426,6 +494,16 @@ chained row; at 121 VGPRs only 98-120 of 156 blocks are resident.
   Conventional Commits single line, push as `jaacMusic` to `origin`.
 - One engine process at a time: check `tasklist /fi "imagename eq gufo.exe"` —
   a second copy fails to load (weights do not fit twice in unified memory).
+- Gate split (learned 2026-11-30): the `qwen38_flash_next_*_ops_test` binaries
+  take no model argument and are already built under `build/gpu-test`, so a
+  numerical gate (P6's width invariance, P11's GDN state round-trip) runs while
+  the serving engine still serves this session — build only the test target,
+  never `gufo`, whose executable is locked while it runs. Only throughput A/B and
+  the logit-eval hash need the engine stopped.
+- Upstream's numbers are not comparable to ours line for line: their bench is
+  `bench -p 128 -n 256 -r 1` on ROCm 10.1 Linux, ours is the shapes below on
+  TheRock 10.0. Before believing any expected %, run their shape on the current
+  binary and take the difference from there.
 - Quality gate: teacher-forced `--logit-eval` with per-row logit hash, greedy
   token identity vs the pre-change binary. Every P1-P6 item above is either
   exact (prefetch, `kListRows`) or a fail-fast/message change, so greedy output
