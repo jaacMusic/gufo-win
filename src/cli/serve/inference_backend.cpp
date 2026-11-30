@@ -2793,6 +2793,19 @@ public:
         model_, std::move(snapshot), qfn.position());
   }
 
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> SnapshotSplit(
+      const TextRunnerState& state,
+      std::promise<void>* release) const override {
+    const auto& qfn = RequireQwenFlashNextState(state);
+    std::string error;
+    auto snapshot = qfn.session().SaveSnapshot(&error, release);
+    if (snapshot == nullptr) {
+      throw std::runtime_error("Qwen3.8-Flash-Next snapshot failed: " + error);
+    }
+    return std::make_unique<QwenFlashNextTextRunnerSnapshot>(
+        model_, std::move(snapshot), qfn.position());
+  }
+
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override {
     const auto* qfn_snapshot =

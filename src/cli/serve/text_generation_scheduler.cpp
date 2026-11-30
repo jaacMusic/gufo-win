@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "src/cli/serve/stop_sequences.hpp"
+#include "src/core/ttft_probe.hpp"
 
 namespace gufo::server {
 namespace {
@@ -1281,12 +1282,22 @@ struct TextGenerationScheduler::Impl {
         auto request = std::move(capturing.front());
         capturing.pop_front();
         if (request->runner_request.SnapshotPending()) {
+          // Parked on a split-phase capture: block until its mutable regions
+          // are host-safe instead of spinning on coarse timer ticks, then
+          // continue the request in this same pass.
+          request->runner_request.WaitSnapshotReady();
+        }
+        if (request->runner_request.SnapshotPending()) {
           capturing.push_back(std::move(request));
-        } else if (!CompleteIfStopped(request)) {
-          if (request->runner_request.prefill_complete())
-            decoding.push_back(std::move(request));
-          else
-            prefilling.push_back(std::move(request));
+        } else {
+          if (ttft_probe::On())
+            ttft_probe::Log("cap-exit", ttft_probe::NowMs(), 0);
+          if (!CompleteIfStopped(request)) {
+            if (request->runner_request.prefill_complete())
+              decoding.push_back(std::move(request));
+            else
+              prefilling.push_back(std::move(request));
+          }
         }
       }
       Admit(prefilling, decoding, capturing.size(), stop_token);

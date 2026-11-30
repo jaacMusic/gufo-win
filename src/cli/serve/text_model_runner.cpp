@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -16,6 +17,7 @@
 
 #include "src/cli/serve/continuation_disk_store.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/core/ttft_probe.hpp"
 
 namespace gufo::server {
 
@@ -539,6 +541,18 @@ std::unique_ptr<TextRunnerSnapshot> TextModelRunner::Snapshot(
   throw std::logic_error("text runner does not support snapshots");
 }
 
+std::unique_ptr<TextRunnerSnapshot> TextModelRunner::SnapshotSplit(
+    const TextRunnerState& state, std::promise<void>* release) const {
+  auto snapshot = Snapshot(state);
+  if (release != nullptr) {
+    try {
+      release->set_value();
+    } catch (const std::future_error&) {
+    }
+  }
+  return snapshot;
+}
+
 std::size_t TextModelRunner::SnapshotPayloadBytes(
     const TextRunnerState&) const {
   throw std::logic_error("text runner does not support snapshot sizing");
@@ -684,6 +698,9 @@ struct TextRunnerPool::Request::Impl {
           std::span<const TextRunnerToken>(prompt).first(prefill_offset));
     }
     ngram_baseline = runner->NgramRows(state);
+    std::promise<void> ready;
+    ready.set_value();
+    release_future_ = ready.get_future();
   }
 
   ~Impl() {
@@ -798,10 +815,33 @@ struct TextRunnerPool::Request::Impl {
       // A warm prefill must await its fallback before mutating recurrent
       // state. Run that copy on this worker instead of starting a thread
       // only to join it. Post-token captures remain asynchronous.
+      mutable_release_ = std::promise<void>();
+      release_future_ = mutable_release_.get_future();
+      snapshot_capture_active = true;
       snapshot_future = std::async(
           wait ? std::launch::deferred : std::launch::async,
-          [owner = runner, state] { return owner->Snapshot(*state); });
+          [this, owner = runner, state] {
+            const double t0 = ttft_probe::NowMs();
+            ttft_probe::Log("capture-run-begin", t0, 0);
+            std::unique_ptr<TextRunnerSnapshot> snap;
+            try {
+              snap = owner->SnapshotSplit(*state, &mutable_release_);
+            } catch (...) {
+              try {
+                mutable_release_.set_value();
+              } catch (const std::future_error&) {
+              }
+              throw;
+            }
+            ttft_probe::Log("capture-run-end", t0, 0, ttft_probe::NowMs() - t0);
+            return snap;
+          });
     } catch (...) {
+      snapshot_capture_active = false;
+      try {
+        mutable_release_.set_value();
+      } catch (const std::future_error&) {
+      }
       disk_capture.reset();
       if (retain_snapshot)
         lease.SkipSnapshot(SnapshotEventReason::kCaptureFailure, snapshot_bytes,
@@ -809,12 +849,32 @@ struct TextRunnerPool::Request::Impl {
     }
   }
 
+  /// Waits only for the capture's mutable regions: the request may continue
+  /// while the append-only caches finish copying on the capture worker.
+  void ReleasePromptSnapshot() noexcept {
+    if (!snapshot_capture_active)
+      return;
+    const double t_release = ttft_probe::NowMs();
+    try {
+      if (release_future_.valid())
+        release_future_.wait();
+    } catch (...) {
+    }
+    ttft_probe::Log("prefill-release", t_release, 0,
+                    ttft_probe::NowMs() - t_release);
+  }
+
   void FinishPromptSnapshot() noexcept {
+    if (!snapshot_capture_active)
+      return;
+    snapshot_capture_active = false;
+    const double t_join = ttft_probe::NowMs();
     try {
       prompt_snapshot = snapshot_future.get();
     } catch (...) {
       prompt_snapshot.reset();
     }
+    ttft_probe::Log("capture-join", t_join, 0, ttft_probe::NowMs() - t_join);
     snapshot_metrics.snapshot_ms +=
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - snapshot_start)
@@ -1111,6 +1171,12 @@ struct TextRunnerPool::Request::Impl {
   }
   bool prompt_snapshot_attempted{false};
   std::shared_ptr<const TextRunnerSnapshot> prompt_snapshot;
+  /// Split capture release: fulfilled once the capture worker has moved every
+  /// mutable region of the frozen state to host memory. The next prefill pass
+  /// may then overwrite them while the append-only caches keep copying.
+  std::promise<void> mutable_release_;
+  std::shared_future<void> release_future_;
+  bool snapshot_capture_active{false};
   TextRunnerPool::Request::CommitMetrics snapshot_metrics;
   std::size_t snapshot_bytes{0};
   bool retain_snapshot{false};
@@ -1145,9 +1211,27 @@ bool TextRunnerPool::Request::PreparePromptSnapshot() {
 }
 
 bool TextRunnerPool::Request::SnapshotPending() const {
-  return impl_ && impl_->snapshot_future.valid() &&
+  if (!impl_)
+    return false;
+  // Split-phase capture: the next pass may start once the mutable regions
+  // have reached host memory; the append-only tail keeps copying past that
+  // point on its own stream and is joined before publication.
+  if (impl_->snapshot_capture_active && impl_->release_future_.valid())
+    return impl_->release_future_.wait_for(std::chrono::seconds(0)) !=
+           std::future_status::ready;
+  return impl_->snapshot_future.valid() &&
          impl_->snapshot_future.wait_for(std::chrono::seconds(0)) !=
              std::future_status::ready;
+}
+
+void TextRunnerPool::Request::WaitSnapshotReady() const noexcept {
+  if (impl_ && impl_->snapshot_capture_active &&
+      impl_->release_future_.valid()) {
+    try {
+      (void)impl_->release_future_.wait();
+    } catch (const std::future_error&) {
+    }
+  }
 }
 
 std::optional<TextDecodeSelection>
@@ -1265,7 +1349,14 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
 
   // Stop exactly on the next shared-prefix boundary so it can be persisted.
   // Direct callers join any capture before mutating its borrowed state.
-  impl_->CapturePromptSnapshot();
+  const double t_entry = ttft_probe::NowMs();
+  ttft_probe::Log("prefill-enter", t_entry, impl_->prefill_offset,
+                  double(max_input_tokens));
+  if (impl_->snapshot_capture_active)
+    impl_->ReleasePromptSnapshot();
+  else
+    impl_->CapturePromptSnapshot();
+  ttft_probe::Log("prefill-join", t_entry, 0, ttft_probe::NowMs() - t_entry);
   const auto snapshot_position = impl_->snapshot_tokens.size();
   if (impl_->prefill_offset < snapshot_position)
     max_input_tokens =
@@ -1317,9 +1408,16 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   } clear_yield{lookahead_state};
   if (yield && yield_slice_tokens != 0)
     lookahead_state.SetPrefillYield(yield_slice_tokens, std::move(yield));
+  const double t_pass = ttft_probe::NowMs();
   auto step = impl_->runner->Prefill(
       dynamic_cast<TextRunnerState&>(impl_->lease.state()), model_prompt,
       impl_->prefill_offset, max_input_tokens);
+  ttft_probe::Log("prefill-pass", t_pass, step.consumed_tokens,
+                  ttft_probe::NowMs() - t_pass);
+  // Join and publish the boundary capture now that its frozen-state copies no
+  // longer race the pass (split-phase release; see ReleasePromptSnapshot).
+  if (impl_->snapshot_capture_active)
+    impl_->CapturePromptSnapshot();
   const std::size_t maximum_consumed = std::min(remaining, max_input_tokens);
   if (step.consumed_tokens == 0 || step.consumed_tokens > maximum_consumed) {
     throw std::runtime_error(
@@ -1365,8 +1463,11 @@ TextDecodeSelection TextRunnerPool::Request::SelectNext() {
   }
 
   impl_->state_reusable = false;
+  const double t_sel = ttft_probe::NowMs();
   auto selection = impl_->runner->SelectNext(
       dynamic_cast<TextRunnerState&>(impl_->lease.state()), impl_->sampler);
+  ttft_probe::Log("select-next", t_sel, impl_->generated.size(),
+                  ttft_probe::NowMs() - t_sel);
   impl_->state_reusable = true;
   if (selection.stop) {
     impl_->stopped = true;

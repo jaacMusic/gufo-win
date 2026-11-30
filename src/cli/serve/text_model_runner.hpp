@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -387,6 +388,12 @@ public:
   /// shared execution scratch; other sessions may execute concurrently.
   [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const;
+  /// Snapshot variant that fulfills `release` once every region a following
+  /// prefill pass could overwrite has reached host memory. The returned
+  /// snapshot completes later on the capture worker. The default ignores the
+  /// split and signals `release` together with the finished snapshot.
+  [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> SnapshotSplit(
+      const TextRunnerState& state, std::promise<void>* release) const;
   virtual void RestoreOrFork(TextRunnerState& state,
                              const TextRunnerSnapshot& snapshot) const;
 
@@ -490,6 +497,10 @@ public:
     /// Starts capture and polls completion without blocking other sessions.
     [[nodiscard]] bool PreparePromptSnapshot();
     [[nodiscard]] bool SnapshotPending() const;
+    /// Blocks until a split-phase capture's mutable regions are host-safe so
+    /// the scheduler resumes the request without polling timer ticks. No-op
+    /// when no split capture is active.
+    void WaitSnapshotReady() const noexcept;
     void Invalidate() noexcept;
 
   private:

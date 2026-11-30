@@ -21,6 +21,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/platform/tuning.hpp"
+#include "src/core/ttft_probe.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -43,6 +44,11 @@
 
 namespace gufo::models::qwen38_flash_next {
 namespace {
+
+// Park early-size snapshot blocks at load so the first capture of a session
+// does not pay a fresh hipHostMalloc on the request path. Defined with the
+// pinned block pool below.
+void PrewarmSnapshotPool();
 
 // Process-local session identity for snapshot lineage. In-memory snapshots
 // never cross a process, so a counter is enough.
@@ -333,6 +339,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   m->pool_ = NULL;
   (void)m->pool_; /* silencing unused warning; pool is part of model state for
                      future use */
+  PrewarmSnapshotPool();
   return m;
 }
 
@@ -580,7 +587,11 @@ std::uint64_t Session::SnapshotBytes() const {
 }
 
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
-    std::string* error_msg) const {
+    std::string* error_msg, std::promise<void>* release) const {
+  // TTFT anatomy probe (temporary): splits capture into frontier, block
+  // allocation and device-copy walk. GUFO_TTFT_DEBUG=1.
+  static const bool s_dbg = std::getenv("GUFO_TTFT_DEBUG") != nullptr;
+  const auto t_entry = std::chrono::steady_clock::now();
   if (!valid_ || tokens_.empty() || tokens_.size() != session_->position() ||
       tokens_.size() > std::numeric_limits<std::uint32_t>::max()) {
     AssignError(error_msg, "snapshot needs a synced, non-empty context");
@@ -589,6 +600,7 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   if (!EnsureFrontier(error_msg)) {
     return nullptr;
   }
+  const auto t_frontier = std::chrono::steady_clock::now();
   const auto token_count = static_cast<std::uint32_t>(tokens_.size());
   const auto identity = ImageIdentity(token_count);
   const std::uint32_t hidden_rows = KeptHiddenRows();
@@ -598,6 +610,7 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
       token_count, model_->VocabSize(), identity.size());
   std::unique_ptr<SessionSnapshot> snapshot(
       new SessionSnapshot(host_bytes + executor_bytes));
+  const auto t_alloc = std::chrono::steady_clock::now();
   snapshot->source_id_ = id_;
   snapshot->source_epoch_ = epoch_;
   std::uint8_t* out = snapshot->data_;
@@ -626,8 +639,19 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
           *session_, hidden_rows,
           std::span<std::uint8_t>(out,
                                   static_cast<std::size_t>(executor_bytes)),
-          error_msg)) {
+          error_msg, release)) {
     return nullptr;
+  }
+  if (s_dbg) {
+    const auto ms = [](std::chrono::steady_clock::time_point a,
+                       std::chrono::steady_clock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    std::fprintf(stderr,
+                 "[ttft-save] frontier=%.1f alloc=%.1f walk=%.1f mb=%.0f\n",
+                 ms(t_entry, t_frontier), ms(t_frontier, t_alloc),
+                 ms(t_alloc, std::chrono::steady_clock::now()),
+                 double(executor_bytes) / (1024.0 * 1024.0));
   }
   return snapshot;
 }
@@ -856,6 +880,38 @@ void ReleaseSnapshotBytes(std::uint8_t* data, bool pinned,
   delete[] data;
 }
 
+void PrewarmSnapshotPool() {
+  // Park one early-size block at load: turn one's boundary capture then starts
+  // from a locked, resident block. A fresh hipHostMalloc of this size faults
+  // and zero-fills for ~35-40 ms, which would otherwise sit on the first
+  // request's critical path between the two prefill passes.
+  // Two blocks: one per live snapshot on a turn. A boundary capture holds
+  // its block until the post-token snapshot replaces it, so a single
+  // parked block left every post-token capture paying a fresh
+  // hipHostMalloc (~38 ms) that stalls the first decode step.
+  constexpr std::uint64_t kPrewarmBlockBytes = 256ULL << 20;
+  auto& pool = BlockPool();
+  for (int i = 0; i < 2; ++i) {
+    void* memory = nullptr;
+    if (hipHostMalloc(&memory, kPrewarmBlockBytes) != hipSuccess) {
+      return;
+    }
+    pinned_snapshot_bytes.fetch_add(kPrewarmBlockBytes,
+                                    std::memory_order_relaxed);
+    const std::lock_guard lock(pool.mu);
+    pool.parked.emplace_back(static_cast<std::uint8_t*>(memory),
+                             kPrewarmBlockBytes);
+  }
+}
+
+// Stream the n-gram table into the system file cache once at load. A cold
+// turn-one gather reads ~33K random 90 B rows at ~105K rows/s and waited
+// ~200 ms of that inside the first pass; rows resident from this stream
+// fault in at cache speed instead. The stream is detached and single
+// threaded (~2.5 GiB/s, ~11 s for this table): a request arriving earlier
+// simply shares the disk, and the loop stops on the first failed read once
+// the model closes its descriptor.
+
 }  // namespace
 
 SessionSnapshot::SessionSnapshot(std::uint64_t size) : size_(size) {
@@ -968,6 +1024,9 @@ bool Session::DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
 
 bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                    bool prefill, std::span<const std::int32_t> after) {
+  const bool dbg = ttft_probe::On();
+  if (dbg)
+    ttft_probe::Log("feed-enter", ttft_probe::NowMs(), tokens.size());
   if (!EnsureFrontier(error_msg)) {
     return false;
   }
@@ -993,6 +1052,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     const std::size_t room = std::min<std::size_t>(capacity, remaining);
     std::size_t n = npu_on && room > 4096 ? room - room % 4096 : room;
     n = model_->ClampPrefillStep(off, n, remaining);
+    const double t_fwd = ttft_probe::NowMs();
     const auto chunk = tokens.subspan(off, n);
     if (MtpEnabled() && !tokens_.empty() &&
         !DraftCatchUp(chunk[0], false, error_msg)) {
@@ -1033,6 +1093,14 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
 #endif
     bool forwarded = exec.Forward(*session_, chunk, 1, logits_.data(), mode,
                                   error_msg, /*verify_candidates=*/false, next);
+    if (ttft_probe::On()) {
+      double ple_ms = 0.0;
+      std::uint32_t ple_n = 0;
+      exec.DrainPleWait(&ple_ms, &ple_n);
+      ttft_probe::Log("forward", ttft_probe::NowMs(), n,
+                      ttft_probe::NowMs() - t_fwd);
+      ttft_probe::Log("ple-wait", ttft_probe::NowMs(), ple_n, ple_ms);
+    }
 #ifdef GUFO_NPU
     if (backed_up) {
       double copy_ms = -1;

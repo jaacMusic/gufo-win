@@ -29,6 +29,13 @@ public:
     Check(hipStreamSynchronize(stream_));
   }
 
+  /// Queues a copy without waiting; Flush drains everything staged so far.
+  void Stage(void* destination, const void* source, std::size_t bytes) {
+    Check(hipMemcpyAsync(destination, source, bytes, hipMemcpyDeviceToHost,
+                         stream_));
+  }
+  void Flush() { Check(hipStreamSynchronize(stream_)); }
+
   void Copy2D(void* destination, std::size_t destination_pitch,
               const void* source, std::size_t source_pitch, std::size_t width,
               std::size_t height, hipMemcpyKind kind = hipMemcpyDeviceToHost) {

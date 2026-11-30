@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <span>
 #include <string>
@@ -299,8 +300,12 @@ public:
   /// Captures the whole context (tokens, device caches and recurrent
   /// state, draft-block state, last logits) into host memory. The
   /// speculative length controller is preserved for stochastic replay.
+  /// When `release` is set, it is fulfilled once the mutable regions of the
+  /// capture have reached host memory; the returned snapshot completes later
+  /// on the capture worker.
   [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
-      std::string* error_msg = nullptr) const;
+      std::string* error_msg = nullptr,
+      std::promise<void>* release = nullptr) const;
   /// Replaces this session's context with a snapshot of the same model.
   /// Image snapshots require matching consumed images via ConfigureVision;
   /// the attached prompt may append future images. Pixels are not serialized.

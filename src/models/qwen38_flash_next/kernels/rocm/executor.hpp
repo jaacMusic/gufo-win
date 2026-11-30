@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <span>
 #include <string>
@@ -387,7 +388,8 @@ public:
   [[nodiscard]] bool SaveSnapshot(const Session& session,
                                   std::uint32_t hidden_rows,
                                   std::span<std::uint8_t> payload,
-                                  std::string* error_msg) const;
+                                  std::string* error_msg,
+                                  std::promise<void>* release = nullptr) const;
   /// Reuse at most the rollback rows needed by the restored operation;
   /// restoration never grows scratch. Callers derive this bound from the
   /// restored policy (or the concrete verifier width in a diagnostic).
@@ -420,6 +422,15 @@ public:
     return options_.max_speculative;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
+
+  /// Reads the n-gram row waits blocked since the last drain (milliseconds and
+  /// count); consumed by the TTFT probe only.
+  void DrainPleWait(double* ms, std::uint32_t* n) const {
+    *ms = ple_wait_ms_;
+    *n = ple_waits_;
+    ple_wait_ms_ = 0.0;
+    ple_waits_ = 0;
+  }
 
 private:
   Executor() = default;
@@ -824,6 +835,8 @@ private:
   mutable std::vector<std::uint32_t> host_rows_;
   mutable std::vector<NgramGatherOwner> ngram_owners_;
   mutable bool ple_pending_{false};
+  mutable double ple_wait_ms_{0.0};
+  mutable std::uint32_t ple_waits_{0};
   /// The rows a prefill chunk reads are a pure function of its tokens and
   /// the n-gram history before them, so prefetched rows are claimed only by
   /// a batch with that history whose tokens extend, or are extended by, the

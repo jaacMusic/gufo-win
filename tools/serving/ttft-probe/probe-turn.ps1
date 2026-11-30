@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 $exe = Join-Path $Root 'build\release\gufo.exe'
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $env:PATH = "$(Split-Path $exe -Parent);$HipBin;$env:PATH"
+$env:GUFO_TTFT_DEBUG = '1'  # per-chunk/capture timestamps -> serve-turn.err
 
 $body = (Get-Content (Join-Path $Root 'docs\TESTING.md') -Raw)
 $text = ''
@@ -44,7 +45,8 @@ try {
     -ContentType 'application/json' -Body ((Payload $turn1) -replace '"model":\s*"gufo"', ('"model":"' + $served + '"')) -TimeoutSec 600
   $reply = $r1.choices[0].message.content
   $g = $r1.usage.gufo
-  "turn1 cold: ttft_ms=$($g.ttft_ms) prefill_chunks=$($g.prefill_chunks) hit=$($g.cache_hit) snapshot_ms=$($g.cache_snapshot_ms)"
+  $g | ConvertTo-Json -Depth 4 | Set-Content "$Dir\turn1-metrics.json"
+  "turn1 cold: ttft_ms=$($g.ttft_ms) prefill_ms=$([math]::Round($g.prefill_ms,1)) prefill_chunks=$($g.prefill_chunks) hit=$($g.cache_hit) snapshot_ms=$($g.cache_snapshot_ms) queue_ms=$([math]::Round($g.queue_ms,1))"
 
   $turn2 = @(
     @{ role = 'user'; content = $text },
@@ -69,6 +71,17 @@ try {
     -ContentType 'application/json' -Body ((Payload $turn3) -replace '"model":\s*"gufo"', ('"model":"' + $served + '"')) -TimeoutSec 600
   $g = $r3.usage.gufo
   "turn3: ttft_ms=$($g.ttft_ms) prefill_ms=$([math]::Round($g.prefill_ms,1)) prefill_chunks=$($g.prefill_chunks) prefill_tokens=$($g.prefill_tokens) hit=$($g.cache_hit) miss=$($g.cache_miss_reason) restore_ms=$($g.cache_restore_ms)"
+
+  # turn4: same text rotated so every token differs from turn1's session -> a
+  # fresh ~2064-token pass in a warm process with the n-gram rows already
+  # cached. If this pass matches the bench rate (1268 ms) the turn1 gap was
+  # cold-process I/O/page effects; if it stays ~1590 the gap is the pass itself.
+  $rotated = $text.Substring(4300) + $text.Substring(0, 4300) + ' Marker FOUR.'
+  $turn4 = @(@{ role = 'user'; content = $rotated })
+  $r4 = Invoke-RestMethod 'http://127.0.0.1:8899/v1/chat/completions' -Method Post `
+    -ContentType 'application/json' -Body ((Payload $turn4) -replace '"model":\s*"gufo"', ('"model":"' + $served + '"')) -TimeoutSec 600
+  $g4 = $r4.usage.gufo
+  "turn4 rotated: ttft_ms=$($g4.ttft_ms) prefill_ms=$([math]::Round($g4.prefill_ms,1)) prefill_chunks=$($g4.prefill_chunks) hit=$($g4.cache_hit) queue_ms=$([math]::Round($g4.queue_ms,1)) ngram_hits=$($g4.ngram_cache_hits) ngram_reads=$($g4.ngram_disk_reads)"
 } finally {
   Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
 }

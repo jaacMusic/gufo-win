@@ -25,7 +25,11 @@ constexpr std::size_t kPage = 4096;
 // Next-chunk prefetch hides large gathers behind the current transformer
 // pass. More readers increased CPU work without improving served prefill.
 constexpr std::size_t kWorkers = 32;
-[[maybe_unused]] constexpr std::size_t kWindowsWorkers = 128;
+// Plain-file microbenchmarks scale to ~209K random reads/s at 256 threads,
+// but in-engine gathers are slower at 256 than at 128 (~57K vs ~105K rows/s
+// measured on the served turn): the batched queue plus cache-manager faults
+// convoy with more workers. Keep 128 until the gather model changes.
+constexpr std::size_t kWindowsWorkers = 128;
 constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kBatchJobs = 1024;
 constexpr std::size_t kCacheBytes = 8 * 1024 * 1024;

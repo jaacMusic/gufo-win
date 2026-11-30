@@ -22,6 +22,7 @@
 #include "qfn_mmq.h"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/core/platform/tuning.hpp"
+#include "src/core/ttft_probe.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/trace.hpp"
@@ -2369,6 +2370,7 @@ bool Executor::WaitFlag(std::uint32_t want, const char* what,
 }
 
 bool Executor::WaitPle(std::string* error_msg) const {
+  const double t_ple = ttft_probe::On() ? ttft_probe::NowMs() : 0.0;
   // Tuning::flush_before_wait: HIP on Windows batches launches until a
   // flush. Without one, the layers queued before this wait (the decode
   // prefix graph, eager prefill layers) would only start at the next
@@ -2398,6 +2400,10 @@ bool Executor::WaitPle(std::string* error_msg) const {
     ok = ngram_->WaitRead();
   }
   ple_pending_ = false;
+  if (ttft_probe::On()) {
+    ++ple_waits_;
+    ple_wait_ms_ += ttft_probe::NowMs() - t_ple;
+  }
   if (!ok) {
     AssignError(error_msg, "n-gram table read failed");
   }
@@ -4473,7 +4479,8 @@ std::uint64_t Executor::SnapshotBytes(const Session& session,
 
 bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
                             std::span<std::uint8_t> payload,
-                            std::string* error_msg) const {
+                            std::string* error_msg,
+                            std::promise<void>* release) const {
   if (!UsePrimaryStream(error_msg)) {
     return false;
   }
@@ -4511,14 +4518,59 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     std::memcpy(payload.data() + payload.size() - grid_bytes,
                 session.VisionLayout().images.data(), grid_bytes);
   }
-  return WalkSnapshot(h, &session,
-                      [&](void* device, std::uint64_t offset,
-                          std::uint64_t bytes, const char*, bool) {
-                        if (!session.CheckCancellation(error_msg))
-                          return false;
-                        transfer.Copy(payload.data() + offset, device, bytes);
-                        return true;
-                      }) != 0;
+  // TTFT anatomy probe (temporary): regions copied and per-region cost.
+  static const bool s_dbg = std::getenv("GUFO_TTFT_DEBUG") != nullptr;
+  const auto t_walk = std::chrono::steady_clock::now();
+  std::size_t regions = 0;
+  bool walked = false;
+  if (release == nullptr) {
+    walked =
+        WalkSnapshot(h, &session,
+                     [&](void* device, std::uint64_t offset,
+                         std::uint64_t bytes, const char*, bool) {
+                       if (!session.CheckCancellation(error_msg))
+                         return false;
+                       transfer.Copy(payload.data() + offset, device, bytes);
+                       ++regions;
+                       return true;
+                     }) != 0;
+  } else {
+    // Split-phase capture: copy the mutable regions (GDN conv and recurrent
+    // state, PLE history, pooled keys, draft caches) first, make them
+    // host-visible, then release the request for its next pass. The
+    // append-only caches hold rows the request cannot overwrite.
+    auto walk_pass = [&](bool append_only_pass) {
+      return WalkSnapshot(
+          h, &session,
+          [&](void* device, std::uint64_t offset, std::uint64_t bytes,
+              const char*, bool append_only) {
+            if (append_only != append_only_pass)
+              return true;
+            if (!session.CheckCancellation(error_msg))
+              return false;
+            transfer.Stage(payload.data() + offset, device, bytes);
+            ++regions;
+            return true;
+          });
+    };
+    const std::size_t first = walk_pass(false);
+    transfer.Flush();
+    try {
+      release->set_value();
+    } catch (const std::future_error&) {
+    }
+    const std::size_t second = first != 0 ? walk_pass(true) : 0;
+    transfer.Flush();
+    walked = first != 0 && second != 0;
+  }
+  if (s_dbg) {
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t_walk)
+                          .count();
+    std::fprintf(stderr, "[ttft-walk] regions=%zu ms=%.1f ms/region=%.2f\n",
+                 regions, ms, regions ? ms / double(regions) : 0.0);
+  }
+  return walked;
 }
 
 bool Executor::RestoreSnapshot(Session& session,
