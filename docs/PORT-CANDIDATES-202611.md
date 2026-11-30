@@ -542,11 +542,24 @@ rather than assumed, and both are already our shape:
   (`kernels/rocm/kernels.hip.cpp:3206`) derives `kvh = h0 / (heads / kv_heads)`
   (`:3227`) and dispatches `<2>` for one or two rows, `<4>` for wider
   verification batches (`:8429-8444`: "Query heads sharing a KV head share each
-  block's K/V loads"). What is untested here is the *width*: their step from 32
-  to 64 or 128 splits was +13 % and +36 % on that kernel at 16K. Recorded as
-  **P20 — attention group width**, a tuning pass over the existing template
-  (`kGroup` 2/4 and an 8 variant at d32K and d128K), not a port. Their flat
-  variants from the same batch, so nobody re-tries them here: per-query-head with
+  block's K/V loads"). What was recorded here as **P20 — attention width** is now
+  measured and **closed; nothing to port**. *Split count:* `kAttnSplits = 16`
+  (`kernels/rocm/executor.cpp:171-172`) already sits on the plateau — one row
+  against a 32,768-token cache, 40 launches per point, timed by
+  `CheckSplitSweep` in `tests/models/qwen38_flash_next/attention_ops_test.cpp`:
+  splits 4 → 848.8 µs, 8 → 519.6, 16 → 515.9, 32 → 519.2, 64 → 508.6. Their
+  32 → 64/128 step (+13 %/+36 %) paid on a kernel that did not yet share one KV
+  head's keys across all of its query heads; ours does, so 8 splits already
+  saturate and 16 is within 1.4 % of the best point, i.e. noise. *Group width:*
+  the model is 24 query heads over 2 KV heads (`config.cpp:251-252`), so the
+  legal groups are 2, 3, 4, 6 and 12 — the "8 variant" this item originally
+  asked for cannot exist (12 % 8 ≠ 0) — and each thread keeps
+  `qv[kGroup][8]`, `acc[kGroup][8]`, `m/l[kGroup]` in registers
+  (`kernels.hip.cpp:3304-3313`), so 12 triples that pressure against 4 while
+  halving the blocks per row to 2. Two for decode and four for verification
+  batches stay as they are.
+  Their other variants from the same batch were flat, so nobody re-tries them
+  here: per-query-head with
   keys across lanes 725-849 µs against 718; one KV head plus its three query
   heads reading through L0 instead of LDS 887-1,095 against 812; drafter Q8_0
   rows repacked at load into 16-row tiles of aligned 32-byte quants with the

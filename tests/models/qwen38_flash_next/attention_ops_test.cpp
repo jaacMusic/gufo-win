@@ -590,6 +590,47 @@ void CheckBudgetRows() {
             << " rows differ on the mask walk)\n";
 }
 
+/// `splits` is a runtime argument, so the key-tile split count can be swept
+/// without touching the kernel. Time it at a depth where the key walk
+/// dominates the launch: upstream's model tuned 32 -> 64/128 at 16K.
+void CheckSplitSweep() {
+  constexpr std::uint32_t kDepth = 32768;
+  constexpr std::uint32_t kMaxSplits = 64;
+  constexpr std::uint32_t kSweep[] = {4, 8, 16, 32, 64};
+  constexpr int kRuns = 40;
+  const std::size_t kv_count = std::size_t{kDepth} * kKvWidth;
+  HipBuffer<float> d_q(kQWidth), d_out(kQWidth);
+  HipBuffer<__half> d_k(kv_count), d_v(kv_count);
+  HipBuffer<float> d_partials(std::size_t{kHeads} * kMaxSplits * (kDim + 2));
+  HipBuffer<std::uint32_t> d_pos(1);
+  Upload(&d_pos, std::vector<std::uint32_t>{kDepth - 1});
+  hipEvent_t begin{};
+  hipEvent_t end{};
+  CheckHip(hipEventCreate(&begin), "event");
+  CheckHip(hipEventCreate(&end), "event");
+  for (const std::uint32_t splits : kSweep) {
+    float* partials = splits > 1 ? d_partials.get() : nullptr;
+    q::Attention(d_q.get(), d_k.get(), d_v.get(), nullptr, 0, d_out.get(),
+                 partials, splits, 1, d_pos.get(), kHeads, kKvHeads, kDim,
+                 kRatio, nullptr);
+    CheckHip(hipDeviceSynchronize(), "split sweep");
+    CheckHip(hipEventRecord(begin), "event");
+    for (int run = 0; run < kRuns; ++run) {
+      q::Attention(d_q.get(), d_k.get(), d_v.get(), nullptr, 0, d_out.get(),
+                   partials, splits, 1, d_pos.get(), kHeads, kKvHeads, kDim,
+                   kRatio, nullptr);
+    }
+    CheckHip(hipEventRecord(end), "event");
+    CheckHip(hipEventSynchronize(end), "event");
+    float ms = 0.0F;
+    CheckHip(hipEventElapsedTime(&ms, begin, end), "event elapsed");
+    std::cout << "attention depth " << kDepth << " splits " << splits << ": "
+              << (ms * 1000.0F / kRuns) << " us\n";
+  }
+  CheckHip(hipEventDestroy(begin), "event");
+  CheckHip(hipEventDestroy(end), "event");
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +638,7 @@ int main() {
     CheckPositionPastMask();
     CheckBudgetRows();
     CheckChunks(136, 94);
+    CheckSplitSweep();
     CheckChunks(2048, 1025);
     CheckPreparation(1, 0, 64);
     CheckPreparation(8, 4096, 64);
