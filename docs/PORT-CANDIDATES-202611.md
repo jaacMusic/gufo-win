@@ -450,17 +450,25 @@ survives a measurement here.
 
 ### P16 — Read-ahead dense GEMV and one-row HC down tiles (part of `524c5bd0`)
 
-Status: **half already ours**. Their half that is gone: `mul_mat_vec_q8_ahead`, a
+Status: **closed, nothing to port**. Their half that is gone: `mul_mat_vec_q8_ahead`, a
 one-row dense GEMV reading 5 iterations ahead at K2560 / 4 at K6144 (head 2.98 →
 2.90 ms, AR +0.3 %), exists here as `mul_mat_vec_q8_ahead<20>`
 (`src/models/qwen38_flash_next/kernels/rocm/mmq/mmvq.hip.cpp:96`, dispatched at
 `:656`) — a deeper read-ahead than upstream asked for, so that half needs no
-port. What remains is the one-row `HcMix` down tile with four iterations in
-flight (their AR +0.4 %). Note why it needed care: fast math had contracted its
-accumulation into `fma(dw*dot, dx, sum)`, so the fix spells the product and the
-FMA separately behind a register barrier. That is P6's class of bug: P6's
-width-invariance check is `routed_wmma_ops_test`'s `CheckVectorGrouping`, which
-already runs in this tree — run it before this item touches the same kernels.
+port. The remainder, a one-row `HcMix` down tile with four iterations in flight
+(their AR +0.4 %), is **measured and closed here; nothing to port**. Ours is
+already the deeper version (`qfn_q8_hc_down_kernel`,
+`kernels/rocm/mmq/qfn_mmq.hip.cpp:631-736`): prefetch 8 iterations at two
+tokens, 5 at four, 4 at eight, all behind `Tuning::fused_hc_down` (on by
+default on Windows, `src/core/platform/tuning.hpp:84`), which also fuses the
+mixer's SiluScale into the write. Only one token is held at 2, deliberately:
+raising it to their 4 changed greedy `output_sha256` (`e865c6e9…` →
+`7101b733…`, two rounds each,
+`%LOCALAPPDATA%\Temp\opencode\depth-ab\bench-p16d0-ar.txt`) and ran 0.4/0.2 %
+slower (38.86/39.29 against 39.00/39.36) — fast math still contracts the
+one-token chain once the unroll deepens, exactly the hazard the upstream note
+describes. That is P6's class of bug: P6's width-invariance check is
+`routed_wmma_ops_test`'s `CheckVectorGrouping`, which already runs in this tree.
 
 ### P17 — MoE epilogue as the next layer's mixer phase (part of `524c5bd0`)
 
