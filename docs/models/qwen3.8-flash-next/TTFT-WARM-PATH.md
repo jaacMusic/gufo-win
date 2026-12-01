@@ -1,6 +1,7 @@
 # TTFT on qwen3.8-flash-next (gfx1151) — findings log
 
-Status: closed (2026-11-30, third pass). Phase 1 (warm turns): fixes
+Status: closed (2026-11-30, third pass; pass 4 batched the snapshot-restore copies
+and closed model-load I/O tuning — see the last two sections). Phase 1 (warm turns): fixes
 `6d532551`, `05f2f00e`; warm turn2 at the expert-bandwidth floor. Phase 2
 (cold turn1 anatomy): split-phase snapshot capture + release-gated scheduler
 drain + pinned-block prewarm + clock-resolution fix shipped — they removed
@@ -313,3 +314,56 @@ Open levers: (1) chunk 2 (5 tok, 85.9 ms, floor ~70) leaves ~15 ms; (2) MTP
 verify effects are not in these probe numbers (probe server runs without
 `--speculative`; the live engine has it). The cold-PLE gather lever is closed:
 neither reader count, queue shape nor page-in path moved it.
+
+## Restore copy batching (2026-11-30, pass 4)
+
+The other half of `cache_restore_ms`. `Executor::RestoreSnapshot` walked the
+payload regions and issued one *blocking* `hipMemcpy` per region, so every
+region paid launch + completion latency serialized: the walk could not overlap
+one copy with the next.
+
+Microbench on this host (`io_load_bench` mode `REG`: pinned host payload →
+scattered device regions, one pinned source block, 171 MiB total):
+
+| shape                     | blocking per region | queued + one sync | gather kernel |
+|---------------------------|---------------------|-------------------|---------------|
+| 24 regions × 7.0 MiB      | 6.58 ms (25.4 GiB/s)| **2.32 ms (71.8)**| 4.91 ms (34.0)|
+| 120 regions × 1.42 MiB    | 7.15 ms (23.4)      | **2.56 ms (65.3)**| 2.07 ms (80.8)|
+
+(pinned→device bulk ceiling: 72–76 GiB/s warm.) A Strata-style gather kernel
+(thousands of threads copying small chunks) is not needed here: the queued
+copies already reach the copy ceiling, and the kernel only wins on very small
+regions. Fix: `RestoreSnapshot` now creates one non-blocking stream, stages
+every region with `hipMemcpyAsync` on it and synchronizes once; cancellation and
+the resident-row skip are unchanged, the pre-walk `stream_` drain is unchanged.
+Expected `cache_restore_ms` 6.7–9.7 → ~2–3 ms, i.e. −4–7 ms of warm-turn TTFT.
+Not yet A/B'd in the engine (the live session engine was not restarted for
+this); measure with `tools/serving/ttft-probe` and read `cache_restore_ms`.
+
+## Model load is at the drive ceiling (2026-11-30, measured, no change)
+
+The loader (`src/core/hip/weight_upload.cpp`: 16 readers × 16 MiB, `pread` into
+a pinned slot, then `hipMemcpyAsync` H2D per slot) is not leaving throughput on
+the table. Microbench on shard `-00002` / `-00003` of
+`qwen38-flash-next-v31/UD-Q4_K_XL`, cold 6 GiB ranges, one process, every
+configuration on its own untouched range:
+
+| config (readers × chunk)      | GiB/s cold |
+|-------------------------------|------------|
+| 16 × 16 MiB direct (production)| 1.73      |
+| 32 × 4 MiB direct             | 1.82       |
+| 16 × 2 MiB direct             | 1.58       |
+| 8 × 16 MiB direct             | 1.36       |
+| 16 × 16 MiB buffered          | 1.46       |
+| 32 × 4 MiB buffered           | 1.28       |
+| 1 × 8 MiB direct (single stream) | 1.93    |
+
+Read time is 97–98 % of worker time; the H2D copy is already hidden
+(serial read+copy ≥ read-only), so double-buffered staging is not a lever
+either, and reading straight from the file mapping is worse cold than
+`pread`→pinned (1.04–1.27 GiB/s). A single sequential stream is as fast as
+16, i.e. the drive (Kingston OEM NVMe) caps cold reads near 2 GiB/s. Uploading
+~82 GiB at ~2 GiB/s is 41 s: the best observed `[Model Load]` was 36.7 s
+(partial cache warmth), the worst 157 s (cache contention). Conclusion: the only
+way to cut model load is to read fewer bytes or reuse bytes across restarts;
+chunk count, reader count, buffering and staging policy are all closed.
