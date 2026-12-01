@@ -1,7 +1,8 @@
 # TTFT on qwen3.8-flash-next (gfx1151) — findings log
 
 Status: closed (2026-11-30, third pass; pass 4 batched the snapshot-restore copies
-and closed model-load I/O tuning — see the last two sections). Phase 1 (warm turns): fixes
+and closed model-load I/O tuning, pass 5 fixed a mid-turn snapshot race — see the
+last three sections). Phase 1 (warm turns): fixes
 `6d532551`, `05f2f00e`; warm turn2 at the expert-bandwidth floor. Phase 2
 (cold turn1 anatomy): split-phase snapshot capture + release-gated scheduler
 drain + pinned-block prewarm + clock-resolution fix shipped — they removed
@@ -337,8 +338,20 @@ regions. Fix: `RestoreSnapshot` now creates one non-blocking stream, stages
 every region with `hipMemcpyAsync` on it and synchronizes once; cancellation and
 the resident-row skip are unchanged, the pre-walk `stream_` drain is unchanged.
 Expected `cache_restore_ms` 6.7–9.7 → ~2–3 ms, i.e. −4–7 ms of warm-turn TTFT.
-Not yet A/B'd in the engine (the live session engine was not restarted for
-this); measure with `tools/serving/ttft-probe` and read `cache_restore_ms`.
+
+A/B'd in the engine one step later, via `qwen38_flash_next_snapshot_test`'s own
+timers around `RestoreSnapshot` (231 MB payload, RelWithDebInfo + assertions, so
+these include far more than the copies):
+
+| restore path        | parent (blocking) | batched (3 runs)   |
+|---------------------|-------------------|--------------------|
+| fresh session       | 10.35 ms          | 4.90 / 4.81 / 5.74 |
+| over a used session | 17.13 ms          | 3.62 / 7.37 / 6.54 |
+| over another prefix | 22.62 ms          | 7.75 / 4.93 / 8.19 |
+
+Half the cost, and the same direction as the microbench; the spread is run-to-run
+noise on a small payload. The warm-turn effect is unmeasured — it needs the
+probe harness against a served session, not this suite.
 
 ## Model load is at the drive ceiling (2026-11-30, measured, no change)
 
@@ -384,3 +397,32 @@ draft proposal while the target's own tokens stayed identical.
 Fix: replay `MaterializeGdn` and drain `stream_` once before the region walk on
 both save paths. `kSnapshotPayloadVersion` 17 → 18 invalidates persisted
 snapshots written by older builds.
+
+Location at the moment of the fix: a plain 1-token decode keeps its GDN update
+in the chain ring (`session.gdn_chain_rows_`), and only a multi-row pass
+materializes it — so a snapshot taken between two such decodes depends on the
+replay actually having landed. Fingerprints taken on either side of the copies,
+snapshot at `pos=4111` after 16 decoded tokens:
+
+| point                              | gdn rows | `state` sum |
+|------------------------------------|----------|-------------|
+| live, before the save              | 1        | 294.8109    |
+| live, after `MaterializeGdn`       | 0        | 278.5347    |
+| what the payload actually held     | 0        | **294.8109**|
+| prompt-boundary control (`pos=4095`)| 0       | identical everywhere |
+
+Everything else in the payload matched byte for byte: conv state, PLE history,
+trunk k/v, indexer block keys, kept trunk hidden rows, the whole draft block
+(k/v, ring, pooled keys, residual), tokens, logits, draft length policy, lookup
+and the PLE ngram window. Only the recurrent state was stale, and it leaked
+downstream as ~1e-1 drift in the first post-restore pass's hidden rows, which
+flipped the second sampled draft proposal at `base=4120` (198 vs 760) and cost
+one acceptance in the counters. The 48 committed tokens were identical because
+that proposal gets rejected either way — the failure was invisible except to the
+draft statistics, which is exactly why the mid-decode case was worth keeping.
+
+Two related facts worth knowing before touching this area: `Executor::
+KeepHiddenRow` (the window compaction) has no caller, so `target_hidden` is
+never compacted; and a plain decode keeps its GDN update in the ring, so any new
+copy of session state (save, fork, export) must drain `stream_` after
+`MaterializeGdn` or it will capture the same pre-replay state.

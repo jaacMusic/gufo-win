@@ -127,6 +127,39 @@ gap is *not*: a stride-camping fix would have to be worth 10%+ to close it.
   host before the GDN family or further fusion can be priced honestly.
 
 
+## Sixth pass (2026-12-01): transfer and loading mechanisms, priced against measurements
+
+These four are Strata's loading-side mechanisms, not its decoding ones. Each was
+decided by a local microbenchmark before any code was written.
+
+- **GPU-assisted I/O** (thread-per-chunk gather kernel) — the *transfer* half is
+  worth having; the kernel is not. Pinned host payload → scattered device
+  regions, one process: 24 regions × 7.0 MiB costs 6.58 ms as one blocking
+  `hipMemcpy` per region (25.4 GiB/s) and 2.32 ms as one queued `hipMemcpyAsync`
+  walk plus a single drain (71.8 GiB/s); 120 × 1.42 MiB goes 7.15 → 2.56 ms. A
+  gather-kernel shape lands at 4.91 ms (34 GiB/s) on the large regions and
+  2.07 ms on the small ones, i.e. it loses where the payload is big and only ties
+  once the queued copies already sit at the 72–76 GiB/s pinned→device ceiling.
+  Shipped as `a202abea` (`Executor::RestoreSnapshot`).
+- **Decoupled page-first / compute-first layout** — nothing to decouple. The
+  snapshot payload is already contiguous per region, so there is no second-pass
+  layout a copy could hide behind.
+- **Cache-aware scheduling** (transient nodes, load/compute batch gating) —
+  rejected. A warm turn spends 6.7–9.7 ms in `cache_restore_ms` out of
+  131–157 ms, and ~110–129 ms of that is the per-pass prefill fixed cost plus
+  the expert sweep. Deferral logic cannot reach the binding term, and the
+  batching above already took the transfer to ~2–3 ms.
+- **Bubble filling** (decode during a loading-bound prefill) — rejected for the
+  same reason: on a warm turn the load is not what the turn waits on, so the
+  schedule has no bubble to fill.
+
+The model-load side turned out to be closed too: cold reads on the local NVMe
+cap near 2 GiB/s whatever the reader count, chunk size, buffering or mapping, so
+production's 16 × 16 MiB direct path (1.73 GiB/s, reads = 97–98 % of worker
+time, H2D copy already hidden) is inside the spread of every alternative. Table
+and caveats in `docs/models/qwen3.8-flash-next/TTFT-WARM-PATH.md`.
+
+
 ## Strata findings worth remembering
 
 - Overlapping drafter and verify on separate streams (`--spec-split`)
