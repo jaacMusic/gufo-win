@@ -14,6 +14,10 @@ namespace gufo::core {
 
 inline constexpr std::size_t kMaxEncodedImageBytes = 20 * 1024 * 1024;
 inline constexpr std::size_t kMaxImagePixels = 32 * 1024 * 1024;
+/// Shared by every image of one chat request or one prompt.
+inline constexpr std::size_t kMaxRequestImageBytes = 80 * 1024 * 1024;
+inline constexpr std::size_t kMaxRequestImages = 64;
+inline constexpr std::chrono::seconds kImageDownloadTimeout{60};
 
 struct Image {
   std::uint32_t width{0};
@@ -28,10 +32,10 @@ struct Image {
     const std::filesystem::path& path);
 /// Shared across all messages of one HTTP request.
 struct ImageReadBudget {
-  std::size_t remaining_bytes{kMaxEncodedImageBytes};
-  std::size_t remaining_images{16};
+  std::size_t remaining_bytes{kMaxRequestImageBytes};
+  std::size_t remaining_images{kMaxRequestImages};
   std::chrono::steady_clock::time_point deadline{
-      std::chrono::steady_clock::now() + std::chrono::seconds(15)};
+      std::chrono::steady_clock::now() + kImageDownloadTimeout};
 };
 
 /// Network-order IPv4/IPv6 address; excludes local and special-use ranges.

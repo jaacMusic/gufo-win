@@ -169,6 +169,19 @@ still needs vision encoding and prefill. Debug logs expose `event=image_cache`
 with whether reuse is enabled, entries, retained pixel/encoded bytes, hits,
 misses and evictions.
 
+Image reads are also budgeted per HTTP request, before any decoding: at most 64
+images, 80 MiB of decoded PNG/JPEG bytes, and a deadline 60 seconds after
+request parsing starts. Only user messages may carry `image_url`, and each
+image stays capped at 20 MiB encoded and 32 megapixels decoded. The budget is
+per request while clients resend conversation history, so one long session of
+pasted screenshots eventually fails later text-only requests with `request
+image count, byte or time budget exceeded` until those images leave the
+context. The three numbers are compile-time constants in
+[image.hpp](../src/core/image.hpp). `--max-request-bytes` bounds the whole HTTP
+body and defaults to 8 MiB; base64 inflates images by a third, so a request
+reaches that limit before the 80 MiB image budget unless it is raised at launch
+or through `POST /admin/config`.
+
 Prompt reuse is enabled by default. `cache_prompt: false` on
 `/v1/chat/completions` bypasses both memory and disk lookup for that request;
 the result can still populate the cache. DeepSeek and Qwen tool requests retain

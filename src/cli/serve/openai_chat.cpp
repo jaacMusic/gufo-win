@@ -177,10 +177,11 @@ bool ParseContent(const json::Value* content,
       const auto* url =
           image != nullptr && image->is_object() ? image->find("url") : nullptr;
       if (message->role != tokenization::ChatRole::kUser || url == nullptr ||
-          !url->is_string() || message->images.size() >= 16) {
+          !url->is_string() ||
+          message->images.size() >= core::kMaxRequestImages) {
         *error =
-            "image_url requires a user message and a string URL (at most 16 "
-            "images)";
+            "image_url requires a user message and a string URL (at most " +
+            std::to_string(core::kMaxRequestImages) + " images)";
         return false;
       }
       // Resolution is model-owned. The standard detail values are accepted
