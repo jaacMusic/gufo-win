@@ -367,3 +367,20 @@ either, and reading straight from the file mapping is worse cold than
 (partial cache warmth), the worst 157 s (cache contention). Conclusion: the only
 way to cut model load is to read fewer bytes or reuse bytes across restarts;
 chunk count, reader count, buffering and staging policy are all closed.
+
+## Mid-turn snapshots captured a pre-replay recurrent state (2026-12-01)
+
+`snapshot_test`'s mid-decode case had been failing (`draft acceptance differs`,
+with every committed token still identical). Cause: `SaveSnapshot` replayed the
+pending GDN chain ring with `MaterializeGdn` on `stream_`, while
+`SnapshotTransfer` copies on its own stream — the copied `state` was the value
+*before* the replay, so a restored session resumed from a recurrent state the
+live session had already left. Prompt-boundary snapshots were unaffected
+because nothing is pending there (`gdn_chain_rows_ == 0`), which is why only the
+mid-turn case drifted: the trunk hidden rows of the first post-restore pass
+differed (~1e-1), which perturbed the draft head's logits and flipped a later
+draft proposal while the target's own tokens stayed identical.
+
+Fix: replay `MaterializeGdn` and drain `stream_` once before the region walk on
+both save paths. `kSnapshotPayloadVersion` 17 → 18 invalidates persisted
+snapshots written by older builds.

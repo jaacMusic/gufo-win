@@ -4559,10 +4559,15 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
   // TTFT anatomy probe (temporary): regions copied and per-region cost.
   static const bool s_dbg = std::getenv("GUFO_TTFT_DEBUG") != nullptr;
   const auto t_walk = std::chrono::steady_clock::now();
+  // The replay lands on stream_ while the copies run on their own stream, so
+  // without this drain the payload holds the pre-replay recurrent state.
+  MaterializeGdn(session);
+  if (!Check(hipStreamSynchronize(stream_), "snapshot drain", error_msg)) {
+    return false;
+  }
   std::size_t regions = 0;
   bool walked = false;
   if (release == nullptr) {
-    MaterializeGdn(session);
     walked =
         WalkSnapshot(h, &session,
                      [&](void* device, std::uint64_t offset,
@@ -4579,7 +4584,6 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     // host-visible, then release the request for its next pass. The
     // append-only caches hold rows the request cannot overwrite.
     auto walk_pass = [&](bool append_only_pass) {
-      MaterializeGdn(session);
       return WalkSnapshot(
           h, &session,
           [&](void* device, std::uint64_t offset, std::uint64_t bytes,
