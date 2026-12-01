@@ -426,3 +426,18 @@ KeepHiddenRow` (the window compaction) has no caller, so `target_hidden` is
 never compacted; and a plain decode keeps its GDN update in the ring, so any new
 copy of session state (save, fork, export) must drain `stream_` after
 `MaterializeGdn` or it will capture the same pre-replay state.
+
+## Split capture recorded an advanced position (2026-12-01)
+
+`QwenFlashNextTextRunner::SnapshotSplit` read `qfn.position()` *after*
+`SaveSnapshot(&error, release)`. The release fires at the end of the mutable
+regions, so the request thread resumes its prefill (and moves the position on)
+while the append-only rows are still being copied — the snapshot then recorded a
+position one chunk past the token count the cache attributed to it. Restoring it
+left `state.position() != lease.cached_tokens()`, and `PreparePrefixReuse`
+rejected the warm turn with "reused prefix does not match checkpoint".
+
+Fix: read the position before `SaveSnapshot`; the payload header and the cache
+count describe the same instant. `TextRunnerPool::Acquire` now also degrades a
+mismatched restore to a cold prefill (`Lease::DiscardRestoredPrefix`) instead of
+failing the turn, which drops the poisoned copy so the next turn is clean.

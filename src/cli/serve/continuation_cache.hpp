@@ -148,6 +148,11 @@ public:
     void AdoptRestoredPrefix(std::size_t cached_tokens,
                              std::size_t restored_bytes, double restore_ms);
 
+    /// Drops the checkpoint this lease reused when the model cannot resume at
+    /// its recorded position, so the poisoned copy is never restored again.
+    /// The lease degrades to a cold start on the same execution state.
+    void DiscardRestoredPrefix() noexcept;
+
     /// Reserves aggregate retained-snapshot capacity before model allocation.
     ///
     /// Byte-pressure evictions happen synchronously before this returns true.
@@ -267,6 +272,8 @@ private:
       std::size_t* published_index = nullptr,
       std::size_t stable_prefix_tokens = 0);
   void Invalidate(std::size_t index, std::size_t reservation_bytes) noexcept;
+  void DiscardRestoredPrefix(std::size_t index, std::size_t source_index,
+                             std::size_t cached_tokens) noexcept;
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

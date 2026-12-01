@@ -1911,6 +1911,19 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   if (!lease) {
     return {};
   }
+  // A checkpoint the model cannot resume at its recorded position is poisoned,
+  // not fatal: drop it and prefill this turn cold so the conversation recovers
+  // without restarting the server or failing the request.
+  if (lease.cache_hit()) {
+    auto& state = dynamic_cast<TextRunnerState&>(lease.state());
+    const auto position = impl_->validated.runner->CheckpointPosition(state);
+    if (position != lease.cached_tokens()) {
+      Logger::Warn("cache", "event=checkpoint_mismatch tokens=" +
+                                std::to_string(lease.cached_tokens()) +
+                                " position=" + std::to_string(position));
+      lease.DiscardRestoredPrefix();
+    }
+  }
   // A live frontier can contain generated tokens beyond the prompt snapshot.
   // Freeze it before the first branch mutates it, so peers restore the same
   // decode history instead of feeding generated output through prefill.

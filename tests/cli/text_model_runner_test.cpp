@@ -517,6 +517,19 @@ public:
   }
 };
 
+/// Restores every snapshot one token past its recorded position, like a
+/// checkpoint whose model position drifted from the cached token count.
+class DriftingSnapshotRunner final : public SnapshotRunner {
+public:
+  using SnapshotRunner::SnapshotRunner;
+
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    SnapshotRunner::RestoreOrFork(state, snapshot);
+    ++RequireFakeState(state).position;
+  }
+};
+
 class PersistentSnapshotRunner final : public SnapshotRunner {
 public:
   std::function<void()> before_serialize;
@@ -737,6 +750,42 @@ void TestSnapshotCacheFitsLongPrefixIntoBudget() {
   Expect(stats->snapshot_restores >= 1,
          "the fitted checkpoint restores its state");
   restored.Invalidate();
+}
+
+void TestMismatchedCheckpointFallsBackToColdPrefill() {
+  auto stats = std::make_shared<FakeStats>();
+  auto runner = std::make_shared<DriftingSnapshotRunner>(stats);
+  TextRunnerPool pool(runner, 1);
+
+  {
+    auto root = pool.Acquire({1, 2, 3, 4});
+    Expect(root.Prefill(4).decode_ready, "root reaches its snapshot boundary");
+    Expect(root.SelectNext().token == 90, "root selects its frontier token");
+    root.Advance();
+    root.Commit();
+  }
+
+  // The prompt snapshot restores, but the drifted runner reports one token
+  // past its recorded position, which the cache used to reject outright.
+  auto drifted = pool.Acquire({1, 2, 3, 4, 6});
+  Expect(!drifted.cache_hit() && drifted.cached_prompt_tokens() == 0,
+         "mismatched checkpoint degrades to a cold request");
+  Expect(!drifted.prefill_complete(),
+         "the fallback prefills the prompt instead of failing the turn");
+  Expect(drifted.Prefill(5).decode_ready, "cold prefill still completes");
+  Expect(drifted.Commit().snapshot_bytes > 0,
+         "the healed request commits a fresh checkpoint");
+  Expect(stats->snapshot_restores == 1,
+         "the poisoned snapshot is restored exactly once");
+
+  // The dropped copy is gone: a sibling prompt that only shared the root
+  // cannot restore it again.
+  auto sibling = pool.Acquire({1, 2, 3, 4, 7});
+  Expect(!sibling.cache_hit(),
+         "the dropped checkpoint cannot be restored again");
+  Expect(stats->snapshot_restores == 1,
+         "the drifting snapshot is never restored after the heal");
+  sibling.Invalidate();
 }
 
 void TestSnapshotRetentionUsesPromptBoundary() {
@@ -1577,6 +1626,13 @@ int main() {
   TestSnapshotRetentionUsesPromptBoundary();
   std::clog.rdbuf(previous);
   Expect(normal_log.str().empty(), "routine cache replacement stays quiet");
+  std::ostringstream mismatch_log;
+  previous = std::clog.rdbuf(mismatch_log.rdbuf());
+  TestMismatchedCheckpointFallsBackToColdPrefill();
+  std::clog.rdbuf(previous);
+  Expect(
+      mismatch_log.str().find("event=checkpoint_mismatch") != std::string::npos,
+      "checkpoint heal is observable in the log");
   TestPersistentSnapshotRestoresAcrossPools();
   TestSharedPrefixIsLearnedAndRestoredAcrossConversations();
   TestRamSharedPrefixIsLearnedAndRestoredAcrossConversations();

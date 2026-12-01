@@ -2797,13 +2797,16 @@ public:
       const TextRunnerState& state,
       std::promise<void>* release) const override {
     const auto& qfn = RequireQwenFlashNextState(state);
+    // The release lets the caller prefill again before this capture finishes,
+    // so the position must be read while it still matches the captured state.
+    const std::size_t position = qfn.position();
     std::string error;
     auto snapshot = qfn.session().SaveSnapshot(&error, release);
     if (snapshot == nullptr) {
       throw std::runtime_error("Qwen3.8-Flash-Next snapshot failed: " + error);
     }
     return std::make_unique<QwenFlashNextTextRunnerSnapshot>(
-        model_, std::move(snapshot), qfn.position());
+        model_, std::move(snapshot), position);
   }
 
   void RestoreOrFork(TextRunnerState& state,

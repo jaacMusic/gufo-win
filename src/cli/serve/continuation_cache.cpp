@@ -173,6 +173,19 @@ void ContinuationCache::Lease::AdoptRestoredPrefix(std::size_t cached_tokens,
   lookup_ = {};
 }
 
+void ContinuationCache::Lease::DiscardRestoredPrefix() noexcept {
+  if (cache_ == nullptr) {
+    return;
+  }
+  cache_->DiscardRestoredPrefix(index_, source_index_, cached_tokens_);
+  cache_hit_ = false;
+  cached_tokens_ = 0;
+  restored_snapshot_bytes_ = 0;
+  restore_ms_ = 0.0;
+  restored_from_disk_ = false;
+  lookup_ = {.miss_reason = "checkpoint_mismatch"};
+}
+
 bool ContinuationCache::Lease::TryReserveSnapshot(std::size_t snapshot_bytes,
                                                   std::size_t token_count,
                                                   bool preserve_source) {
@@ -894,6 +907,39 @@ void ContinuationCache::Invalidate(std::size_t index,
     entry.dirty = false;
     entry.available = true;
     entry.state_last_used = ++impl_->clock;
+  }
+  impl_->condition.notify_one();
+}
+
+void ContinuationCache::DiscardRestoredPrefix(
+    std::size_t index, std::size_t source_index,
+    std::size_t cached_tokens) noexcept {
+  auto& selected = *impl_->entries[index];
+  selected.state->Invalidate();
+  const std::lock_guard<std::mutex> lock(impl_->mutex);
+  selected.live_tokens.clear();
+  selected.live_identity.clear();
+  // The state no longer sits at this token count, so neither the payload nor
+  // the count describes a resumable position. Drop both copies that claim it.
+  const auto drop = [&](Entry& entry) {
+    if (entry.snapshot != nullptr) {
+      impl_->retained_snapshot_bytes -= entry.snapshot_bytes;
+      entry.snapshot.reset();
+      entry.snapshot_bytes = 0;
+    }
+    entry.tokens.clear();
+    entry.input_identity.clear();
+    entry.stable_prefix_tokens = 0;
+    entry.valid = false;
+  };
+  if (selected.tokens.size() == cached_tokens) {
+    drop(selected);
+  }
+  if (source_index < impl_->entries.size() && source_index != index) {
+    auto& source = *impl_->entries[source_index];
+    if (source.tokens.size() == cached_tokens) {
+      drop(source);
+    }
   }
   impl_->condition.notify_one();
 }
