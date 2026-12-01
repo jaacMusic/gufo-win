@@ -142,6 +142,8 @@ public:
         .per_request_state_bytes = 64,
         .temporary_scratch_bytes = 16,
         .retained_snapshot_capacity_bytes = retained_snapshot_capacity_bytes_,
+        .prompt_state_bytes_per_token = std::nullopt,
+        .prompt_admission_budget_bytes = std::nullopt,
         .requires_device_runtime_lock = false,
     };
   }
@@ -857,7 +859,7 @@ void TestGeneratedFrontierForksBeforeMutation() {
   TextRunnerPool pool(runner, 2);
   {
     auto root = pool.Acquire({1, 2, 3, 4});
-    root.Prefill(4);
+    (void)root.Prefill(4);
     Expect(root.SelectNext().token == 90, "generated root token");
     root.Advance();
     root.Commit();
@@ -897,7 +899,7 @@ void TestGeneratedFrontierPersistsForForks() {
   {
     TextRunnerPool pool(runner, 2, disk);
     auto root = pool.Acquire({1, 2, 3});
-    root.Prefill(3);
+    (void)root.Prefill(3);
     (void)root.SelectNext();
     root.Advance();
     root.Commit();
@@ -922,7 +924,7 @@ void TestGeneratedFrontierPersistsForForks() {
   {
     TextRunnerPool pool(runner, 2, spaced);
     auto root = pool.Acquire({1, 2, 3});
-    root.Prefill(3);
+    (void)root.Prefill(3);
     (void)root.SelectNext();
     root.Advance();
     root.Commit();
@@ -939,7 +941,7 @@ void TestCancellationRetainsOnlyCompletedWork() {
     auto stats = std::make_shared<FakeStats>();
     TextRunnerPool pool(std::make_shared<SnapshotRunner>(stats), 1);
     auto request = pool.Acquire({1, 2});
-    request.Prefill(2);
+    (void)request.Prefill(2);
     Expect(request.SelectNext().token == 90, "first cancellation token");
     request.Advance();
     if (pending)
@@ -963,7 +965,7 @@ void TestCancellationRetainsOnlyCompletedWork() {
   auto stats = std::make_shared<FakeStats>();
   TextRunnerPool pool(std::make_shared<SnapshotRunner>(stats), 1);
   auto request = pool.Acquire({1, 2});
-  request.Prefill(2);
+  (void)request.Prefill(2);
   (void)request.SelectNext();
   stats->fail_after_advance = true;
   try {
@@ -1040,7 +1042,7 @@ void TestPromptReuseCanBeDisabledPerRequest() {
   TextRunnerPool pool(std::make_shared<SnapshotRunner>(stats), 1);
   {
     auto initial = pool.Acquire({1, 2});
-    initial.Prefill(2);
+    (void)initial.Prefill(2);
     (void)initial.SelectNext();
     initial.Advance();
     initial.Commit();
@@ -1094,7 +1096,7 @@ void TestStableChatPrefixSurvivesInterruptedFraming() {
   // the shorter, stable checkpoint on the next request.
   TextRunnerPool legacy(runner, 1);
   auto old = legacy.Acquire({1, 2, 3, 40, 41});
-  old.Prefill(64);
+  (void)old.Prefill(64);
   old.Commit();
   auto migrated = legacy.Acquire({1, 2, 3, 40, 41}, {}, {}, {}, true, 3);
   Expect(!migrated.cache_hit(),

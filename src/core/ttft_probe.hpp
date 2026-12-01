@@ -26,7 +26,8 @@ inline double NowMs() {
       .count();
 }
 
-inline void Log(const char* what, double ms, std::size_t a, double b = 0.0) {
+inline void Log(const char* what, double /*ms*/, std::size_t a,
+                double b = 0.0) {
   if (On()) {
     std::fprintf(stderr, "[ttft] %.1f %s n=%zu dt=%.1f\n", NowMs(), what, a, b);
   }
