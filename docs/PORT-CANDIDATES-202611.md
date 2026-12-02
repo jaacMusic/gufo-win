@@ -769,11 +769,19 @@ rows), from the shard tensor tables (`%LOCALAPPDATA%\Temp\opencode\tensor-budget
 | LM head (`output.weight` 248,320 × 2560 Q8_0) | 682.4 | 10.8 % |
 | routed `ffn_down_exps` (10 of 512) | 615.4 | 9.7 % |
 | routed `ffn_gate_exps` / `ffn_up_exps` | 444.4 each | 7.0 % each |
-| router F32 | 251.7 | 4.0 % |
+| router (GGUF F32) | 251.7 | 4.0 % |
 | shared expert | 251.2 | 4.0 % |
 | indexer | 39.3 | 0.6 % |
 | PLE | 35.1 | 0.6 % |
 | **total** | **6334** | |
+
+One correction to the table (2026-12-02): the router row is the GGUF-file
+number. What the decode step actually reads is the F16 that `Stack()`
+narrows it to (`device_model.cpp`): 48 layers × 514 × 2560 at 2 B ≈ 125.9
+MB/token, and `executor.cpp` already asserts `router.type == kF16` at the
+consuming kernel. The real step is therefore ~6.2 GB, and Q8_0-ing the
+router in memory saves ~59 MB/token — under 1 %, not the 4 % the file
+number suggests.
 
 One AR token at depth 0 takes 25.5 ms (39.3 t/s), so the step sustains
 **248.4 GB/s** against the measured gfx1151 ceiling of ~250 GB/s
@@ -807,11 +815,14 @@ port.
 
 ## What is left, if anything is
 
-1. **Bytes, at a quality cost.** The F32 router is 251.7 MB/token (4.0 % of the
-   step, ~22 % of it if quantised to Q8_0) because the released quant keeps
-   `ffn_gate_inp` in F32. Quantising it in memory at load is the only
-   self-controlled byte win left, and it changes expert selection, so it needs
-   the quality harness, not just a timing gate.
+1. **Bytes, at a quality cost — closed at ~1 %.** The ledger's "F32 router,
+   251.7 MB/token" is the GGUF-file number; the step reads the F16 that
+   `Stack()` narrows it to (~125.9 MB/token, `device_model.cpp`), so a Q8_0
+   router in memory saves ~59 MB/token — under 1 % of the 6.2 GB step, below
+   the bar for a change that also moves expert selection and needs the quality
+   harness. Making it Q8_0 would additionally make it eligible for a Q4_1
+   decode copy (~87 MB/token saved, 1.4 %, `GUFO_DECODE_COPY` only accepts
+   Q8_0 sources), still not worth the routing-quality risk.
 2. **Acceptance, at a model cost.** A draft tree or a wider draft head is the
    only multiplicative win; both are new model work rather than a port.
 3. **Memory, not speed.** `per_layer_token_embd` is 26.8 GiB of the 103.69 GiB
