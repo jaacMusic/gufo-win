@@ -4560,10 +4560,15 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
   static const bool s_dbg = std::getenv("GUFO_TTFT_DEBUG") != nullptr;
   const auto t_walk = std::chrono::steady_clock::now();
   // The replay lands on stream_ while the copies run on their own stream, so
-  // without this drain the payload holds the pre-replay recurrent state.
-  MaterializeGdn(session);
-  if (!Check(hipStreamSynchronize(stream_), "snapshot drain", error_msg)) {
-    return false;
+  // without this drain the payload holds the pre-replay recurrent state. Only
+  // a session with chained rows owes that drain: a frozen peer is captured
+  // while another thread's graph holds stream_, where both the replay and the
+  // sync would invalidate the capture.
+  if (session.gdn_chain_rows_ != 0) {
+    MaterializeGdn(session);
+    if (!Check(hipStreamSynchronize(stream_), "snapshot drain", error_msg)) {
+      return false;
+    }
   }
   std::size_t regions = 0;
   bool walked = false;
