@@ -684,6 +684,65 @@ apply independently:
   #1036 #1027 #682): other models or subsystems this fork lacks. DFlash2
   weights are only 345 MiB (Q4_K_M), so RAM is not the gate; the A/B is.
 
+## Batch width invariance (2026-12-02): a batch must decode the serial bits
+
+`qwen38_flash_next_session_test --batch-only` compared C2/C4/C6/C8 batches with
+the same requests run alone and found seven independent divergences: draft
+chain sizing (the prompt lookup, the stop-token cut and the survival floor were
+applied only to unbatched planning), `DraftCatchUpBatch` re-proposing a token
+instead of proposing `pending[i].speculative`, verify scoring more than 8 rows
+through the tiled route, per-request MTP fc projections folded into one call,
+the MTP trunk `CombineBatch` folding the injection into the residual, shared
+multi-row MTP head staging, and three kernels whose summation order followed
+the token count. All seven now return the serial bits —
+`AR_MTP_logits_RNG_exact=1`, `history_and_residual_exact=1`,
+`independent_state_exact=1`, sampled `accepted=10 rejected_cycles=16` — with
+graph capture and replay enabled. The series also fixes the snapshot:
+`SaveSnapshot` drained the GDN stream for every session, so freezing a peer
+while another thread's graph held `stream_` invalidated the capture; only a
+session with `gdn_chain_rows_ != 0` owes that drain.
+
+The rule the fix follows is one canonical per-row arithmetic at every width:
+
+- `HcMixBatch` and `CombineBatch` delegate to the serial mixer and deferred
+  combine at or below `Executor::kDecodeRows` (8), and verify runs in waves of
+  at most that many rows, so no request inside a batch is ever scored by the
+  tiled (>8-row) route that reassociates.
+- The batched MTP head scores each request through its own head shape
+  (`DraftLogits` for request-table items, `ScreenHead` when the 2-bit proxy is
+  on, else `Dense`) instead of the shared multi-row staging.
+- The kernel order changes are the three invariance needs: the Q4_1/Q8_1
+  mat-vec drops the scatter reduction and the `tokens == 1` FMA split,
+  `qfn_q8_hc_down` keeps one FMA chain, and `vec_dot_q4_1_q8_1` uses explicit
+  `__fmaf_rn`. Greedy text therefore moves on the lone-session path too (at
+  seed 42 the AR turn ends at 4 tokens where it ended at 17); the gate is
+  batch == serial in this build, not token identity with the previous one.
+
+Release build, one engine at a time, interleaved A/B in one sitting (A = the
+pre-change binary, B = after; t/s, `-p 2048 -n 128 -d 0 -r 2`, model load
+35.5 s on both):
+
+| shape | A | B |
+| --- | --- | --- |
+| C1 greedy MTP | 60.04, 60.18 | 60.56, 61.67 |
+| C1 AR, no draft | 38.63 | 38.98 |
+| prefill pp1024 / pp2048 / pp8192 | 1429.96 / 1598.37 / 1668.63 | 1436.93 / 1590.72 / 1667.89 |
+| serving C1 decode / aggregate | 49.83 / 185.28 | 48.73 / 182.08 |
+| serving C4 aggregate, `-d 7` | 211.34 | 203.76 |
+| serving C4 aggregate, `-d 1` | 219.17 | 212.28 |
+| serving C4 accepted/drafted | 2012/2766 = 0.727 | 2258/2938 = 0.769 |
+
+The single real cost is C4: about 3 % aggregate on four sessions, the same at
+`-d 1`, where each session's two-row chain already fits one 8-row wave — so it
+is the per-row serial mixer/combine/head delegation, not the verify waves, that
+pays. Recovering it needs a batched mixer and head that reproduce the serial
+per-row order in one launch. Until then C1 is +1.7 % greedy and flat sampled,
+prefill is flat, and the C4 loss is the price of the batch returning the serial
+bits. Single-session sampled MTP is not a usable A/B at this shape: four runs
+per binary spanned 43.9-53.6 t/s with the accepted-draft ratio (0.68-0.82), far
+outside any kernel delta, which is why the greedy and no-draft rows above carry
+the comparison.
+
 ## Decode byte budget (2026-11-30): the AR step is already at the memory ceiling
 
 Summed every tensor a single decode token must read from the GGUF, scaled by
