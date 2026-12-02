@@ -1,9 +1,11 @@
 #ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_MTP_SAMPLING_HPP_
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_MTP_SAMPLING_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -118,6 +120,129 @@ inline MtpVerification VerifyMtpProposal(std::span<const float> logits,
                                          float relaxed = 0.0F) {
   return VerifyMtpProposal(sampler.Distribution(logits), logits.size(),
                            proposal, sampler, relaxed);
+}
+
+struct BlockVerification {
+  std::size_t accepted{0};
+  std::optional<sampling::TokenId> residual;
+};
+
+namespace detail {
+
+inline double ProposalMass(const MtpProposal& proposal,
+                           sampling::TokenId token) noexcept {
+  double mass = 0;
+  for (std::size_t i = 0; i < proposal.size; ++i) {
+    if (proposal.ids[i] == token)
+      mass += proposal.probabilities[i];
+  }
+  return mass;
+}
+
+inline double ResidualMass(const sampling::SamplingDistribution& target,
+                           const MtpProposal& proposal, double weight) {
+  double sum = 0;
+  for (const auto& entry : target.entries()) {
+    sum += std::max(weight * entry.value - ProposalMass(proposal, entry.token),
+                    0.0);
+  }
+  return sum;
+}
+
+}  // namespace detail
+
+/// Block verification (Sun et al., "Block Verification Accelerates
+/// Speculative Decoding", ICLR 2025, Algorithm 2). The kept prefix is decided
+/// jointly; the committed output still follows the target distribution
+/// exactly, and the expected kept length is never shorter than deciding each
+/// proposal in isolation. `target(i)` returns the distribution for proposal i
+/// (the row after the anchor and proposals [0, i)); it is called in increasing
+/// order and stops after the first failure.
+template<typename Target>
+inline std::optional<BlockVerification> VerifyMtpBlock(
+    std::size_t vocab, std::span<const MtpProposal> proposals,
+    sampling::SamplerState& sampler, Target&& target) {
+  constexpr std::size_t kMax = 64;
+  const std::size_t gamma = proposals.size();
+  if (gamma == 0 || gamma > kMax) {
+    throw std::invalid_argument("invalid MTP block length");
+  }
+  std::array<std::optional<sampling::SamplingDistribution>, kMax> rows;
+  std::array<double, kMax + 1> weight{};  // p_i, p_0 = 1
+  weight[0] = 1;
+  std::size_t tau = 0;
+  std::size_t evaluated = 0;
+  for (std::size_t i = 0; i < gamma; ++i) {
+    const auto& proposal = proposals[i];
+    if (proposal.size == 0 || proposal.size > kMtpCandidates ||
+        proposal.token >= vocab || !std::isfinite(proposal.probability) ||
+        proposal.probability <= 0 || proposal.probability > 1) {
+      throw std::invalid_argument("invalid MTP proposal");
+    }
+    double total = 0;
+    for (std::size_t c = 0; c < proposal.size; ++c) {
+      if (proposal.ids[c] >= vocab ||
+          !std::isfinite(proposal.probabilities[c]) ||
+          proposal.probabilities[c] < 0) {
+        throw std::invalid_argument("invalid MTP proposal mass");
+      }
+      total += proposal.probabilities[c];
+    }
+    if (total != 1 || detail::ProposalMass(proposal, proposal.token) !=
+                          proposal.probability) {
+      throw std::invalid_argument("MTP proposal masses do not match the draw");
+    }
+    rows[i] = target(i);
+    if (!rows[i])
+      return std::nullopt;
+    evaluated = i + 1;
+    if (i > 0) {
+      // h_i = S_i / (S_i + 1 - p_i) for the prefix of i proposals.
+      const double s = detail::ResidualMass(*rows[i], proposal, weight[i]);
+      const double den = s + (1 - weight[i]);
+      const double h = den > 0 ? s / den : 1.0;
+      if (sampler.Uniform() < h)
+        tau = i;
+    }
+    weight[i + 1] = std::min(
+        weight[i] * rows[i]->probability(proposal.token) / proposal.probability,
+        1.0);
+    if (!(weight[i + 1] > 0))
+      break;  // every longer prefix has h = 0
+  }
+  if (evaluated == gamma && weight[gamma] > 0 &&
+      sampler.Uniform() < weight[gamma]) {
+    tau = gamma;
+  }
+  BlockVerification result{.accepted = tau, .residual = std::nullopt};
+  if (tau == gamma)
+    return result;
+  // Residual max(p_tau * p - q, 0), normalized; p_tau > 0 for any kept tau.
+  const auto& row = *rows[tau];
+  const auto& proposal = proposals[tau];
+  const double sum = detail::ResidualMass(row, proposal, weight[tau]);
+  auto* rng = sampler.mutable_rng_state();
+  if (!(sum > 0) || !std::isfinite(sum)) {
+    result.residual = row.Sample(rng);
+    return result;
+  }
+  double draw = sampling::Uniform(rng) * sum;
+  std::optional<sampling::TokenId> last;
+  for (const auto& entry : row.entries()) {
+    const double value = std::max(
+        weight[tau] * entry.value - detail::ProposalMass(proposal, entry.token),
+        0.0);
+    if (value <= 0)
+      continue;
+    last = entry.token;
+    draw -= value;
+    if (draw < 0) {
+      result.residual = entry.token;
+      return result;
+    }
+  }
+  result.residual = last;
+  return result;
 }
 
 /// The draft is deterministic, so an exact target sample decides acceptance.

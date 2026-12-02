@@ -1642,7 +1642,47 @@ bool Session::FinishDecode(const DecodeRequest& request,
   }
   std::uint32_t keep = 1;
   std::optional<std::int32_t> correction;
-  while (keep < k) {
+  if (sampled && relaxed <= 0.0F && k > 1) {
+    // Block verification decides the kept prefix jointly (Sun et al., ICLR
+    // 2025). The relaxed opt-in stays token-wise below: it is lossy anyway.
+    auto walk = sampler;
+    const auto target =
+        [&](std::size_t i) -> std::optional<sampling::SamplingDistribution> {
+      if (i > 0)
+        walk.Accept(static_cast<sampling::TokenId>(chain[i]));
+      const auto row =
+          std::span<const float>(verify_logits_).subspan(i * vocab, vocab);
+      if (have_candidates) {
+        const auto compact = FastDistribution(walk, candidates[i], row);
+        if (compact)
+          return compact;
+      }
+      if (!ensure_rows())
+        return std::nullopt;
+      return walk.Distribution(row);
+    };
+    const auto verified = VerifyMtpBlock(
+        vocab, std::span(proposals).first(k - 1), sampler, target);
+    if (!verified)
+      return false;
+    for (std::size_t j = 1; j <= verified->accepted; ++j) {
+      if (is_stop(chain[j])) {
+        result->stop = true;
+        break;
+      }
+      sampler.Accept(static_cast<sampling::TokenId>(chain[j]));
+      ++keep;
+    }
+    if (!result->stop && verified->residual) {
+      const auto token = static_cast<std::int32_t>(*verified->residual);
+      if (is_stop(token)) {
+        result->stop = true;
+      } else {
+        correction = token;
+      }
+    }
+  }
+  while (keep < k && !result->stop && !correction) {
     if (gpu_greedy) {
       const auto& prediction = greedy[keep - 1];
       if (!std::isfinite(prediction.value)) {
