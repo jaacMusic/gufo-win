@@ -743,6 +743,18 @@ per binary spanned 43.9-53.6 t/s with the accepted-draft ratio (0.68-0.82), far
 outside any kernel delta, which is why the greedy and no-draft rows above carry
 the comparison.
 
+A follow-up built exactly that head and was rejected on measurement. `MtpHeads`
+now has a batched branch (`ScreenRows` splits `ScreenHead` so one shared
+full-vocab proxy projection can serve every request in a draft round): the
+session suite stayed bit-exact at C2/C4/C6/C8, so sharing the projection is
+width-invariant — but three interleaved C4 serving rounds measured 206.95 →
+202.13 aggregate t/s, the same ~2 % deficit as without it. The reason is
+visible in the bench itself: the two binaries accept at 0.70 vs 0.77, so
+sessions drift apart across draft rounds and few rounds actually carry four
+head rows; the residual cost is the per-row mixer/combine delegation in the
+trunk, which no head batching can remove. The branch was reverted; reopen only
+with a batched mixer that reproduces the serial per-row order.
+
 ## Decode byte budget (2026-11-30): the AR step is already at the memory ceiling
 
 Summed every tensor a single decode token must read from the GGUF, scaled by
