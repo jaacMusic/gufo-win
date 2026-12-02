@@ -904,14 +904,6 @@ void PrewarmSnapshotPool() {
   }
 }
 
-// Stream the n-gram table into the system file cache once at load. A cold
-// turn-one gather reads ~33K random 90 B rows at ~105K rows/s and waited
-// ~200 ms of that inside the first pass; rows resident from this stream
-// fault in at cache speed instead. The stream is detached and single
-// threaded (~2.5 GiB/s, ~11 s for this table): a request arriving earlier
-// simply shares the disk, and the loop stops on the first failed read once
-// the model closes its descriptor.
-
 }  // namespace
 
 SessionSnapshot::SessionSnapshot(std::uint64_t size) : size_(size) {

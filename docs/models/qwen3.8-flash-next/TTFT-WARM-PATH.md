@@ -375,11 +375,16 @@ Read time is 97–98 % of worker time; the H2D copy is already hidden
 (serial read+copy ≥ read-only), so double-buffered staging is not a lever
 either, and reading straight from the file mapping is worse cold than
 `pread`→pinned (1.04–1.27 GiB/s). A single sequential stream is as fast as
-16, i.e. the drive (Kingston OEM NVMe) caps cold reads near 2 GiB/s. Uploading
-~82 GiB at ~2 GiB/s is 41 s: the best observed `[Model Load]` was 36.7 s
-(partial cache warmth), the worst 157 s (cache contention). Conclusion: the only
-way to cut model load is to read fewer bytes or reuse bytes across restarts;
-chunk count, reader count, buffering and staging policy are all closed.
+16, i.e. the drive (Kingston OEM NVMe) caps cold reads near 2 GiB/s. The
+`UD-Q4_K_XL` shard set is 103.7 GiB (10.9 MB + 46.3 + 30.5 + 26.8 GiB), not the
+~82 GiB this section first assumed, so ~2.0–2.1 GiB/s is a 49–52 s load: two
+recorded loads measured 48.6 s and 51.5 s. A 2026-12-02 re-run of the same
+microbench (3–4 GiB cold cells, buffered, engine resident) spread 1.3–3.0 GiB/s
+with 16 × 16 MiB best twice (2.47, 2.49), so 60–80 s is the same code on a
+colder drive pass, not a regression. The worst observed `[Model Load]` is 157 s
+(cache contention). Conclusion: the only way to cut model load is to read fewer
+bytes or reuse bytes across restarts; chunk count, reader count, buffering and
+staging policy are all closed.
 
 ## Mid-turn snapshots captured a pre-replay recurrent state (2026-12-01)
 

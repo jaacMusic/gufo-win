@@ -3137,6 +3137,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     if (prefill_policy.prefill_chunk_tokens != 0) {
       flash_options.prefill_chunk_tokens = prefill_policy.prefill_chunk_tokens;
     }
+    Logger::Info("loader", "event=load_phase phase=target_weights " +
+                               Logger::MemoryStatus());
     auto model = models::qwen38_flash_next::Model::Load(
         model_path, flash_options, &load_error);
     if (model == nullptr) {
