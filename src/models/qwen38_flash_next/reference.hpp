@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "src/models/qwen/vision/prompt.hpp"
+#include "src/models/qwen38_flash_next/loop_adapter.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
@@ -23,9 +24,12 @@ public:
   /// Float32 formulas versus an independent emulation of decode storage:
   /// Q8 activation blocks, F16 KV/pooled keys and F16 uploaded router weights.
   enum class Storage { kFloat32, kDecode };
+  /// `loop` optionally installs the looped recurrent-depth overlay; pass 0
+  /// always runs the stock weights, so `loop->Passes() == 1` (or null) is
+  /// the stock forward bit-for-bit.
   ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
-                 std::uint32_t max_context,
-                 Storage storage = Storage::kFloat32);
+                 std::uint32_t max_context, Storage storage = Storage::kFloat32,
+                 const LoopAdapter* loop = nullptr);
 
   /// Runs one token at the next position; `logits` (vocab floats) receives
   /// the output distribution when non-empty. `hc_out` (hc_dim floats) receives
@@ -74,19 +78,31 @@ private:
   bool Ple(const LayerWeights& l, std::int32_t token, std::span<float> res,
            std::string* error_msg);
   void LinearAttention(const LayerWeights& l, LinearState& s,
-                       std::span<const float> x, std::span<float> out);
+                       std::span<const float> x, std::span<float> out,
+                       const LoopAdapter::LayerLoras* loop = nullptr,
+                       std::uint32_t pass = 0);
   void Attention(const LayerWeights& l, AttentionState& s,
                  std::span<const float> x, std::uint32_t pos,
                  std::span<float> out,
-                 const qwen::vision::RopeLayout* rope = nullptr);
+                 const qwen::vision::RopeLayout* rope = nullptr,
+                 const LoopAdapter::LayerLoras* loop = nullptr,
+                 std::uint32_t pass = 0);
   void Moe(const LayerWeights& l, std::span<const float> x,
-           std::span<float> out);
+           std::span<float> out, const LoopAdapter::LayerLoras* loop = nullptr,
+           std::uint32_t pass = 0);
+
+  /// Loop adapter workspace entry and cross-pass mixer of `pass`/`step`.
+  void LoopEntry(std::span<const float> anchor, std::span<const float> s_prev,
+                 std::uint32_t pass, std::span<float> out);
+  void LoopMixer(std::uint32_t step, std::uint32_t pass, std::span<float> x,
+                 std::span<const float> m_prev);
 
   const ModelWeights& w_;
   const Config& c_;
   Storage storage_;
   NgramTable* ngram_;
   std::uint32_t max_context_;
+  const LoopAdapter* loop_{nullptr};
   std::uint32_t position_{0};
   std::vector<LinearState> linear_;
   std::vector<AttentionState> attention_;

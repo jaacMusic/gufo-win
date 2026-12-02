@@ -2,6 +2,7 @@
 # only by explicit validation targets, not by production or routine checks.
 add_library(gufo_qwen38_flash_next STATIC
   config.cpp
+  loop_adapter.cpp
   ngram.cpp
   weights.cpp)
 

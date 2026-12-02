@@ -13,12 +13,14 @@ using cpu::Sigmoid;
 using cpu::Silu;
 
 ReferenceModel::ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
-                               std::uint32_t max_context, Storage storage)
+                               std::uint32_t max_context, Storage storage,
+                               const LoopAdapter* loop)
     : w_(weights),
       c_(weights.config),
       storage_(storage),
       ngram_(ngram),
-      max_context_(max_context) {
+      max_context_(max_context),
+      loop_(loop) {
   linear_.resize(c_.num_layers);
   attention_.resize(c_.num_layers);
   Reset();
@@ -224,7 +226,9 @@ bool ReferenceModel::Ple(const LayerWeights& l, std::int32_t token,
 
 void ReferenceModel::LinearAttention(const LayerWeights& l, LinearState& s,
                                      std::span<const float> x,
-                                     std::span<float> out) {
+                                     std::span<float> out,
+                                     const LoopAdapter::LayerLoras* loop,
+                                     std::uint32_t pass) {
   const std::uint32_t channels = c_.SsmConvChannels();
   const std::uint32_t key_dim = c_.SsmKeyDim();
   const std::uint32_t value_dim = c_.SsmValueDim();
@@ -239,6 +243,14 @@ void ReferenceModel::LinearAttention(const LayerWeights& l, LinearState& s,
   MatVec(l.ssm_gate, 0, x, z);
   MatVec(l.ssm_alpha, 0, x, alpha);
   MatVec(l.ssm_beta, 0, x, beta);
+  if (loop != nullptr && loop->in_qkv)
+    loop->in_qkv->Apply(x, qkv, pass);
+  if (loop != nullptr && loop->in_z)
+    loop->in_z->Apply(x, z, pass);
+  if (loop != nullptr && loop->in_a)
+    loop->in_a->Apply(x, alpha, pass);
+  if (loop != nullptr && loop->in_b)
+    loop->in_b->Apply(x, beta, pass);
 
   // Causal depthwise conv over the last `kern` projections, then SiLU.
   const auto* conv_w = static_cast<const float*>(l.ssm_conv1d.data);
@@ -310,12 +322,16 @@ void ReferenceModel::LinearAttention(const LayerWeights& l, LinearState& s,
     }
   }
   MatVec(l.ssm_out, 0, attn, out);
+  if (loop != nullptr && loop->out_proj)
+    loop->out_proj->Apply(attn, out, pass);
 }
 
 void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
                                std::span<const float> x, std::uint32_t pos,
                                std::span<float> out,
-                               const qwen::vision::RopeLayout* layout) {
+                               const qwen::vision::RopeLayout* layout,
+                               const LoopAdapter::LayerLoras* loop,
+                               std::uint32_t pass) {
   const std::uint32_t hd = c_.head_dim;
   const std::uint32_t nh = c_.num_heads;
   const std::uint32_t nkv = c_.num_kv_heads;
@@ -328,6 +344,12 @@ void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
   MatVec(l.attn_q, 0, x, qg);
   MatVec(l.attn_k, 0, x, k);
   MatVec(l.attn_v, 0, x, v);
+  if (loop != nullptr && loop->q)
+    loop->q->Apply(x, qg, pass);
+  if (loop != nullptr && loop->k)
+    loop->k->Apply(x, k, pass);
+  if (loop != nullptr && loop->v)
+    loop->v->Apply(x, v, pass);
 
   // wq interleaves [q | gate] per head.
   std::vector<float> q(c_.AttentionQDim());
@@ -380,8 +402,16 @@ void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
     for (auto& value : v)
       value = Half(value);
   }
-  s.k.insert(s.k.end(), k.begin(), k.end());
-  s.v.insert(s.v.end(), v.begin(), v.end());
+  // Loop passes after the first rewrite the current position's cache rows
+  // instead of appending them: every pass re-projects k/v/index from a
+  // different mixed input, and the last pass has to win.
+  if (s.k.size() == (static_cast<std::size_t>(pos) + 1) * k.size()) {
+    std::copy(k.begin(), k.end(), s.k.end() - k.size());
+    std::copy(v.begin(), v.end(), s.v.end() - v.size());
+  } else {
+    s.k.insert(s.k.end(), k.begin(), k.end());
+    s.v.insert(s.v.end(), v.begin(), v.end());
+  }
 
   // QSA indexer: raw keys are cached; blocks of `ratio` complete positions
   // are pooled, normalized and rotated at the block start once complete.
@@ -389,7 +419,11 @@ void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
   std::vector<float> ik(idim);
   MatVec(l.indexer_q, 0, x, iq);
   MatVec(l.indexer_k, 0, x, ik);
-  s.index_k.insert(s.index_k.end(), ik.begin(), ik.end());
+  if (s.index_k.size() == (static_cast<std::size_t>(pos) + 1) * ik.size()) {
+    std::copy(ik.begin(), ik.end(), s.index_k.end() - ik.size());
+  } else {
+    s.index_k.insert(s.index_k.end(), ik.begin(), ik.end());
+  }
   for (std::uint32_t h = 0; h < c_.indexer_heads; ++h) {
     cpu::RmsNorm(
         std::span<float>(iq.data() + static_cast<std::size_t>(h) * idim, idim),
@@ -493,12 +527,18 @@ void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
     }
   }
   MatVec(l.attn_out, 0, ctx, out);
+  if (loop != nullptr && loop->o)
+    loop->o->Apply(ctx, out, pass);
 }
 
 void ReferenceModel::Moe(const LayerWeights& l, std::span<const float> x,
-                         std::span<float> out) {
+                         std::span<float> out,
+                         const LoopAdapter::LayerLoras* loop,
+                         std::uint32_t pass) {
   std::vector<float> logits(c_.num_experts);
   MatVec(l.router, 0, x, logits, true);
+  if (loop != nullptr && loop->router)
+    loop->router->Apply(x, logits, pass);
   // Softmax over every expert, top-k of the probabilities, renormalized.
   const float max_logit = *std::max_element(logits.begin(), logits.end());
   double denom = 0.0;
@@ -543,10 +583,16 @@ void ReferenceModel::Moe(const LayerWeights& l, std::span<const float> x,
   std::vector<float> sup(c_.shared_expert_ff);
   MatVec(l.shexp_gate, 0, x, sgate);
   MatVec(l.shexp_up, 0, x, sup);
+  if (loop != nullptr && loop->shexp_gate)
+    loop->shexp_gate->Apply(x, sgate, pass);
+  if (loop != nullptr && loop->shexp_up)
+    loop->shexp_up->Apply(x, sup, pass);
   for (std::uint32_t j = 0; j < c_.shared_expert_ff; ++j) {
     sgate[j] = Silu(sgate[j]) * sup[j];
   }
   MatVec(l.shexp_down, 0, sgate, down);
+  if (loop != nullptr && loop->shexp_down)
+    loop->shexp_down->Apply(sgate, down, pass);
   std::array<float, 1> shared_gate{};
   MatVec(l.shexp_gate_inp, 0, x, shared_gate, true);
   const float sg = Sigmoid(shared_gate[0]);
@@ -585,22 +631,71 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
   std::vector<float> mixed(hidden);
   std::vector<float> inject(c_.hc_count);
   std::vector<float> block_out(hidden);
-  for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
+  const auto run_layer = [&](std::uint32_t il,
+                             const LoopAdapter::LayerLoras* loras,
+                             std::uint32_t pass) {
     const LayerWeights& l = w_.layers[il];
-    if (c_.IsPleLayer(il) && !Ple(l, token, res, error_msg)) {
+    // PLE injects once per token: prelude/pass 0/coda only, never inside
+    // the re-entrant loop passes.
+    if (c_.IsPleLayer(il) && pass == 0 && !Ple(l, token, res, error_msg)) {
       return false;
     }
     HcMix(l.hc_attn, res, mixed, inject);
     if (l.linear) {
-      LinearAttention(l, linear_[il], mixed, block_out);
+      LinearAttention(l, linear_[il], mixed, block_out, loras, pass);
     } else {
-      Attention(l, attention_[il], mixed, position_, block_out);
+      Attention(l, attention_[il], mixed, position_, block_out, nullptr, loras,
+                pass);
     }
     HcCombine(res, block_out, inject);
 
     HcMix(l.hc_ffn, res, mixed, inject);
-    Moe(l, mixed, block_out);
+    Moe(l, mixed, block_out, loras, pass);
     HcCombine(res, block_out, inject);
+    return true;
+  };
+
+  if (loop_ == nullptr || !loop_->Active()) {
+    for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
+      if (!run_layer(il, nullptr, 0)) {
+        return false;
+      }
+    }
+  } else {
+    // Prelude (0..15) and pass 0 of the core (16..31) run stock weights.
+    // Later passes enter through the workspace entry, rematerialize the
+    // residual with the cross-pass mixers and re-run the core layers with
+    // per-pass LoRAs; the coda carries its own static LoRAs on 32..39.
+    const std::uint32_t passes = loop_->Passes();
+    for (std::uint32_t il = 0; il < 16; ++il) {
+      if (!run_layer(il, nullptr, 0)) {
+        return false;
+      }
+    }
+    const std::vector<float> anchor(res);
+    for (std::uint32_t il = 16; il < 32; ++il) {
+      if (!run_layer(il, nullptr, 0)) {
+        return false;
+      }
+    }
+    std::vector<float> m_prev(res);
+    for (std::uint32_t p = 1; p < passes; ++p) {
+      LoopEntry(anchor, m_prev, p, res);
+      for (std::uint32_t step = 0; step < LoopAdapter::kCoreSteps; ++step) {
+        LoopMixer(step, p, res, m_prev);
+        if (!run_layer(16 + step, &loop_->core[step], p)) {
+          return false;
+        }
+      }
+      m_prev = res;
+    }
+    for (std::uint32_t il = 32; il < c_.num_layers; ++il) {
+      const LoopAdapter::LayerLoras* loras =
+          il < 32 + LoopAdapter::kCodaLayers ? &loop_->coda[il - 32] : nullptr;
+      if (!run_layer(il, loras, 0)) {
+        return false;
+      }
+    }
   }
   if (!hc_out.empty()) {
     std::copy(res.begin(), res.end(), hc_out.begin());
@@ -611,6 +706,81 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
   }
   ++position_;
   return true;
+}
+
+void ReferenceModel::LoopEntry(std::span<const float> anchor,
+                               std::span<const float> s_prev,
+                               std::uint32_t pass, std::span<float> out) {
+  const std::uint32_t hidden = c_.hidden_size;
+  const std::uint32_t hc_dim = c_.HcDim();
+  const auto& e = loop_->entry;
+  std::vector<float> ns(s_prev.begin(), s_prev.end());
+  std::vector<float> na(anchor.begin(), anchor.end());
+  GroupedNorm(c_, ns, e.norm_s.data());
+  GroupedNorm(c_, na, e.norm_a.data());
+  // s_hat: ns rescaled to the per-(token, stream) RMS of the anchor.
+  for (std::uint32_t s = 0; s < c_.hc_count; ++s) {
+    const float* stream = anchor.data() + static_cast<std::size_t>(s) * hidden;
+    double sq = 0.0;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      sq += static_cast<double>(stream[i]) * stream[i];
+    }
+    const float rms = std::sqrt(static_cast<float>(sq / hidden) + c_.rms_eps);
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      ns[static_cast<std::size_t>(s) * hidden + i] *= rms;
+    }
+  }
+  // delta = [ns; na] @ entry_a^T @ entry_b^T, double accumulation.
+  float y[128] = {};
+  for (std::uint32_t r = 0; r < 128; ++r) {
+    const float* row = e.a.data() + static_cast<std::size_t>(r) * 2 * hc_dim;
+    double acc = 0.0;
+    for (std::uint32_t j = 0; j < hc_dim; ++j) {
+      acc += static_cast<double>(ns[j]) * row[j] +
+             static_cast<double>(na[j]) * row[hc_dim + j];
+    }
+    y[r] = static_cast<float>(acc);
+  }
+  const std::size_t pi = static_cast<std::size_t>(pass - 1) * hc_dim;
+  for (std::uint32_t i = 0; i < hc_dim; ++i) {
+    const float* row = e.b.data() + static_cast<std::size_t>(i) * 128;
+    double acc = 0.0;
+    for (std::uint32_t r = 0; r < 128; ++r) {
+      acc += static_cast<double>(y[r]) * row[r];
+    }
+    out[i] = anchor[i] + loop_->entry_gs[pi + i] * (ns[i] - anchor[i]) +
+             loop_->entry_gm[pi + i] * static_cast<float>(acc);
+  }
+}
+
+void ReferenceModel::LoopMixer(std::uint32_t step, std::uint32_t pass,
+                               std::span<float> x,
+                               std::span<const float> m_prev) {
+  const std::uint32_t hc_dim = c_.HcDim();
+  const auto& m = loop_->mixers[step];
+  std::vector<float> u(m_prev.begin(), m_prev.end());
+  GroupedNorm(c_, u, m.norm.data());
+  float y[128] = {};
+  for (std::uint32_t r = 0; r < 128; ++r) {
+    const float* row = m.a.data() + static_cast<std::size_t>(r) * hc_dim;
+    double acc = 0.0;
+    for (std::uint32_t j = 0; j < hc_dim; ++j) {
+      acc += static_cast<double>(u[j]) * row[j];
+    }
+    y[r] = static_cast<float>(acc);
+  }
+  const std::size_t off =
+      (static_cast<std::size_t>(pass - 1) * LoopAdapter::kCoreSteps + step) *
+      hc_dim;
+  for (std::uint32_t i = 0; i < hc_dim; ++i) {
+    const float* row = m.b.data() + static_cast<std::size_t>(i) * 128;
+    double acc = 0.0;
+    for (std::uint32_t r = 0; r < 128; ++r) {
+      acc += static_cast<double>(y[r]) * row[r];
+    }
+    x[i] = x[i] * (1.0F + loop_->mixer_dk[off + i]) +
+           loop_->mixer_g[off + i] * static_cast<float>(acc);
+  }
 }
 
 bool ReferenceModel::MtpStep(const MtpWeights& mtp, std::int32_t token,
