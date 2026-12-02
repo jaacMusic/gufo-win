@@ -8,7 +8,7 @@ commit or date reviewed; the dated review doc keeps the findings.
 
 | Repo | URL | Role | Record | Last reviewed |
 | --- | --- | --- | --- | --- |
-| `gufo-org/gufo` | <https://github.com/gufo-org/gufo> | Upstream parent; sweep target | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | `f6346864` (2026-11-18) |
+| `gufo-org/gufo` | <https://github.com/gufo-org/gufo> | Upstream parent; sweep target | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [PORT-CANDIDATES-202611.md](PORT-CANDIDATES-202611.md) | `f816a9bf` (2026-12-02) |
 | `niko1221/strata` | <https://github.com/niko1221/strata> | Strata engine; spec and port review | [STRATA-SPEC-REVIEW.md](STRATA-SPEC-REVIEW.md) | `4b9e05a` (2026-10-25, passes through 2026-10-30) |
 | `sangharshadhyeta/Strata-HotRod` | <https://github.com/sangharshadhyeta/Strata-HotRod> | SSD-streaming fork of Strata | [HOTROD-REVIEW.md](HOTROD-REVIEW.md) | `4ea40f1d` (2026-11-24) |
 | `mrsirg97-rgb/libosmos` | <https://github.com/mrsirg97-rgb/libosmos> | Same-hardware engine (`gfx1151`) | [LIBOSMOS-REVIEW.md](LIBOSMOS-REVIEW.md) | `main` (2026-11-18) |

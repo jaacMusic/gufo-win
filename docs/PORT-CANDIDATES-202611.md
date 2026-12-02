@@ -590,6 +590,41 @@ rather than assumed, and both are already our shape:
   `mixed_q8_ready_`; the no-padding rule they rely on is at
   `kernels/rocm/executor.cpp:164-168`).
 
+## Sweep 2026-12-01: upstream after the 11-30b sweep (`db13f9a7..f816a9bf`)
+
+27 commits, Nov 30 14:17 → Dec 2. Only two touch code this fork has, and one of
+them ports without a subsystem this fork lacks:
+
+- **Ported** — `bc0cbbc8` #1465, isolate batched decode completion failures.
+  The successful batched-advance loop in `StepDecodeBatch` now wraps its
+  bookkeeping (`src/cli/serve/text_generation_scheduler.cpp:1014-1021`) and
+  `RunDecodeUnit` wraps `StepDecodeBatch` (`:1212-1220`) so a throw that escapes
+  the batch completes every member through `CompleteFailure`. Without it a throw
+  from the post-`AdvanceBatch` bookkeeping left the popped requests in neither
+  queue and `RunYieldRound`'s catch (`:1254`) silently dropped them. Both
+  sibling paths (`:950-960`, `:994-1003`) already had this guard; these were the
+  two holes. Behaviour without an exception is unchanged.
+- **Blocked** — `bfd38b9f` #1486, restore decode priority after a deferred
+  capture. It needs upstream's `ResumeCaptured` capture-resume queue and its
+  `last_decode_unit`/`attempted` timing: our `RunDecodeUnit` (`:1197`) has no
+  such bookkeeping, and our capture loop drains an exited capture straight into
+  `decoding` (`:1307-1312`) without restoring `decode_due`. Both shapes were
+  tried (upstream's route-to-`capturing`, and a fork-local due+`push_front`) and
+  both fail `TestCapturesAtCapacityAllowQueuedProgress` — *every resident
+  reaches snapshot capture* — which **already fails at `fc177aa2`** in both the
+  `cpu-test` and `gpu-test` builds at its 5 s timeout. That pre-existing
+  capture-slot stall is the actual blocker for this item and for open item 2, so
+  leave them open until it is fixed; do not re-port this commit on its own.
+- Everything else is out of reach or not ours: Rust crate/FFI restructure
+  (`54e35d60`, `1fefd8ff`, `f816a9bf`), CI (`d9eeae9e`, `3e9aeb08`, `b831be21`,
+  `74e1c5cf`), header/file moves (`a33a0d00`, `d3fa51cf`, `b2eb1789`,
+  `88cd8b1c`, `25e92270`), docs (`e3899f49`), other models (`073270cb` inkling2
+  DFlash2 drafter, `3154fdf6` Qwen3-Reranker-0.6B), subsystems this fork does not
+  have (`4c2716da` demand-mapped state pages, `db0e5e13` `json_constraint`,
+  `bc775cf4` perf-cache disk maintenance), Linux sysfs (`2582a8de`), Rust
+  HTTP/eval (`fdfe6e79`, `9ed257a7`), their bench harness (`38029d0a`), build
+  extension headers (`b81fada0`), and GPUStack serve telemetry (`f86f7161`).
+
 ## Decode byte budget (2026-11-30): the AR step is already at the memory ceiling
 
 Summed every tensor a single decode token must read from the GGUF, scaled by

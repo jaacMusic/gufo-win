@@ -1011,10 +1011,14 @@ struct TextGenerationScheduler::Impl {
           CompleteFailure(item.request, failures[i]);
         continue;
       }
-      item.request->result.physical_execution_width = std::max(
-          item.request->result.physical_execution_width, plan.physical_width);
-      item.request->result.execution_plan = execution_plan;
-      FinishAdvanced(item.request, item.decode_start);
+      try {
+        item.request->result.physical_execution_width = std::max(
+            item.request->result.physical_execution_width, plan.physical_width);
+        item.request->result.execution_plan = execution_plan;
+        FinishAdvanced(item.request, item.decode_start);
+      } catch (...) {
+        CompleteFailure(item.request, std::current_exception());
+      }
     }
   }
 
@@ -1205,7 +1209,15 @@ struct TextGenerationScheduler::Impl {
       request->decode_due = false;
       batch.push_back(std::move(request));
     }
-    StepDecodeBatch(batch);
+    try {
+      StepDecodeBatch(batch);
+    } catch (...) {
+      // A decode failure that escapes the batch still has to complete every
+      // member: the requests were already popped out of `decoding`.
+      const auto failure = std::current_exception();
+      for (const auto& request : batch)
+        CompleteFailure(request, failure);
+    }
     for (auto& request : batch) {
       if (!IsTerminal(request)) {
         if (request->runner_request.SnapshotPending())
