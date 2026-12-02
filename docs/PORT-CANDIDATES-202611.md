@@ -615,6 +615,18 @@ them ports without a subsystem this fork lacks:
   `cpu-test` and `gpu-test` builds at its 5 s timeout. That pre-existing
   capture-slot stall is the actual blocker for this item and for open item 2, so
   leave them open until it is fixed; do not re-port this commit on its own.
+  The stall is fixed (see the next paragraph), so #1486 can be reconsidered, but
+  it still needs its own verification rather than a blind re-port.
+- **Fixed here** — the capture-slot stall itself. `5e938b7f` made the capture
+  drain (`src/cli/serve/text_generation_scheduler.cpp:1293`) call
+  `WaitSnapshotReady()` inline, which blocks the loop thread — and therefore
+  admission — until the capture's mutable regions land. With captures gated (the
+  test's callback, or a large real snapshot) a queued arrival is never admitted,
+  so `TestCapturesAtCapacityAllowQueuedProgress` timed out with only the first
+  resident captured. The drain now re-parks the request and re-checks it on the
+  next pass; the existing `wait_for(1 ms)` idle path keeps the poll bounded, at
+  a worst-case 1 ms resume latency that only applies while no work is runnable.
+  `Request::WaitSnapshotReady()` had no other caller and is removed.
 - Everything else is out of reach or not ours: Rust crate/FFI restructure
   (`54e35d60`, `1fefd8ff`, `f816a9bf`), CI (`d9eeae9e`, `3e9aeb08`, `b831be21`,
   `74e1c5cf`), header/file moves (`a33a0d00`, `d3fa51cf`, `b2eb1789`,

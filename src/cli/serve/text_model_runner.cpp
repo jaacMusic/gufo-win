@@ -1224,16 +1224,6 @@ bool TextRunnerPool::Request::SnapshotPending() const {
              std::future_status::ready;
 }
 
-void TextRunnerPool::Request::WaitSnapshotReady() const noexcept {
-  if (impl_ && impl_->snapshot_capture_active &&
-      impl_->release_future_.valid()) {
-    try {
-      (void)impl_->release_future_.wait();
-    } catch (const std::future_error&) {
-    }
-  }
-}
-
 std::optional<TextDecodeSelection>
 TextRunnerPool::Request::PreviewFirstToken() {
   if (!impl_ || !impl_->decode_ready || !impl_->generated.empty() ||

@@ -497,10 +497,6 @@ public:
     /// Starts capture and polls completion without blocking other sessions.
     [[nodiscard]] bool PreparePromptSnapshot();
     [[nodiscard]] bool SnapshotPending() const;
-    /// Blocks until a split-phase capture's mutable regions are host-safe so
-    /// the scheduler resumes the request without polling timer ticks. No-op
-    /// when no split capture is active.
-    void WaitSnapshotReady() const noexcept;
     void Invalidate() noexcept;
 
   private:

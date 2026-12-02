@@ -1293,12 +1293,9 @@ struct TextGenerationScheduler::Impl {
       for (std::size_t count = capturing.size(); count != 0; --count) {
         auto request = std::move(capturing.front());
         capturing.pop_front();
-        if (request->runner_request.SnapshotPending()) {
-          // Parked on a split-phase capture: block until its mutable regions
-          // are host-safe instead of spinning on coarse timer ticks, then
-          // continue the request in this same pass.
-          request->runner_request.WaitSnapshotReady();
-        }
+        // A parked capture is re-checked on the next pass instead of being
+        // awaited here: the loop may only be idle for a moment, and an inline
+        // wait would keep queued arrivals from being admitted until it ends.
         if (request->runner_request.SnapshotPending()) {
           capturing.push_back(std::move(request));
         } else {
