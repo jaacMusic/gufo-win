@@ -1264,6 +1264,10 @@ struct Session::PendingDecode {
   bool draft_subset{false};  ///< this cycle drafts through the subset head
   bool sampled_subset_cost{false};
   std::uint32_t policy_concurrency{0};
+  /// ModelOptions::mtp_survival for this cycle (sampled, unplanned).
+  bool survival{false};
+  /// Product of the kept proposals' acceptance estimates this cycle so far.
+  float alive{1.0F};
 };
 
 namespace {
@@ -1384,11 +1388,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const std::size_t room = ContextSize() - tokens_.size();
   const std::size_t cap =
       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
-  // ModelOptions::mtp_survival: sampled single-session decoding drafts up to
-  // the limit and stops on the survival estimate (see kMtpSurvivalFloor);
-  // the width is an upper bound.
+  // ModelOptions::mtp_survival: sampled unplanned decoding (alone or beside
+  // peers) drafts up to the limit and stops on the survival estimate
+  // (see kMtpSurvivalFloor); the width is an upper bound.
   const bool survival = model_->options_.mtp_survival && !batch_drafts &&
-                        !defer_head && sampler.config().uses_random_sampling();
+                        sampler.config().uses_random_sampling();
   const auto concurrency = model_->DecodeConcurrency();
   // Head eligibility is MtpDraftSubsetAllowed. Sampled cohorts are never
   // jointly planned (DecodeBatchImpl), so a sampled request decides the same
@@ -1518,27 +1522,28 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (!gpu_verification && verify_logits_.empty()) {
     verify_logits_.resize(exec.max_speculative() * model_->VocabSize());
   }
-  // ModelOptions::prompt_lookup (single session): after each kept MTP
-  // draft, a long enough match in the committed tokens fills the rest of
-  // the chain up to the verify width and ends drafting. A request's first
-  // speculative step copies nothing (see PromptLookup), so scheduling a
-  // peer cannot change a sampled request's proposals or RNG sequence.
-  const bool lookup =
-      model_->options_.prompt_lookup && !batch_drafts && !defer_head;
+  // ModelOptions::prompt_lookup: after each kept MTP draft, a long enough
+  // match in the committed tokens fills the rest of the chain up to the
+  // verify width and ends drafting. A request's first speculative step
+  // copies nothing (see PromptLookup), so scheduling a peer cannot change a
+  // sampled request's proposals or RNG sequence.
+  const bool lookup = model_->options_.prompt_lookup && !batch_drafts;
   if (lookup) {
     pending->lookup_cap = lookup_.Step(base) ? cap : 0;
     if (pending->lookup_cap != 0) {
       lookup_.Extend(tokens_, sampled);
     }
   }
+  pending->survival = survival;
+  pending->alive = 1.0F;
+  // Copies can supply the whole chain without the neural head. A sampled
+  // copy needs an established source and a full match: replacing the
+  // proposal on shared syntax alone regressed copying at temperature.
+  if (lookup && AppendLookup(*pending, request.stop_at_eos, 3, sampled) &&
+      !defer_head) {
+    return true;
+  }
   if (!defer_head) {
-    // Copies can supply the whole chain without the neural head. A sampled
-    // copy needs an established source and a full match: replacing the
-    // proposal on shared syntax alone regressed copying at temperature.
-    if (lookup && AppendLookup(*pending, request.stop_at_eos, 3, sampled)) {
-      return true;
-    }
-    float alive = 1.0F;
     while (pending->chain.size() < width) {
       AppendDraft(*pending);
       if (request.stop_at_eos && model_->IsStopToken(pending->chain.back())) {
@@ -1547,10 +1552,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       }
       if (survival && !pending->proposals.empty()) {
         const std::size_t depth = pending->proposals.size() - 1;
-        alive *= accept_table_.Estimate(depth == 0 ? 0 : 1,
-                                        MtpTopBin(pending->proposals.back()));
+        pending->alive *= accept_table_.Estimate(
+            depth == 0 ? 0 : 1, MtpTopBin(pending->proposals.back()));
         // The first proposal is always kept (a speculative cycle).
-        if (depth > 0 && alive < kMtpSurvivalFloor) {
+        if (depth > 0 && pending->alive < kMtpSurvivalFloor) {
           pending->chain.pop_back();
           pending->proposals.pop_back();
           pending->width = pending->chain.size();
@@ -2035,8 +2040,10 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (!pending[i].chain.empty()) {
       catchup.push_back({requests[i].session, pending[i].chain.front()});
-      propose.push_back(pending[i].speculative &&
-                        pending[i].chain.size() < pending[i].width);
+      // A lone session always catches up with its predictor row for a
+      // speculative cycle, even when prompt lookup already filled the chain:
+      // that row is the draft carry its snapshot keeps.
+      propose.push_back(pending[i].speculative);
     }
   }
   if (!DraftCatchUpBatch(catchup, error_msg, propose))
@@ -2070,6 +2077,31 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
           p.chain.size() >= p.width)
         continue;
       AppendDraft(p);
+      if (requests[i].stop_at_eos &&
+          requests[i].session->model_->IsStopToken(p.chain.back())) {
+        p.width = p.chain.size();
+        continue;
+      }
+      if (p.survival && !p.proposals.empty()) {
+        const std::size_t depth = p.proposals.size() - 1;
+        p.alive *= requests[i].session->accept_table_.Estimate(
+            depth == 0 ? 0 : 1, MtpTopBin(p.proposals.back()));
+        // The first proposal is always kept (a speculative cycle).
+        if (depth > 0 && p.alive < kMtpSurvivalFloor) {
+          p.chain.pop_back();
+          p.proposals.pop_back();
+          p.width = p.chain.size();
+          continue;
+        }
+      }
+      if (p.lookup_cap != 0 &&
+          requests[i].session->AppendLookup(p, requests[i].stop_at_eos, 1)) {
+        // A copied prompt row ends the chain, as it does for a lone session:
+        // running the predictor again would leave the draft carry one row deep
+        // of where the session's own step stopped.
+        p.width = p.chain.size();
+        continue;
+      }
       if (GateStops(p)) {
         if (batch_drafts && !p.sampled &&
             p.draft_confidence < kMtpBatchDropProbability) {
@@ -2109,49 +2141,70 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     }
   }
   std::vector<rocm::Executor::BatchItem> items;
+  std::vector<std::size_t> request_of;
+  std::vector<bool> included(requests.size(), false);
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const auto& r = requests[i];
     if (!r.session->session_->Cancelled() && !pending[i].chain.empty()) {
       items.push_back({r.session->session_.get(), pending[i].chain,
                        pending[i].speculative});
+      request_of.push_back(i);
+      included[i] = true;
     }
   }
-  if (!items.empty() && !exec.ForwardBatch(items, error_msg))
-    return false;
-  std::uint32_t offset = 0;
+  // Verify in waves of at most kDecodeRows rows: at that width every request
+  // runs the decode route, whose bits match what the same request verifies
+  // on its own, so batched and serial decode agree exactly. Above it the
+  // tiled route reassociates, so a batch would drift from its serial runs.
+  for (std::size_t begin = 0; begin < items.size();) {
+    std::size_t end = begin, rows = 0;
+    for (; end < items.size(); ++end) {
+      const auto size = items[end].tokens.size();
+      if (rows + size > rocm::Executor::kDecodeRows && end != begin)
+        break;
+      rows += size;
+    }
+    if (!exec.ForwardBatch(std::span(items).subspan(begin, end - begin),
+                           error_msg))
+      return false;
+    std::uint32_t row_offset = 0;
+    for (std::size_t k = begin; k < end; ++k) {
+      const auto& p = pending[request_of[k]];
+      const auto& r = requests[request_of[k]];
+      auto& session = *r.session;
+      const auto row_start = row_offset;
+      row_offset += static_cast<std::uint32_t>(p.chain.size());
+      if (session.session_->Cancelled()) {
+        r.outcome->error = "generation cancelled";
+        continue;
+      }
+      session.anchor_candidates_valid_ = false;
+      float* logits = !p.speculative       ? session.logits_.data()
+                      : p.gpu_verification ? nullptr
+                                           : session.verify_logits_.data();
+      try {
+        r.outcome->completed =
+            exec.SelectBatchLogits(row_start, p.chain.size(), logits,
+                                   &r.outcome->error) &&
+            session.FinishDecode(r, p, &r.outcome->error);
+      } catch (const std::exception& exception) {
+        r.outcome->error = exception.what();
+      }
+    }
+    begin = end;
+  }
   for (std::size_t i = 0; i < requests.size(); ++i) {
-    const auto& p = pending[i];
+    if (included[i])
+      continue;
     const auto& r = requests[i];
-    auto& session = *r.session;
-    const bool included =
-        std::any_of(items.begin(), items.end(), [&](const auto& item) {
-          return item.session == session.session_.get();
-        });
-    const auto row_offset = offset;
-    if (included)
-      offset += p.chain.size();
     if (!r.outcome->error.empty())
       continue;
-    if (session.session_->Cancelled()) {
+    if (r.session->session_->Cancelled()) {
       r.outcome->error = "generation cancelled";
       continue;
     }
-    if (p.chain.empty()) {
+    if (pending[i].chain.empty())
       r.outcome->completed = true;
-      continue;
-    }
-    session.anchor_candidates_valid_ = false;
-    float* logits = !p.speculative       ? session.logits_.data()
-                    : p.gpu_verification ? nullptr
-                                         : session.verify_logits_.data();
-    try {
-      r.outcome->completed =
-          exec.SelectBatchLogits(row_offset, p.chain.size(), logits,
-                                 &r.outcome->error) &&
-          session.FinishDecode(r, p, &r.outcome->error);
-    } catch (const std::exception& exception) {
-      r.outcome->error = exception.what();
-    }
   }
   const bool used_lookup =
       std::ranges::any_of(pending, [](const auto& p) { return p.lookup != 0; });

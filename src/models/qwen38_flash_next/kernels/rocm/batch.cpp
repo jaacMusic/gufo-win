@@ -14,7 +14,7 @@ namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
 
 constexpr std::uint32_t kBatchSessions = 8;
-constexpr std::uint32_t kDecodeRows = 8;
+constexpr std::uint32_t kDecodeRows = Executor::kDecodeRows;
 
 bool Fail(std::string* error, const std::string& message) {
   if (error != nullptr) {
@@ -134,9 +134,22 @@ bool Executor::AllocateBatch(std::string* error) const {
                error);
 }
 
+/// A mixer's F32 inject weights, which its combine can apply (see Combine).
+static const float* MixerInject(const DeviceMixer& m) {
+  return !m.inject.empty() && m.inject.type == core::GgmlType::kF32
+             ? m.inject.f32()
+             : nullptr;
+}
+
 bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                           float* mixed, float* inject, std::uint32_t rows,
                           std::string* error) const {
+  // Decode rows run the single-row mixer, so a request sees the same bits
+  // whether it decodes alone or beside peers. Wider rows keep the shared
+  // route below.
+  if (rows <= kDecodeRows) {
+    return HcMix(m, res, normed, mixed, inject, rows, error);
+  }
   const auto& c = config();
   xn_half_ = false;
   DropReadyQ8();  // the batched route rewrites xn and mixed unfused
@@ -173,8 +186,15 @@ bool Executor::HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
   return true;
 }
 
-void Executor::CombineBatch(float* res, const float* gamma,
-                            std::uint32_t rows) const {
+void Executor::CombineBatch(float* res, const float* gamma, std::uint32_t rows,
+                            const float* inject_w,
+                            const DeviceMixer* next) const {
+  // Decode rows take the single-row combine, including its deferral into a
+  // fused mixer launch: one kernel sequence for every request count.
+  if (rows <= kDecodeRows) {
+    Combine(res, gamma, rows, inject_w, next);
+    return;
+  }
   const auto& c = config();
   DropReadyQ8();
   HcCombine(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn, rows,
@@ -276,34 +296,18 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     }
     RmsNormRows(base.mtp_h, l.nextn_hnorm.f32(), base.mtp_h, rows, c.HcDim(), 1,
                 c.rms_eps, stream_);
-    // Keep each session's vector/matrix arithmetic while sharing weight
-    // reads among adjacent vector-sized inputs. Project the embedding once.
-    for (std::size_t i = 0; i < items.size();) {
+    // Project each body the way a lone session does: the grouped route tiles
+    // and pads its Q8 rows, whose sums reassociate, and the draft residual
+    // that restore replays would then part from the session's own bits.
+    for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
-      auto end = i + 1;
-      if (n * c.hc_count <= kDecodeRows) {
-        while (end < items.size() &&
-               items[end].tokens.size() * c.hc_count <= kDecodeRows)
-          ++end;
-      }
-      const auto end_row = end == items.size() ? rows : offsets[end];
-      const auto count = end_row - offsets[i];
       UseScratch(RowScratch(base, offsets[i]));
-      if (n * c.hc_count <= kDecodeRows) {
-        if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, count,
-                        error) ||
-            !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res,
-                        count * c.hc_count, error))
-          return false;
-      } else if (!Dense(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
-                        error) ||
-                 !Dense(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, n * c.hc_count,
-                        error)) {
+      if (!Dense(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n, error) ||
+          !Dense(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, n * c.hc_count,
+                 error))
         return false;
-      }
-      MtpAddEmbedding(s_.mtp_eproj, s_.mtp_res, count, c.hidden_size,
-                      c.hc_count, stream_);
-      i = end;
+      MtpAddEmbedding(s_.mtp_eproj, s_.mtp_res, n, c.hidden_size, c.hc_count,
+                      stream_);
     }
     UseScratch(base);
     if (!HcMixBatch(l.hc_attn, base.mtp_res, false, base.mixed,
@@ -427,7 +431,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     UseScratch(tail);
     if (!DenseBatch(l.attn_out, tail.ctx, tail.block_out, tail_rows, error))
       return false;
-    CombineBatch(tail.mtp_res, l.hc_ffn.norm.f32(), tail_rows);
+    // The MTP head's combine keeps its injection unfolded, like a lone
+    // session's: folding it here reassociates the residual, and that residual
+    // is the draft carry the session's snapshot then stores.
+    CombineBatch(tail.mtp_res, l.hc_ffn.norm.f32(), tail_rows, nullptr,
+                 &l.hc_ffn);
     if (!HcMixBatch(l.hc_ffn, tail.mtp_res, true, tail.mixed, tail.inject,
                     tail_rows, error))
       return false;
@@ -534,16 +542,15 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       std::construct_at(batch_candidates_host_ + i);
   }
   const auto n = static_cast<std::uint32_t>(items.size());
-  // Each request keeps the head it chose. A small-head row's logits are the
-  // prefix rows then the table rows, kSmall wide. When every row reads the
-  // small head they go through one projection over the shared prefix, then
-  // one over each request's own table. A mixed batch reads the full head
-  // anyway, so all rows go through it once (main's cost) and each small-head
-  // row gathers its table rows from its own full logits.
-  const auto& prefix_head = model_->draft_output();
+  // Each request keeps the head it chose. A request-table row scores through
+  // its two-part head, whose logits are the prefix rows then its own table
+  // rows, kSmall wide; any other row scores through the full head, or through
+  // the 2-bit proxy screen when one is loaded. Slots only say where each
+  // request's logits land: the tail packs the small-head rows, and a mixed
+  // batch shares one full-vocab buffer.
   const auto& full_head = model_->output();
   const std::size_t vocab = full_head.rows;
-  const std::size_t prefix = prefix_head.rows;
+  const std::size_t prefix = model_->draft_output().rows;
   const std::size_t kSmall = prefix + kMtpDraftExtraRows;
   std::array<std::uint32_t, kBatchSessions> slot{};
   std::uint32_t subset_rows = 0;
@@ -575,52 +582,38 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   const auto body = [&]() {
     if (!AnyActive(items))
       return true;
-    for (std::uint32_t i = 0; i < n; ++i) {
-      RmsNormRows(items[i].session->mtp_.h, head.norm.f32(),
-                  base.xn + std::size_t{slot[i]} * config().HcDim(), 1,
-                  config().HcDim(), config().hc_count, config().rms_eps,
-                  stream_);
-    }
     UseScratch(base);
-    if (!HcMixBatch(head, nullptr, true, base.mixed, nullptr, n, error))
-      return false;
+    // Mirror the serial MtpHead order: each GEMV must run right after its own
+    // mixer, while the shared Q8_1 epilogue rows that Quantize reuses
+    // still hold that request's activation.
+    for (std::uint32_t i = 0; i < n; ++i) {
+      // The head reads s_.mixed, the shared scratch the mixer's Q8_1 epilogue
+      // rows are cached against; write each request's row there, score it,
+      // then move the logits to that request's slot.
+      if (!HcMix(head, items[i].session->mtp_.h, false, s_.mixed, nullptr, 1,
+                 error))
+        return false;
+      // Serial MtpHead scores each request through its own head shape: a
+      // request table through its two-part head, anything else through the
+      // proxy screen when present. A shared multi-row projection changes the
+      // arithmetic, so the batch runs the same one-row calls per request.
+      if (subset_rows != 0 && slot[i] < subset_rows) {
+        if (!DraftLogits(*items[i].session, s_.mixed, logits_of(i), error))
+          return false;
+      } else if (draft_proxy_.empty()) {
+        if (!Dense(full_head, s_.mixed, logits_of(i), 1, error))
+          return false;
+      } else if (!ScreenHead(full_head, s_.mixed,
+                             static_cast<std::uint32_t>(vocab), error) ||
+                 !Check(hipMemcpyAsync(logits_of(i), s_.logits,
+                                       vocab * sizeof(float),
+                                       hipMemcpyDeviceToDevice, stream_),
+                        error)) {
+        return false;
+      }
+    }
     if (!AnyActive(items))
       return true;
-    static_assert(kMtpDraftExtraRows <= 1024, "GatherDraftLogits is one block");
-    if (mixed) {
-      if (!DenseBatch(full_head, base.mixed, batch_logits_, n, error))
-        return false;
-      for (std::uint32_t i = 0; i < n; ++i) {
-        if (slot[i] < subset_rows)
-          GatherDraftLogits(logits_of(i), items[i].session->mtp_.draft_ids,
-                            static_cast<std::uint32_t>(prefix),
-                            kMtpDraftExtraRows, stream_);
-      }
-    } else if (subset_rows != 0) {
-      float* staged = batch_logits_ + kBatchSessions * vocab -
-                      std::size_t{subset_rows} * prefix;
-      if (!DenseBatch(prefix_head, base.mixed, staged, subset_rows, error) ||
-          !Check(
-              hipMemcpy2DAsync(batch_logits_, kSmall * sizeof(float), staged,
-                               prefix * sizeof(float), prefix * sizeof(float),
-                               subset_rows, hipMemcpyDeviceToDevice, stream_),
-              error))
-        return false;
-      for (std::uint32_t i = 0; i < n; ++i) {
-        if (slot[i] >= subset_rows)
-          continue;
-        const Session& session = *items[i].session;
-        if (!Dense(DraftTable(session),
-                   base.mixed + std::size_t{slot[i]} * full_head.cols,
-                   logits_of(i) + prefix, 1, error))
-          return false;
-        MaskDraftLogits(logits_of(i) + prefix, session.mtp_.draft_ids,
-                        kMtpDraftExtraRows, stream_);
-      }
-    }
-    if (subset_rows == 0 &&
-        !DenseBatch(full_head, base.mixed, batch_logits_, n, error))
-      return false;
     for (std::uint32_t i = 0; i < n; ++i) {
       if (!items[i].session->CheckCancellation(nullptr))
         continue;
@@ -1239,7 +1232,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       error)) {
         return false;
       }
-      CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
+      CombineBatch(base.res, l.hc_ffn.norm.f32(), rows, MixerInject(l.hc_ffn),
+                   &l.hc_ffn);
       if (!HcMixBatch(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
                       error))
         return false;
@@ -1250,8 +1244,14 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
               ? (c.IsPleLayer(il + 1) ? nullptr
                                       : layers[il + 1].hc_attn.norm.f32())
               : model_->hc_head().norm.f32();
+      const DeviceMixer* next_mixer =
+          next_norm != nullptr && il + 1 < c.num_layers
+              ? &layers[il + 1].hc_attn
+              : nullptr;
       UseScratch(base);
-      CombineBatch(base.res, next_norm, rows);
+      CombineBatch(base.res, next_norm, rows,
+                   next_mixer != nullptr ? MixerInject(*next_mixer) : nullptr,
+                   next_mixer);
       normed = next_norm != nullptr;
     }
     for (std::size_t i = 0; i < items.size(); ++i) {

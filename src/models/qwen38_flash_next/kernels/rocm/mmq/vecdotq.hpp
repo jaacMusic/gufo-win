@@ -119,7 +119,11 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
     const float m4s8 = dm4f.y * ds8f.y;
 
     // scale second part of sum by QI8_1/(vdr * QR4_1) to compensate for multiple threads adding it
-    return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
+    // One explicit fma: the compiler contracts this mul-add for a one-sum
+    // chain but not for a multi-sum chain, which made the batched Q4_1
+    // dispatch differ from the single-row one in the last bits.
+    return __fmaf_rn(static_cast<float>(sumi), d4d8,
+                     m4s8 / (QI8_1 / (vdr * QR4_1)));
 }
 
 #define VDR_Q5_0_Q8_1_MMVQ 2

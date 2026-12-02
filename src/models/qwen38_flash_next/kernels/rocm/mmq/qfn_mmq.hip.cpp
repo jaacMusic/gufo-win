@@ -669,18 +669,14 @@ __launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
             for (int t = 0; t < tokens; ++t) {
                 int dot = ggml_hip_dp4a(v[j][0], u[j][t][0], 0);
                 dot = ggml_hip_dp4a(v[j][1], u[j][t][1], dot);
-                if constexpr (tokens == 1) {
-                    const float scale =
-                        __fmul_rn(__half2float(dw[j]), __half2float(dx[j][t]));
-                    const float product = __fmul_rn(scale, static_cast<float>(dot));
-                    sum[t] = __fadd_rn(sum[t], product);
-                } else {
-                    // Preserve the batched MMVQ weight-dot rounding and
-                    // input-scale FMA; reassociating the scales changes logits.
-                    const float product =
-                        __fmul_rn(__half2float(dw[j]), static_cast<float>(dot));
-                    sum[t] = __fmaf_rn(__half2float(dx[j][t]), product, sum[t]);
-                }
+                // Preserve the batched MMVQ weight-dot rounding and
+                // input-scale FMA; reassociating the scales changes logits.
+                // One token takes the same chain: the plain-add form it used
+                // before rounded the product twice, so a width-1 pass and the
+                // same row inside a width-2 batch disagreed in the last bits.
+                const float product =
+                    __fmul_rn(__half2float(dw[j]), static_cast<float>(dot));
+                sum[t] = __fmaf_rn(__half2float(dx[j][t]), product, sum[t]);
             }
         }
     }
@@ -700,9 +696,8 @@ __launch_bounds__(32) __global__ static void qfn_q8_hc_down_kernel(
 }
 
 // Deeper prefetch for small token counts; register use grows with both.
-// One token stays at 2: its plain adds are reassociable under -ffast-math,
-// and a deeper unroll regroups them (measured: 77% of outputs changed).
-// The FMA chain of two or more tokens is bit-identical at any depth.
+// Every token count now runs the same FMA chain, which is bit-identical at
+// any depth; one token stays at 2 only because its depth was tuned there.
 template<int tokens>
 constexpr int kHcDownPrefetch =
     tokens == 1 ? 2 : (tokens <= 2 ? 8 : (tokens <= 4 ? 5 : 4));

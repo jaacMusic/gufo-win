@@ -265,6 +265,10 @@ public:
   /// Rows a single session may verify at once when every proposal after the
   /// anchor is copied from its history (ForwardWide), or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
+  /// Rows one decode batch may carry at once: at or below this width every
+  /// request keeps the decode-route bits of its own lone step, so batched
+  /// and serial decode agree exactly (batch.cpp delegates here).
+  static constexpr std::uint32_t kDecodeRows = 8;
   /// Every decode route, wide copy verification and batched MTP chains
   /// included, stays below this row of the shared scratch; a layer hook
   /// parks these rows of the prefill pass it interrupts.
@@ -503,7 +507,9 @@ private:
   bool HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                   float* mixed, float* inject, std::uint32_t rows,
                   std::string* error) const;
-  void CombineBatch(float* res, const float* gamma, std::uint32_t rows) const;
+  void CombineBatch(float* res, const float* gamma, std::uint32_t rows,
+                    const float* inject_w = nullptr,
+                    const DeviceMixer* next = nullptr) const;
   /// Residual update by the block output plus the grouped norm for the next
   /// mixer (`gamma`); wide batches write it as F16 and tiled Q8. With that
   /// mixer's F32 `inject_w`, the fused MoE combine also leaves its inject

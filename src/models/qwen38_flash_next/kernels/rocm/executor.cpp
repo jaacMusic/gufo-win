@@ -1137,11 +1137,24 @@ bool Executor::ScreenHead(const DeviceTensor& output, const float* x,
   }
   MtpTopCandidates(s_.logits, s_.mtp_ids, s_.mtp_scratch_ids, s_.mtp_scores,
                    rows, stream_);
-  GatherRows(output.data, s_.mtp_rescore_rows,
+  // Rescore reads the same bytes the batched head's GEMV multiplies: with a
+  // Q4_1/Q2_K decode copy the original Q8_0 rows would rank a different
+  // candidate set, so batched and one-row drafts would disagree.
+  const void* gather_src = output.data;
+  std::size_t row_bytes = model_->output_row_bytes();
+  if (output.decode_data != nullptr) {
+    gather_src = output.decode_data;
+    row_bytes = output.decode_type == core::GgmlType::kQ2_K
+                    ? std::size_t{output.cols / 256} * 84
+                    : std::size_t{output.cols / 32} * 20;
+  }
+  GatherRows(gather_src, s_.mtp_rescore_rows,
              reinterpret_cast<const std::int32_t*>(s_.mtp_ids), count,
-             model_->output_row_bytes(), stream_);
-  const DeviceTensor picked{s_.mtp_rescore_rows, output.type, output.cols,
-                            count, 1};
+             row_bytes, stream_);
+  DeviceTensor picked{s_.mtp_rescore_rows, output.type, output.cols, count, 1};
+  picked.decode_data =
+      output.decode_data != nullptr ? s_.mtp_rescore_rows : nullptr;
+  picked.decode_type = output.decode_type;
   if (!Dense(picked, x, s_.mtp_rescore, 1, error_msg)) {
     return false;
   }
@@ -2132,10 +2145,13 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   } else {
     // Decode sizes with Tuning::fused_hc_down: the down GEMV applies the
     // SiluScale in its write, saving a launch.
+    // The fused decode kernel reads the Q8_0 weights; a Q4_1 decode copy must
+    // take the same GEMV here that a batched row takes, or the two widths
+    // differ in the last bits.
     const bool fused_silu =
         Tune().fused_hc_down && !xn_half_ && !MatrixRows(n_tokens) &&
-        m.down.type == GgmlType::kQ8_0 && m.down.rows == 320 &&
-        m.down.cols == 10240 && c.hc_low_rank == 320;
+        m.down.decode_data == nullptr && m.down.type == GgmlType::kQ8_0 &&
+        m.down.rows == 320 && m.down.cols == 10240 && c.hc_low_rank == 320;
     if (xn_half_) {
       if (!W8A8Gemm(m.down.data, s_.xn_q8t, s_.lo, n_tokens, m.down.rows,
                     m.down.cols, stream_)) {

@@ -645,19 +645,16 @@ static void launch_moe_grouped(const void* gate, const void* up,
 template <int tokens>
 static void launch_q8(const void* weights, const void* gate, const block_q8_1* input,
                       float* output, int k, int rows, int input_stride, hipStream_t stream) {
-    if (gate && tokens > 1) {
-        mul_mat_vec_q8<tokens, true, 1, false, true><<<rows, 32, 0, stream>>>(
-            weights, gate, input, output, k, rows, input_stride);
-    } else if (gate) {
+    // tokens 1..8 always run the non-scatter reduction: the scatter variant
+    // reassociates the dot at wider token counts, so a one-row and a batched
+    // row disagree in the last bits.
+    if (gate) {
         mul_mat_vec_q8<tokens, true><<<rows, 32, 0, stream>>>(
             weights, gate, input, output, k, rows, input_stride);
     } else if (tokens == 1 && rows <= 64 && k % (32 * 8 * 20) == 0) {
         // Few rows cannot hide a lane's load latency behind other waves.
         mul_mat_vec_q8_ahead<20><<<rows, 32, 0, stream>>>(weights, input,
                                                           output, k);
-    } else if (tokens > 1) {
-        mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
-            weights, nullptr, input, output, k, rows, input_stride);
     } else {
         mul_mat_vec_q8<tokens, false><<<rows, 32, 0, stream>>>(
             weights, nullptr, input, output, k, rows, input_stride);
@@ -760,16 +757,12 @@ template <int tokens>
 static void launch_q4_1(const void* weights, const void* gate,
                         const block_q8_1* input, float* output, int k, int rows,
                         int input_stride, hipStream_t stream) {
-  if (gate && tokens > 1) {
-    mul_mat_vec_q8<tokens, true, 1, false, true, true><<<rows, 32, 0, stream>>>(
-        weights, gate, input, output, k, rows, input_stride);
-  } else if (gate) {
+  // Every token count runs the non-scatter reduction: the scatter variant
+  // reassociates the Q4_1 dot's fma chain at this shape, so a one-row and a
+  // batched row disagree in the last bits.
+  if (gate) {
     mul_mat_vec_q8<tokens, true, 1, false, false, true>
         <<<rows, 32, 0, stream>>>(weights, gate, input, output, k, rows,
-                                  input_stride);
-  } else if (tokens > 1) {
-    mul_mat_vec_q8<tokens, false, 1, false, true, true>
-        <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
                                   input_stride);
   } else {
     mul_mat_vec_q8<tokens, false, 1, false, false, true>
