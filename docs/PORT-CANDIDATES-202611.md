@@ -617,6 +617,10 @@ them ports without a subsystem this fork lacks:
   leave them open until it is fixed; do not re-port this commit on its own.
   The stall is fixed (see the next paragraph), so #1486 can be reconsidered, but
   it still needs its own verification rather than a blind re-port.
+  Scoped 2026-12-02: our `RunDecodeUnit` has no `last_decode_unit`/`attempted`
+  timing, so the half of the patch that protects the decode pacing estimate has
+  nothing to attach to; what is left is marking a capture-exit decoder due, a
+  one-line change with no measurable gate on this host. Left open, not ported.
 - **Fixed here** — the capture-slot stall itself. `5e938b7f` made the capture
   drain (`src/cli/serve/text_generation_scheduler.cpp:1293`) call
   `WaitSnapshotReady()` inline, which blocks the loop thread — and therefore
@@ -641,9 +645,8 @@ them ports without a subsystem this fork lacks:
 
 Upstream main has no new commits since the 12-01 sweep (`ahead_by=0`), so the
 sweep is of open PRs. Only one touches this fork: `97070338` **#1550, incoai's
-DFlash2 drafter**. The drafter itself is not taken yet (A/B pending, and
-libosmos measured their MTP head faster at every floor), but three parts apply
-independently:
+DFlash2 drafter**. The drafter itself is scoped out below; three other parts
+apply independently:
 
 - **Ported — P21, block verification** (`VerifyMtpBlock`,
   `src/models/qwen38_flash_next/mtp_sampling.hpp`; wired in
@@ -665,6 +668,17 @@ independently:
   and the most direct lead on open item 1's batch/serial mismatch), and
   **"sampled width chosen before each draw" is already ours** — `MtpLengthController`
   scores widths before the draw, verify only if the diff claims otherwise.
+- **Scoped out — the DFlash2 drafter itself** (`dflash2.{cpp,hpp}`,
+  `dflash2_policy.hpp`, `kernels/rocm/dflash2.{hip,hpp}`): 5.3k added lines
+  against `runner.cpp`, `drivers.cpp`, `extension.{json,cmake}`,
+  `continuation_layout.*`, `continuation_adapter.cpp` — none of which exist in
+  this fork — and the 2k-line kernel would have to be merged by hand into the
+  monolithic `kernels.hip.cpp` instead of the per-op file the PR assumes. This
+  is a re-implementation, not a cherry-pick. The upside is also smaller here
+  than advertised: our MTP already accepts 75/103 drafted tokens (0.73) where
+  the PR's baseline sat at 0.63-0.66, and libosmos measured their MTP head
+  faster at every floor. Revisit only if a profile shows the target verify pass
+  is no longer the bottleneck.
 - **Skip** — the rest of #1550 (DFlash2 files, continuation layout, kernels) and
   all other open PRs (#1573 #1572 #1562-1559 #1544 #1538-1534 #1497 #1363 #1233
   #1036 #1027 #682): other models or subsystems this fork lacks. DFlash2
@@ -750,6 +764,7 @@ port.
 | sangharshadhyeta/Strata-HotRod | learned expert profile | still no local trigger (no SSD-streaming regime here) |
 | HazyResearch/ncm | — | docs and citations only |
 | `5347f9c2` #1466 | base64 without zero-fill | we have no shared base64 encoder hot path (ad hoc encode sites in `src/cli/serve/*`, `src/core/image.cpp`) |
+| `9c585ace` #1368 | split KV snapshot copies at state-page boundaries | the qwen arena's head-major KV layout (`src/models/qwen/hip/arena.cpp`); Flash-Next never includes that arena, it snapshots through its own executor ops |
 | `be799822` #1493 | tool-argument matcher storage reuse | edits `src/core/json_schema_lexeme.cpp`, which does not exist in this fork |
 | `b893671b` #1450 | HTTP head terminator | Rust server path; this fork's HTTP layer is not that code |
 | `3a6897bb` #1369 | — | already ours (`0060c411`) |
