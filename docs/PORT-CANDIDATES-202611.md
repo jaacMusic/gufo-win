@@ -637,6 +637,39 @@ them ports without a subsystem this fork lacks:
   HTTP/eval (`fdfe6e79`, `9ed257a7`), their bench harness (`38029d0a`), build
   extension headers (`b81fada0`), and GPUStack serve telemetry (`f86f7161`).
 
+## Sweep 2026-12-02: open PRs (`f816a9bf...main` is empty; #1550)
+
+Upstream main has no new commits since the 12-01 sweep (`ahead_by=0`), so the
+sweep is of open PRs. Only one touches this fork: `97070338` **#1550, incoai's
+DFlash2 drafter**. The drafter itself is not taken yet (A/B pending, and
+libosmos measured their MTP head faster at every floor), but three parts apply
+independently:
+
+- **Ported — P21, block verification** (`VerifyMtpBlock`,
+  `src/models/qwen38_flash_next/mtp_sampling.hpp`; wired in
+  `FinishDecode`/`engine.cpp`; `CheckBlockFrequencies` in `mtp_sampling_test`).
+  Sun et al., *Block Verification Accelerates Speculative Decoding*, ICLR 2025,
+  Algorithm 2: the kept prefix of a sampled draft chain is decided jointly,
+  output still follows the target distribution exactly (the 200k-decode test
+  checks the 3-token joint within 0.004 and kept ≥ token-wise). The path runs
+  only for `sampled && relaxed <= 0`; the relaxed opt-in is lossy and stays
+  token-wise, greedy is untouched. Interleaved A/B, same sitting, sampled MTP
+  `-p 2048 -n 128 -d 0 --temperature 0.8 --seed 42`: **34.97 → 37.98 t/s** and
+  **36.80 → 38.20 t/s** (accepted/drafted 66/98 → 75/103). Greedy
+  `--temperature 0` is 55.52 vs 56.80 t/s, i.e. within the sitting's noise and
+  the untouched path. This sitting ran cold (86 s model load, pp2048 1387
+  against the 1631 reference), so only the interleaved deltas count. Batch
+  concurrency is unmeasured: Flash-Next bench is C1-only, it needs the serving
+  harness. Follow-up from the same PR, still open: **batched decode keeps
+  per-session recurrent state as update rows** (this is P13 widened to batches,
+  and the most direct lead on open item 1's batch/serial mismatch), and
+  **"sampled width chosen before each draw" is already ours** — `MtpLengthController`
+  scores widths before the draw, verify only if the diff claims otherwise.
+- **Skip** — the rest of #1550 (DFlash2 files, continuation layout, kernels) and
+  all other open PRs (#1573 #1572 #1562-1559 #1544 #1538-1534 #1497 #1363 #1233
+  #1036 #1027 #682): other models or subsystems this fork lacks. DFlash2
+  weights are only 345 MiB (Q4_K_M), so RAM is not the gate; the A/B is.
+
 ## Decode byte budget (2026-11-30): the AR step is already at the memory ceiling
 
 Summed every tensor a single decode token must read from the GGUF, scaled by
