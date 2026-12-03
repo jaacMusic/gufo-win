@@ -4640,7 +4640,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
 }
 
 constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
-                                             'N', 'A', 'P', '4'};
+                                             'N', 'A', 'P', '5'};
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -4657,6 +4657,7 @@ struct SnapshotHeader {
   std::uint32_t hc_dim;
   std::uint32_t ple_elems;
   std::uint32_t has_mtp;
+  std::uint32_t loop_passes;
   std::uint32_t position;
   std::uint32_t blocks;
   std::uint32_t mtp_position;
@@ -4671,7 +4672,8 @@ static_assert(std::is_trivially_copyable_v<SnapshotHeader>);
 namespace {
 
 SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
-                                  const Session& session) {
+                                  const Session& session,
+                                  std::uint32_t loop_passes) {
   SnapshotHeader h{};
   h.magic = kSnapshotMagic;
   h.num_layers = c.num_layers;
@@ -4684,6 +4686,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   h.hc_dim = c.HcDim();
   h.ple_elems = c.ple_layer >= 0 ? c.PleConvHistory() * c.HcDim() : 0;
   h.has_mtp = has_mtp ? 1 : 0;
+  h.loop_passes = loop_passes;
   h.position = session.position();
   h.image_count = std::ranges::count_if(
       session.VisionLayout().images,
@@ -4699,7 +4702,8 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
          h.kv_row == mine.kv_row &&
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
-         h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp;
+         h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
+         h.loop_passes == mine.loop_passes;
 }
 
 }  // namespace
@@ -4735,6 +4739,25 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
                   std::uint64_t{h.state_elems} * sizeof(float),
                   "recurrent state", false)) {
         return 0;
+      }
+    }
+  }
+  // Extra loop passes keep their own recurrent state on the core layers.
+  for (std::uint32_t p = 0; p + 1 < h.loop_passes; ++p) {
+    for (std::uint32_t il = LoopAdapter::kCoreSteps;
+         il < 2 * LoopAdapter::kCoreSteps && il < h.num_layers; ++il) {
+      if (((il + 1) % h.full_attention_interval) != 0) {
+        const auto* l = session != nullptr && p < session->loop_linear_.size()
+                            ? &session->loop_linear_[p][il]
+                            : nullptr;
+        if (!region(l != nullptr ? l->conv_state : nullptr,
+                    std::uint64_t{h.conv_elems} * sizeof(float),
+                    "pass conv state", false) ||
+            !region(l != nullptr ? l->state : nullptr,
+                    std::uint64_t{h.state_elems} * sizeof(float),
+                    "pass recurrent state", false)) {
+          return 0;
+        }
       }
     }
   }
@@ -4781,6 +4804,38 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
         return 0;
     }
   }
+  // Extra loop passes own their QSA K/V, indexer rows and pooled blocks.
+  for (std::uint32_t p = 0; p + 1 < h.loop_passes; ++p) {
+    for (std::uint32_t il = LoopAdapter::kCoreSteps;
+         il < 2 * LoopAdapter::kCoreSteps && il < h.num_layers; ++il) {
+      if (((il + 1) % h.full_attention_interval) != 0) continue;
+      const auto* at = session != nullptr && p < session->loop_attention_.size()
+                           ? &session->loop_attention_[p][il]
+                           : nullptr;
+      if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes,
+                  "pass K cache", true) ||
+          !region(at != nullptr ? at->v_cache : nullptr, kv_bytes,
+                  "pass V cache", true)) {
+        return 0;
+      }
+      if (at == nullptr) {
+        if (!region(nullptr, index_rows * index_row_bytes, "pass indexer keys",
+                    false))
+          return 0;
+      } else {
+        const auto first = index_begin & (session->index_capacity_ - 1);
+        const auto tail = std::min(index_rows, session->index_capacity_ - first);
+        if (!region(at->index_k + std::size_t{first} * h.indexer_head_dim,
+                    tail * index_row_bytes, "pass indexer tail", false) ||
+            !region(at->index_k, (index_rows - tail) * index_row_bytes,
+                    "pass indexer wrap", false))
+          return 0;
+      }
+      if (!region(at != nullptr ? at->block_k : nullptr, block_bytes,
+                  "pass pooled block keys", false))
+        return 0;
+    }
+  }
   if (h.has_mtp != 0) {
     const auto* mtp = session != nullptr ? &session->mtp_ : nullptr;
     const std::uint32_t begin = h.mtp_blocks * h.compress_ratio;
@@ -4824,7 +4879,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                         model_->loop() != nullptr ? model_->loop()->passes : 1);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -4857,7 +4913,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     return false;
   }
   SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                         model_->loop() != nullptr ? model_->loop()->passes : 1);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -4961,7 +5018,8 @@ bool Executor::RestoreSnapshot(Session& session,
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
   const SnapshotHeader mine =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                         model_->loop() != nullptr ? model_->loop()->passes : 1);
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;
