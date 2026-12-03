@@ -42,6 +42,9 @@ shape/version mismatch abort `Model::Load` with an error.
 Out of scope by design: the checkpoint's LoopCD branch (shipped `omega = 0`,
 identity) and the `dflash_bridges` tensors (not consumed).
 
+Review notes and the defect history are in
+[LOOP-ADAPTER-REVIEW.md](LOOP-ADAPTER-REVIEW.md).
+
 ## Files
 
 - `src/models/qwen38_flash_next/loop_adapter.{hpp,cpp}` — checkpoint loader
