@@ -176,3 +176,21 @@ On UD-Q4_K_XL with the 5-token prompt, T=1/2/4 all agree with the F32
 reference on the argmax at every position, KL 0.009..0.064 and max|d| <= 1.51
 logits (the T=1 stock run is the quantization noise floor). T=2 logits differ
 from T=1 (mean 0.24, max 2.9), so the loop path is live.
+
+## Token length
+
+The checkpoint README reports -34% total tokens on paired 64k-budget evals
+(LiveCodeBench v6, GPQA, AIME) with the official thinking sampling. Single
+requests at `--sessions 1`, greedy or thinking, do not reproduce that regime:
+
+| request | stock | T=2 |
+| --- | --- | --- |
+| greedy, reasoning off, 6-turn code session, cap 2048 | 697 stop | 653 stop (-6.3%) |
+| greedy, reasoning off, short prompts, cap 1024 | 358 / 779 stop | 348 / 696 stop (-2.8% / -10.7%) |
+| greedy, reasoning off, story + photosynthesis, cap 1024 | 1024 / 1024 cap | 854 / 722 stop |
+| temp 1.0, top_p 0.95, top_k 20, seed 42, train-speed prompt | 249 (112 reasoning) | 395 (110) |
+| same, longest-substring prompt | 448 (120) | 636 (113) |
+| same, 6-turn code session, cap 4096 | 4096 all reasoning | 4096 all reasoning |
+
+Greedy decode stops earlier with the loop; thinking short prompts run longer.
+Confirming the README number needs its benchmark harness and token budget.
