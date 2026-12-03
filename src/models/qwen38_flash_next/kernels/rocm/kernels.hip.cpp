@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "src/models/qwen38_flash_next/loop_adapter.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #ifdef GUFO_NPU
 #include "src/models/qwen38_flash_next/npu/linear_z_geometry.hpp"
@@ -6430,8 +6431,7 @@ __global__ void RequantQ8ToQ2_KKernel(const Q8_0Block* __restrict__ src,
         sxx += static_cast<float>(q) * q;
       }
       const int l_new =
-          sxx > 0.0F
-              ? std::min(15, std::max(1, int(sxy / (sxx * d) + 0.5F)))
+          sxx > 0.0F ? std::min(15, std::max(1, int(sxy / (sxx * d) + 0.5F)))
                      : l;
       if (l_new == l) {
         break;
@@ -8932,6 +8932,177 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
     throw std::invalid_argument("invalid MTP candidate scores");
   SelectMtpCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
                                       stream);
+}
+
+// Loop adapter (loop_adapter.hpp): elementwise helpers around the F32 GEMMs
+// the executor already runs. Grids cover n tokens so every launch is
+// graph-safe.
+
+/// Entry norm fused into the packed entry GEMM input. Per (token, stream):
+/// cat[t][0:hc] = GroupedNorm(m_prev) rescaled by the anchor's stream RMS,
+/// cat[t][hc:2hc] = GroupedNorm(anchor) (reference.cpp LoopEntry). Blocks are
+/// (token, stream) pairs; every column of one stream is covered once.
+__global__ void LoopEntryNormKernel(const float* m_prev, const float* norm_s,
+                                    const float* anchor, const float* norm_a,
+                                    float* cat, std::uint32_t hc_dim,
+                                    std::uint32_t streams, float eps) {
+  const std::uint32_t stream = blockIdx.x % streams;
+  const std::uint32_t t = blockIdx.x / streams;
+  const std::uint32_t dim = hc_dim / streams;
+  const float* mrow =
+      m_prev + std::size_t{t} * hc_dim + std::size_t{stream} * dim;
+  const float* arow =
+      anchor + std::size_t{t} * hc_dim + std::size_t{stream} * dim;
+  float msq = 0.0F;
+  float asq = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    msq += mrow[i] * mrow[i];
+    asq += arow[i] * arow[i];
+  }
+  __shared__ float partials[2][kThreads];
+  partials[0][threadIdx.x] = msq;
+  partials[1][threadIdx.x] = asq;
+  __syncthreads();
+  for (unsigned stride = kThreads / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      partials[0][threadIdx.x] += partials[0][threadIdx.x + stride];
+      partials[1][threadIdx.x] += partials[1][threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  const float mean_m = partials[0][0] / static_cast<float>(dim);
+  const float mean_a = partials[1][0] / static_cast<float>(dim);
+  const float m_norm = 1.0F / sqrtf(mean_m + eps);
+  // The anchor's RMS doubles as its grouped-norm inverse and as the rescale
+  // applied to the normed m_prev half.
+  const float a_rms = sqrtf(mean_a + eps);
+  const float a_norm = 1.0F / a_rms;
+  float* mout = cat + std::size_t{t} * 2 * hc_dim + std::size_t{stream} * dim;
+  float* aout = mout + hc_dim;
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    mout[i] = mrow[i] * m_norm * norm_s[std::size_t{stream} * dim + i] * a_rms;
+    aout[i] = arow[i] * a_norm * norm_a[std::size_t{stream} * dim + i];
+  }
+}
+
+void LoopEntryNorm(const float* m_prev, const float* norm_s,
+                   const float* anchor, const float* norm_a, float* cat,
+                   std::uint32_t n, std::uint32_t hc_dim, std::uint32_t streams,
+                   float eps, hipStream_t stream) {
+  hipLaunchKernelGGL(LoopEntryNormKernel, dim3(n * streams), dim3(kThreads), 0,
+                     stream, m_prev, norm_s, anchor, norm_a, cat, hc_dim,
+                     streams, eps);
+}
+
+__global__ void LoopRankGateKernel(float* y, const float* gates,
+                                   std::uint32_t pass, std::uint32_t n) {
+  const std::uint32_t rank = LoopAdapter::kLoraRank;
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= std::size_t{n} * rank) {
+    return;
+  }
+  const float gate =
+      gates == nullptr ? 1.0F : gates[(pass - 1) * rank + i % rank];
+  y[i] *= gate * 2.0F;  // lora_alpha / lora_rank
+}
+
+void LoopRankGate(float* y, const float* gates, std::uint32_t pass,
+                  std::uint32_t n, hipStream_t stream) {
+  const std::size_t count = std::size_t{n} * LoopAdapter::kLoraRank;
+  hipLaunchKernelGGL(LoopRankGateKernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, y, gates, pass, n);
+}
+
+__global__ void LoopAddIntoKernel(float* dst, const float* src, std::uint32_t n,
+                                  std::uint32_t rows,
+                                  std::uint32_t dst_row_stride) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= std::size_t{n} * rows) {
+    return;
+  }
+  dst[(i / rows) * dst_row_stride + i % rows] += src[i];
+}
+
+void LoopAddInto(float* dst, const float* src, std::uint32_t n,
+                 std::uint32_t rows, std::uint32_t dst_row_stride,
+                 hipStream_t stream) {
+  const std::size_t count = std::size_t{n} * rows;
+  hipLaunchKernelGGL(LoopAddIntoKernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, dst, src, n, rows, dst_row_stride);
+}
+
+__global__ void LoopEntryOutKernel(const float* anchor, const float* ns,
+                                   const float* delta, const float* gs,
+                                   const float* gm, float* out, std::uint32_t n,
+                                   std::uint32_t hc_dim, std::uint32_t pass) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= std::size_t{n} * hc_dim) {
+    return;
+  }
+  const std::uint32_t t = i / hc_dim;
+  const std::uint32_t d = i % hc_dim;
+  // `ns` is cat's m_prev half: row stride 2 * hc_dim, normed and rescaled
+  // by LoopEntryNorm.
+  out[i] = anchor[i] +
+           gs[std::size_t{pass - 1} * hc_dim + d] *
+               (ns[std::size_t{t} * 2 * hc_dim + d] - anchor[i]) +
+           gm[std::size_t{pass - 1} * hc_dim + d] * delta[i];
+}
+
+void LoopEntryOut(const float* anchor, const float* ns, const float* delta,
+                  const float* gs, const float* gm, float* out, std::uint32_t n,
+                  std::uint32_t hc_dim, std::uint32_t pass,
+                  hipStream_t stream) {
+  const std::size_t count = std::size_t{n} * hc_dim;
+  hipLaunchKernelGGL(LoopEntryOutKernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, anchor, ns, delta, gs, gm, out, n, hc_dim, pass);
+}
+
+__global__ void LoopMixerOutKernel(const float* x, const float* delta,
+                                   const float* g, const float* dk, float* out,
+                                   std::uint32_t n, std::uint32_t step,
+                                   std::uint32_t hc_dim,
+                                   std::uint32_t core_steps,
+                                   std::uint32_t pass) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= std::size_t{n} * hc_dim) {
+    return;
+  }
+  const std::size_t base =
+      std::size_t{pass - 1} * core_steps * hc_dim + std::size_t{step} * hc_dim;
+  const std::uint32_t d = i % hc_dim;
+  out[i] = x[i] * (1.0F + dk[base + d]) + g[base + d] * delta[i];
+}
+
+void LoopMixerOut(const float* x, const float* delta, const float* g,
+                  const float* dk, float* out, std::uint32_t n,
+                  std::uint32_t step, std::uint32_t hc_dim,
+                  std::uint32_t core_steps, std::uint32_t pass,
+                  hipStream_t stream) {
+  const std::size_t count = std::size_t{n} * hc_dim;
+  hipLaunchKernelGGL(LoopMixerOutKernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, x, delta, g, dk, out, n, step, hc_dim, core_steps,
+                     pass);
+}
+
+__global__ void LoopCopyRowsKernel(const float* src, float* dst,
+                                   std::uint32_t n, std::uint32_t hc_dim) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < std::size_t{n} * hc_dim) {
+    dst[i] = src[i];
+  }
+}
+
+void LoopCopyRows(const float* src, float* dst, std::uint32_t n,
+                  std::uint32_t hc_dim, hipStream_t stream) {
+  const std::size_t count = std::size_t{n} * hc_dim;
+  hipLaunchKernelGGL(LoopCopyRowsKernel, dim3(Blocks(count)), dim3(kThreads), 0,
+                     stream, src, dst, n, hc_dim);
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

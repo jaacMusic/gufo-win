@@ -3005,7 +3005,9 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                             TextSchedulerPolicy scheduler_policy,
                             const TextSpeculativeConfig& speculative_config,
                             const TextDiskCacheConfig& disk_cache_config,
-                            const std::string& vision_model_path) {
+                            const std::string& vision_model_path,
+                            const std::string& loop_adapter_path,
+                            std::uint32_t loop_passes) {
 #if defined(ENGINE_ENABLE_HIP)
   TextDiskCacheConfig resolved_disk_cache_config = disk_cache_config;
   std::string load_error;
@@ -3133,6 +3135,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 ? models::qwen38_flash_next::DraftVocabulary::kLatinText
                 : models::qwen38_flash_next::DraftVocabulary::kFull,
         .mtp_head_proxy = speculative_config.mtp_head_proxy,
+        .loop_adapter_path = loop_adapter_path,
+        .loop_passes = loop_passes,
     };
     if (prefill_policy.prefill_chunk_tokens != 0) {
       flash_options.prefill_chunk_tokens = prefill_policy.prefill_chunk_tokens;

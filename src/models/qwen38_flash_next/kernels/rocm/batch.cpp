@@ -105,6 +105,15 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   s.shexp_up += r * c.shared_expert_ff;
   s.shexp_out += r * c.hidden_size;
   s.shexp_half += r * c.shared_expert_ff;
+  if (b.loop_anchor != nullptr) {
+    s.loop_anchor += r * c.HcDim();
+    s.loop_m_prev += r * c.HcDim();
+    s.loop_cat += r * 2 * c.HcDim();
+    s.loop_delta += r * c.HcDim();
+    s.loop_y += r * 128;
+    s.lora_y += r * LoopAdapter::kLoraRank;
+    s.lora_delta += r * (2 * c.AttentionQDim());
+  }
   if (has_mtp()) {
     s.mtp_h += r * c.HcDim();
     s.mtp_embd += r * c.hidden_size;

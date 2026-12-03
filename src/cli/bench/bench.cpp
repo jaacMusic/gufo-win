@@ -220,6 +220,14 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
   parser.AddOption("", "--mtp-model", "PATH",
                    "Path to quantized Qwen MTP draft head GGUF file",
                    "Speculative", &opt.mtp_model_path);
+  parser.AddOption("", "--loop-adapter", "PATH",
+                   "Qwen3.8-Flash-Next: looped recurrent-depth overlay "
+                   "(ckpt_final.safetensors)",
+                   "Speculative", &opt.loop_adapter_path);
+  parser.AddOption("", "--loop-passes", "N",
+                   "Loops through the recurrent core (0 = checkpoint "
+                   "num_passes)",
+                   "Speculative", &opt.loop_passes);
   parser.AddCustomOption(
       "", "--draft-tokens", "N",
       "Maximum speculative draft tokens per verification step (default: 7)",
@@ -1080,6 +1088,8 @@ int RunQwen38FlashNextBenchmark(
           .max_context = static_cast<std::uint32_t>(required_context),
           .mtp_model_path = mtp ? options.mtp_model_path : "",
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
+          .loop_adapter_path = options.loop_adapter_path,
+          .loop_passes = options.loop_passes,
       },
       &error);
   if (model == nullptr) {

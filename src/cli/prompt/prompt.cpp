@@ -165,6 +165,27 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
                    "Speculative", &opt.mtp_model_path);
   parser.AddFlag("", "--prompt-lookup", "Copy repeated context into MTP drafts",
                  "Speculative", &opt.prompt_lookup);
+  parser.AddOption("", "--loop-adapter", "PATH",
+                   "Looped recurrent-depth overlay (ckpt_final.safetensors)",
+                   "Speculative", &opt.loop_adapter_path);
+  parser.AddCustomOption(
+      "", "--loop-passes", "N",
+      "Loops through the recurrent core (0 = checkpoint num_passes)",
+      "Speculative",
+      [&opt](std::string_view, std::string_view value,
+             std::string* error) -> bool {
+        std::uint32_t count = 0;
+        const auto [ptr, ec] =
+            std::from_chars(value.data(), value.data() + value.size(), count);
+        if (ec != std::errc{} || ptr != value.data() + value.size()) {
+          if (error != nullptr) {
+            *error = "Invalid integer for loop-passes: " + std::string(value);
+          }
+          return false;
+        }
+        opt.loop_passes = count;
+        return true;
+      });
   parser.AddCustomOption(
       "-d", "--draft-tokens", "N",
       "Maximum speculative draft tokens evaluated per step (default: 7)",
@@ -670,6 +691,8 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
           .max_draft_tokens = opt.draft_tokens,
           .vision_model_path = opt.vision_model_path,
           .prompt_lookup = opt.prompt_lookup,
+          .loop_adapter_path = opt.loop_adapter_path,
+          .loop_passes = opt.loop_passes,
       },
       &error);
   PrintModelLoadTime(load_start, model != nullptr);

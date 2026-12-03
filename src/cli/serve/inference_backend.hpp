@@ -90,7 +90,9 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             const TextSpeculativeConfig& speculative_config = {},
             const TextDiskCacheConfig& disk_cache_config = {},
-            const std::string& vision_model_path = {});
+            const std::string& vision_model_path = {},
+            const std::string& loop_adapter_path = {},
+            std::uint32_t loop_passes = 0);
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.

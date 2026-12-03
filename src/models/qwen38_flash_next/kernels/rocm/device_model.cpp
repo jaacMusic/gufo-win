@@ -189,6 +189,104 @@ struct Uploader {
     return d;
   }
 
+  /// Copies a plain F32 host buffer (loop adapter overlay) to the device.
+  const float* CopyHostF32(std::span<const float> host, const char* name) {
+    if (host.empty() || !ok) {
+      return nullptr;
+    }
+    void* ptr = nullptr;
+    const std::size_t size = host.size() * sizeof(float);
+    if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
+      Fail(std::string("hipMalloc failed for loop adapter ") + name);
+      return nullptr;
+    }
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
+        hipSuccess) {
+      Fail(std::string("upload failed for loop adapter ") + name);
+      return nullptr;
+    }
+    (void)hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin);
+    return static_cast<const float*>(ptr);
+  }
+
+  /// One loop overlay tensor: [rows][cols] row-major F32.
+  DeviceTensor CopyHostTensor(std::span<const float> host, std::uint32_t rows,
+                              std::uint32_t cols, const char* name) {
+    DeviceTensor d;
+    d.data =
+        const_cast<void*>(static_cast<const void*>(CopyHostF32(host, name)));
+    d.type = core::GgmlType::kF32;
+    d.rows = rows;
+    d.cols = cols;
+    return d;
+  }
+
+  DeviceLoopLora CopyLoopLora(const std::optional<LoopAdapter::LoopLora>& l,
+                              const char* name) {
+    DeviceLoopLora d;
+    if (!l || l->a.empty()) {
+      return d;
+    }
+    d.a = CopyHostTensor(l->a, LoopAdapter::kLoraRank, l->in, name);
+    d.b = CopyHostTensor(l->b, l->out, LoopAdapter::kLoraRank, name);
+    d.gates = l->gates.empty() ? nullptr : CopyHostF32(l->gates, name);
+    return d;
+  }
+
+  DeviceLoopLayer CopyLoopLayer(const LoopAdapter::LayerLoras& l) {
+    DeviceLoopLayer d;
+    d.in_qkv = CopyLoopLora(l.in_qkv, "in_qkv");
+    d.in_z = CopyLoopLora(l.in_z, "in_z");
+    d.in_a = CopyLoopLora(l.in_a, "in_a");
+    d.in_b = CopyLoopLora(l.in_b, "in_b");
+    d.out_proj = CopyLoopLora(l.out_proj, "out_proj");
+    d.q = CopyLoopLora(l.q, "q");
+    d.k = CopyLoopLora(l.k, "k");
+    d.v = CopyLoopLora(l.v, "v");
+    d.o = CopyLoopLora(l.o, "o");
+    d.router = CopyLoopLora(l.router, "router");
+    d.shexp_gate = CopyLoopLora(l.shexp_gate, "shexp_gate");
+    d.shexp_up = CopyLoopLora(l.shexp_up, "shexp_up");
+    d.shexp_down = CopyLoopLora(l.shexp_down, "shexp_down");
+    return d;
+  }
+
+  /// Uploads the whole loop overlay; null when the adapter is inactive
+  /// (pass 0 alone is the stock forward). `hc_dim` is the trunk's.
+  std::unique_ptr<DeviceLoop> LoopOverlay(const LoopAdapter& loop,
+                                          std::uint32_t hc_dim) {
+    if (!ok || !loop.Active()) {
+      return nullptr;
+    }
+    std::unique_ptr<DeviceLoop> d(new DeviceLoop());
+    d->passes = loop.Passes();
+    d->hc_dim = hc_dim;
+    d->entry.norm_s = CopyHostTensor(loop.entry.norm_s, 1, hc_dim, "norm_s");
+    d->entry.norm_a = CopyHostTensor(loop.entry.norm_a, 1, hc_dim, "norm_a");
+    d->entry.a = CopyHostTensor(loop.entry.a, 128, 2 * hc_dim, "entry_a");
+    d->entry.b = CopyHostTensor(loop.entry.b, hc_dim, 128, "entry_b");
+    d->entry.gs = CopyHostF32(loop.entry_gs, "entry_gs");
+    d->entry.gm = CopyHostF32(loop.entry_gm, "entry_gm");
+    for (std::uint32_t i = 0; i < LoopAdapter::kCoreSteps; ++i) {
+      d->mixers[i].norm =
+          CopyHostTensor(loop.mixers[i].norm, 1, hc_dim, "mixer_norm");
+      d->mixers[i].a = CopyHostTensor(loop.mixers[i].a, 128, hc_dim, "mix_a");
+      d->mixers[i].b = CopyHostTensor(loop.mixers[i].b, hc_dim, 128, "mix_b");
+      d->core[i] = CopyLoopLayer(loop.core[i]);
+      if (!ok) {
+        return nullptr;
+      }
+    }
+    for (std::uint32_t i = 0; i < LoopAdapter::kCodaLayers; ++i) {
+      d->coda[i] = CopyLoopLayer(loop.coda[i]);
+    }
+    d->mixer_g = CopyHostF32(loop.mixer_g, "mixer_g");
+    d->mixer_dk = CopyHostF32(loop.mixer_dk, "mixer_dk");
+    return d;
+  }
+
   /// A Q6_K matrix (the output head of unsloth UD-IQ4_XS) re-encoded as
   /// Q8_0 on the host, so it runs on the tuned Q8_0 dense tier instead of a
   /// path the HIP kernels do not have.
@@ -487,7 +585,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg
+    const LoopAdapter* loop, std::string* error_msg
 #ifdef GUFO_NPU
     ,
     std::shared_ptr<npu::ServerPrefill> prefill
@@ -665,6 +763,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     m->has_mtp_ = true;
     up.shard_base = 0;
   }
+  if (loop != nullptr) {
+    m->loop_ = up.LoopOverlay(*loop, w.config.HcDim());
+    if (!up.ok) {
+      return nullptr;
+    }
+  }
   if (hot_first) {
     for (std::size_t i = 0; i < w.layers.size() && up.ok; ++i) {
       up.Experts(w.layers[i], m->layers_[i]);
@@ -725,7 +829,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       std::string classes = getenv("GUFO_DECODE_COPY_CLASSES") != nullptr
                                 ? getenv("GUFO_DECODE_COPY_CLASSES")
                                 : "ssm_in,ssm_out,attn_qkv,shexp,lm_head,"
-                                   "attn_out,hc";
+                                  "attn_out,hc";
       // shortcut: q2 covers only plain dense projections; gated/HC decode
       // paths have no Q2_K route, so they stay on their original weights
       const bool q2_on = mode == "q2";

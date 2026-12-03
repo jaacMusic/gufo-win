@@ -288,13 +288,21 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       npu_prefill.reset();
     }
   }
+  std::optional<LoopAdapter> loop;
+  if (!options.loop_adapter_path.empty()) {
+    loop = LoopAdapter::Load(c, options.loop_adapter_path, options.loop_passes,
+                             error_msg);
+    if (!loop) {
+      return nullptr;
+    }
+  }
 #endif
-  m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
-                                         m->mtp_weights_.get(),
-                                         m->mtp_reader_.get(), error_msg
+  m->device_ = rocm::DeviceModel::Upload(
+      *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
+      loop ? &*loop : nullptr, error_msg
 #ifdef GUFO_NPU
-                                         ,
-                                         npu_prefill
+      ,
+      npu_prefill
 #endif
   );
   if (!m->device_) {

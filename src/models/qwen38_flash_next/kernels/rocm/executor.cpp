@@ -671,6 +671,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.shexp_gate = f32(T * c.shared_expert_ff);
   s.shexp_up = f32(T * c.shared_expert_ff);
   s.shexp_out = f32(T * hidden);
+  if (model.loop() != nullptr) {
+    // Loop overlay scratch. anchor / m_prev survive across passes; cat,
+    // delta, y and the LoRA staging are stream-ordered transients.
+    s.loop_anchor = f32(T * hc_dim);
+    s.loop_m_prev = f32(T * hc_dim);
+    s.loop_cat = f32(T * 2 * hc_dim);
+    s.loop_delta = f32(T * hc_dim);
+    s.loop_y = f32(T * 128);
+    s.lora_y = f32(T * LoopAdapter::kLoraRank);
+    // One row per token, wide enough for the largest LoRA output (q: 2 *
+    // AttentionQDim covers q/k/v, in_qkv, in_z and every narrow projection).
+    s.lora_delta = f32(T * 2 * c.AttentionQDim());
+  }
   s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
   s.logits =
       f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
@@ -1745,6 +1758,22 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
 }
 
+bool Executor::LoraAdd(const DeviceLoopLora& l, const float* x, float* dst,
+                       std::uint32_t n, std::uint32_t dst_row_stride,
+                       std::string* error_msg) const {
+  // (x @ a^T) * (gate * alpha/rank) @ b^T, then added into dst's leading
+  // b.rows floats per row. Rank space and output rows live in fixed scratch.
+  if (!Dense(l.a, x, s_.lora_y, n, error_msg)) {
+    return false;
+  }
+  LoopRankGate(s_.lora_y, l.gates, loop_pass_, n, stream_);
+  if (!Dense(l.b, s_.lora_y, s_.lora_delta, n, error_msg)) {
+    return false;
+  }
+  LoopAddInto(dst, s_.lora_delta, n, l.b.rows, dst_row_stride, stream_);
+  return true;
+}
+
 void Executor::RoutedHints(const DeviceTensor& w,
                            std::uint32_t n_tokens) const {
   // The column grid is bounded by the largest expert bucket and the tile
@@ -2597,7 +2626,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
     if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
+        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens) &&
+        loop_layer_ == nullptr) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
 #ifdef GUFO_NPU
       if (prefill && prefill->lane_ready() &&
@@ -2692,6 +2722,27 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
 #endif
     return false;
   }
+  const DeviceLoopLayer* const ll = loop_layer_;
+  if (ll != nullptr && !projections_ready) {
+    // Loop adapter: add the pass's low-rank terms to the raw projections.
+    const bool stacked = !l.ssm_in.empty();
+    float* const qkv_dst = stacked ? s_.qkvz : s_.qkv;
+    const std::uint32_t qkv_dst_stride = stacked ? l.ssm_in.rows : channels;
+    float* const z_dst = stacked ? s_.qkvz + channels : s_.z;
+    const std::uint32_t z_dst_stride =
+        stacked ? l.ssm_in.rows : c.SsmValueDim();
+    if ((!ll->in_qkv.a.empty() && !LoraAdd(ll->in_qkv, x, qkv_dst, n_tokens,
+                                           qkv_dst_stride, error_msg)) ||
+        (!ll->in_z.a.empty() &&
+         !LoraAdd(ll->in_z, x, z_dst, n_tokens, z_dst_stride, error_msg)) ||
+        (!ll->in_a.a.empty() && !LoraAdd(ll->in_a, x, s_.alpha_beta, n_tokens,
+                                         2 * c.ssm_num_v_heads, error_msg)) ||
+        (!ll->in_b.a.empty() &&
+         !LoraAdd(ll->in_b, x, s_.alpha_beta + c.ssm_num_v_heads, n_tokens,
+                  2 * c.ssm_num_v_heads, error_msg))) {
+      return false;
+    }
+  }
   MarkPhase(Timeline::kPhGdnProj, n_tokens);
 #ifdef GUFO_NPU
   if (npu_work) {
@@ -2709,30 +2760,32 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
   // projection to Q8 for a short tail changes every subsequent layer.
+  // A looped layer keeps the plain F32 route: its output LoRA reads the F32
+  // GDN output.
   const bool tiled = MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
-                     n_tokens <= options_.max_batch;
+                     n_tokens <= options_.max_batch && ll == nullptr;
   const bool half_output =
       tiled && l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144;
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
   const std::uint32_t value_dim = c.SsmValueDim();
-  const bool out_q8_1 = project_output && !tiled && !MatrixRows(n_tokens) &&
-                        c.ssm_head_dim == 128 &&
-                        l.ssm_out.type == GgmlType::kQ8_0 &&
-                        l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
-  GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
-                l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
-                s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-                tiled && !half_output ? s_.x_q8t : nullptr,
-                speculative ? s.state_snapshots : RollbackRows{},
-                speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
-                c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
-                c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative,
-                convolved, c.rms_eps, stream_, out_half,
-                out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready, s.chain,
-                chain_words);
+  const bool out_q8_1 =
+      project_output && !tiled && !MatrixRows(n_tokens) &&
+      c.ssm_head_dim == 128 && l.ssm_out.type == GgmlType::kQ8_0 &&
+      l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim) && ll == nullptr;
+  GatedDeltaNet(
+      qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
+      l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
+      s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
+      tiled && !half_output ? s_.x_q8t : nullptr,
+      (speculative && loop_final_) ? s.state_snapshots : RollbackRows{},
+      (speculative && loop_final_) ? s.conv_snapshots : RollbackRows{},
+      n_tokens, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
+      c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
+      c.rms_eps, stream_, out_half, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
+      s.chain, ll == nullptr ? chain_words : nullptr);
   MarkPhase(Timeline::kPhGdnScan, n_tokens);
   if (project_output) {
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
@@ -2765,7 +2818,16 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                  Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
                  error_msg);
   }
-  return Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+  if (!Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg)) {
+    return false;
+  }
+  if (ll != nullptr && !ll->out_proj.a.empty()) {
+    MarkPhase(Timeline::kPhGdnOut, n_tokens);
+    return LoraAdd(ll->out_proj, s_.gdn_out, out, n_tokens, c.hidden_size,
+                   error_msg);
+  }
+  MarkPhase(Timeline::kPhGdnOut, n_tokens);
+  return true;
 }
 
 bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
@@ -2778,6 +2840,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          bool projections_ready, bool project_output) const {
   const Config& c = config();
   const std::uint32_t kv_row = c.AttentionKvDim();
+  const DeviceLoopLayer* const ll = loop_layer_;
   // A sparse pass writes no attention output: nothing to prefetch for it, and
   // its skipped reads free the prefetch stream's queue (tg64@d16K 29.32 ->
   // 29.67 upstream).
@@ -2794,7 +2857,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
         c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-        c.rotary_dim == 64;
+        c.rotary_dim == 64 && ll == nullptr;
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
@@ -2810,6 +2873,21 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       if (!projections_ready &&
           !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
         return false;
+      }
+      if (ll != nullptr && !projections_ready) {
+        // Loop adapter: q/k/v low-rank terms join the packed qg rows before
+        // normalization, RoPE and the KV store, so the pass's rows replace
+        // the previous pass's at the current position.
+        const std::uint32_t q_rows = 2 * c.AttentionQDim();
+        const std::uint32_t qkv_row = l.attn_qkv.rows;
+        if ((!ll->q.a.empty() &&
+             !LoraAdd(ll->q, x, s_.qg, n_tokens, qkv_row, error_msg)) ||
+            (!ll->k.a.empty() && !LoraAdd(ll->k, x, s_.qg + q_rows, n_tokens,
+                                          qkv_row, error_msg)) ||
+            (!ll->v.a.empty() && !LoraAdd(ll->v, x, s_.qg + q_rows + kv_row,
+                                          n_tokens, qkv_row, error_msg))) {
+          return false;
+        }
       }
       prepared = PrepareAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
@@ -2829,6 +2907,17 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          !Dense(l.attn_k, xq, s_.k, error_msg) ||
          !Dense(l.attn_v, xq, s_.v, error_msg))) {
       return false;
+    }
+    if (ll != nullptr && !projections_ready) {
+      const std::uint32_t q_rows = 2 * c.AttentionQDim();
+      if ((!ll->q.a.empty() &&
+           !LoraAdd(ll->q, x, s_.qg, n_tokens, q_rows, error_msg)) ||
+          (!ll->k.a.empty() &&
+           !LoraAdd(ll->k, x, s_.k, n_tokens, kv_row, error_msg)) ||
+          (!ll->v.a.empty() &&
+           !LoraAdd(ll->v, x, s_.v, n_tokens, kv_row, error_msg))) {
+        return false;
+      }
     }
     UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
@@ -2865,10 +2954,14 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                 stream_);
     Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
          pos, c.rope_theta, stream_, s.rope);
-    PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k, first_block,
-                      pos, n_tokens, pool_grid, c.compress_ratio,
-                      c.indexer_head_dim, c.rotary_dim, c.rope_theta, c.rms_eps,
-                      index_capacity, stream_, s.rope);
+    if (loop_pass_ == 0) {
+      // Later passes re-store index_k at the current position but do not
+      // repool: the block keys pooled by the first pass win (reference.cpp).
+      PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
+                        first_block, pos, n_tokens, pool_grid, c.compress_ratio,
+                        c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+                        c.rms_eps, index_capacity, stream_, s.rope);
+    }
     // Align score rows to full cache lines. The selector still considers
     // only complete causal blocks, so padding cannot change the ranking.
     // Wide prefill is never captured: compact score rows to the populated
@@ -2942,10 +3035,17 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                 c.head_dim, c.compress_ratio, stream_, false));
   };
   MarkPhase(Timeline::kPhAttnProj, n_tokens);
+  const bool has_o = ll != nullptr && !ll->o.a.empty();
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
     MarkPhase(Timeline::kPhAttnCore, n_tokens);
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    if (!project_output) {
+      return true;
+    }
+    if (!Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg)) {
+      return false;
+    }
+    return !has_o ||
+           LoraAdd(ll->o, s_.ctx, out, n_tokens, c.hidden_size, error_msg);
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -2959,15 +3059,24 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                   c.indexer_top_k);
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
-  // A decode batch's output projection reads the gate's Q8_1 rows.
-  if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
-      l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
+  // A decode batch's output projection reads the gate's Q8_1 rows. A looped
+  // layer keeps the F32 route: its output LoRA reads the gated F32 context.
+  if (project_output && split && !has_o && ll == nullptr &&
+      l.attn_out.type == GgmlType::kQ8_0 && l.attn_out.cols == q_dim &&
+      UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
     return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
                  error_msg);
   }
   SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  if (!project_output) {
+    return true;
+  }
+  if (!Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg)) {
+    return false;
+  }
+  return !has_o ||
+         LoraAdd(ll->o, s_.ctx, out, n_tokens, c.hidden_size, error_msg);
 }
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
@@ -2982,6 +3091,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const std::uint32_t used = c.num_experts_used;
   // Router logits and the shared-expert gate come out of one GEMM.
   if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+    return false;
+  }
+  if (loop_layer_ != nullptr && !loop_layer_->router.a.empty() &&
+      !LoraAdd(loop_layer_->router, x, s_.router, n_tokens, c.num_experts + 1,
+               error_msg)) {
     return false;
   }
   RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
@@ -3018,7 +3132,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const auto prefill = model_->npu_prefill();
   std::unique_ptr<npu::HipLinearZTransfer> transfer;
   std::unique_ptr<npu::ProjectionWork> work;
-  if (prefill && prefill->lane_ready() &&
+  if (prefill && prefill->lane_ready() && loop_layer_ == nullptr &&
       npu::ProjectionQualified(n_tokens, options_.max_batch, npu_prefill, false,
                                false, last_only, l.npu_shared.get())) {
     try {
@@ -3121,21 +3235,51 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 #ifdef GUFO_NPU
   if (!work) {
 #endif
-    if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
-                    &l.shexp_down, error_msg)) {
-      return false;
-    }
-    if (shexp_half_ready_) {
-      shexp_half_ready_ = false;
-      if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
-                        n_tokens, l.shexp_down.rows, l.shexp_down.cols,
-                        stream_)) {
-        AssignError(error_msg, "shared expert F16 GEMM failed");
+    if (loop_layer_ == nullptr) {
+      if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
+                      &l.shexp_down, error_msg)) {
         return false;
       }
-    } else if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
-                      error_msg)) {
-      return false;
+      if (shexp_half_ready_) {
+        shexp_half_ready_ = false;
+        if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out,
+                          n_tokens, l.shexp_down.rows, l.shexp_down.cols,
+                          stream_)) {
+          AssignError(error_msg, "shared expert F16 GEMM failed");
+          return false;
+        }
+      } else if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
+                        error_msg)) {
+        return false;
+      }
+    } else {
+      // Loop adapter: separate projections so each shared-expert term can
+      // take its low-rank add, then SwiGLU and down stay F32 (reference
+      // Moe). shexp_up holds the gate projection, shexp_gate the up one.
+      const DeviceLoopLayer& loop_l = *loop_layer_;
+      if (!Dense(l.shexp_gate, x, s_.shexp_up, n_tokens, error_msg) ||
+          !Dense(l.shexp_up, x, s_.shexp_gate, n_tokens, error_msg)) {
+        return false;
+      }
+      if ((!loop_l.shexp_gate.a.empty() &&
+           !LoraAdd(loop_l.shexp_gate, x, s_.shexp_up, n_tokens,
+                    c.shared_expert_ff, error_msg)) ||
+          (!loop_l.shexp_up.a.empty() &&
+           !LoraAdd(loop_l.shexp_up, x, s_.shexp_gate, n_tokens,
+                    c.shared_expert_ff, error_msg))) {
+        return false;
+      }
+      Swiglu(s_.shexp_up, s_.shexp_gate,
+             static_cast<std::size_t>(n_tokens) * c.shared_expert_ff, stream_);
+      if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
+                 error_msg)) {
+        return false;
+      }
+      if (!loop_l.shexp_down.a.empty() &&
+          !LoraAdd(loop_l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
+                   c.hidden_size, error_msg)) {
+        return false;
+      }
     }
 #ifdef GUFO_NPU
   }
@@ -3608,8 +3752,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   control_host_->mtp_blocks = session.mtp_.blocks;
   control_host_->hidden_row = -1;
   // A plain decode pass keeps its update row in the ring and leaves the state
-  // alone; every other pass reads a state the ring rebuilds first.
-  if (n == 1 && !speculative && !MatrixRows(n)) {
+  // alone; every other pass reads a state the ring rebuilds first. A looped
+  // model re-reads the state every pass, so the ring stays disabled.
+  if (n == 1 && !speculative && !MatrixRows(n) && model_->loop() == nullptr) {
     const std::uint32_t rows = session.gdn_chain_rows_;
     const bool flush = rows + 1 >= kGdnChainSlots;
     control_host_->gdn_chain_rows = rows;
@@ -3666,8 +3811,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
+  // A looped model runs one whole-body graph instead: its passes share the
+  // per-call loop state and the anchor snapshots.
   const std::uint32_t first_layer =
-      graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
+      graph && c.ple_layer > 0 && model_->loop() == nullptr
+          ? static_cast<std::uint32_t>(c.ple_layer)
+          : 0;
   const bool traced = Tl().Enabled() && (graph || Tl().Layers());
   if (traced) {
     Tl().Gpu(stream_, Timeline::kVerifyBegin, n);
@@ -3964,8 +4113,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  c.hc_count, stream_);
   }
   const auto& layers = model_->layers();
+  const DeviceLoop* const loop = model_->loop();
+  const bool looping = loop != nullptr;
+  loop_layer_ = nullptr;
+  loop_pass_ = 0;
+  loop_final_ = true;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
-  for (std::uint32_t il = first_layer; il < end_layer; ++il) {
+  const auto run_layer = [&](std::uint32_t il) -> bool {
     if (Tl().Layers()) {
       Tl().Gpu(stream_, Timeline::kLayerMark, (il << 8) | std::min(n, 255u));
     }
@@ -3974,16 +4128,19 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!session.CheckCancellation(error_msg))
       return false;
     const DeviceLayer& l = layers[il];
-    if (c.IsPleLayer(il) &&
+    // Loop passes after the first re-run the PLE layer's core without a new
+    // PLE step: the n-gram injection belongs to the pass that saw the token.
+    if (c.IsPleLayer(il) && loop_pass_ == 0 &&
         !Ple(l, session, n, s_.res, speculative, error_msg)) {
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only =
-        WidePrefill(n) && !speculative && n <= options_.max_batch && l.linear &&
-        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
-        l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool half_only = !looping && WidePrefill(n) && !speculative &&
+                           n <= options_.max_batch && l.linear &&
+                           DenseF16Route(l.ssm_in, n) &&
+                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
+                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
     if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
                half_only)) {
       return false;
@@ -4013,8 +4170,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     mark_phase(Timeline::kPhAttn, n);
 
+    // Loop passes re-norm at every mixer: res changes per pass, so a cached
+    // grouped norm never carries over.
     const float* next_norm =
-        il + 1 < c.num_layers
+        !looping && il + 1 < c.num_layers
             ? (c.IsPleLayer(il + 1) ? nullptr
                                     : layers[il + 1].hc_attn.norm.f32())
             : nullptr;
@@ -4024,15 +4183,16 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // and the checkpoint frontier consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
     const auto needed = std::max({96U, n_logits});
-    const auto skipped = prefill_phase && !session.mtp_enabled_ &&
+    const auto skipped = !looping && prefill_phase && !session.mtp_enabled_ &&
                                  il + 1 == c.num_layers && n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
       defer_residual_ = WmmaExperts(l, rows);
       // The wide FFN reads the mix only through its F16 rows (router, routed
-      // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
+      // experts) and tiled Q8 rows (shared expert). A looped layer's shared
+      // expert consumes the plain F32 mix instead.
+      const bool no_f32 = !looping && prefill_phase && defer_residual_ &&
                           rows <= options_.max_batch &&
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -4055,13 +4215,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       }
       mark_phase(Timeline::kPhMoe, rows);
       // The next layer's attention mixer follows the MoE epilogue.
-      if (il + 1 < end_layer) {
+      if (!looping && il + 1 < end_layer) {
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
       }
       // No PLE step: next_norm is null right before a PLE layer, so no
       // combine is ever left pending across it.
-      Combine(s_.res, next_norm, rows, next_inject,
-              il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      Combine(
+          s_.res, next_norm, rows, next_inject,
+          !looping && il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
       mark_phase(Timeline::kPhCombF, rows);
       return true;
     };
@@ -4083,11 +4244,76 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     normed = next_norm != nullptr;
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
-    if (hook_ && prefill_phase && il + 1 < c.num_layers &&
+    if (!looping && hook_ && prefill_phase && il + 1 < c.num_layers &&
         (std::ranges::binary_search(hook_layers_, il) ||
          (ple_cold_ && c.IsPleLayer(il))) &&
         !RunLayerHook(session, error_msg))
       return false;
+    return true;
+  };
+  if (!looping) {
+    for (std::uint32_t il = first_layer; il < end_layer; ++il) {
+      if (!run_layer(il)) {
+        return false;
+      }
+    }
+  } else {
+    // Prelude (0..15) and the core's first pass run with the stock weights;
+    // the anchor snapshot is taken when the core begins.
+    for (std::uint32_t il = 0; il < 2 * LoopAdapter::kCoreSteps; ++il) {
+      if (il == LoopAdapter::kCoreSteps) {
+        LoopCopyRows(s_.res, s_.loop_anchor, n, loop->hc_dim, stream_);
+      }
+      if (!run_layer(il)) {
+        return false;
+      }
+    }
+    LoopCopyRows(s_.res, s_.loop_m_prev, n, loop->hc_dim, stream_);
+    for (std::uint32_t p = 1; p < loop->passes; ++p) {
+      loop_pass_ = p;
+      loop_final_ = p + 1 == loop->passes;
+      loop_layer_ = nullptr;
+      // Entry: res = anchor + gs * (GroupedNorm(m_prev) rescaled to the
+      // anchor's per-stream RMS - anchor) + gm * (cat @ a^T @ b^T).
+      LoopEntryNorm(s_.loop_m_prev, loop->entry.norm_s.f32(), s_.loop_anchor,
+                    loop->entry.norm_a.f32(), s_.loop_cat, n, loop->hc_dim,
+                    c.hc_count, c.rms_eps, stream_);
+      if (!Dense(loop->entry.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
+          !Dense(loop->entry.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
+        return false;
+      }
+      LoopEntryOut(s_.loop_anchor, s_.loop_cat, s_.loop_delta, loop->entry.gs,
+                   loop->entry.gm, s_.res, n, loop->hc_dim, p, stream_);
+      for (std::uint32_t step = 0; step < LoopAdapter::kCoreSteps; ++step) {
+        const DeviceLoopMixer& m = loop->mixers[step];
+        // Mixer: res = res * (1 + dk) + g * (GroupedNorm(m_prev) @ a^T @ b^T).
+        RmsNormRows(s_.loop_m_prev, m.norm.f32(), s_.loop_cat, n, loop->hc_dim,
+                    c.hc_count, c.rms_eps, stream_);
+        if (!Dense(m.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
+            !Dense(m.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
+          return false;
+        }
+        LoopMixerOut(s_.res, s_.loop_delta, loop->mixer_g, loop->mixer_dk,
+                     s_.res, n, step, loop->hc_dim, LoopAdapter::kCoreSteps, p,
+                     stream_);
+        loop_layer_ = &loop->core[step];
+        if (!run_layer(LoopAdapter::kCoreSteps + step)) {
+          return false;
+        }
+      }
+      LoopCopyRows(s_.res, s_.loop_m_prev, n, loop->hc_dim, stream_);
+    }
+    loop_pass_ = 0;
+    for (std::uint32_t il = 2 * LoopAdapter::kCoreSteps; il < c.num_layers;
+         ++il) {
+      loop_layer_ = il < 2 * LoopAdapter::kCoreSteps + LoopAdapter::kCodaLayers
+                        ? &loop->coda[il - 2 * LoopAdapter::kCoreSteps]
+                        : nullptr;
+      if (!run_layer(il)) {
+        return false;
+      }
+    }
+    loop_layer_ = nullptr;
   }
   if (end_layer < c.num_layers) {
     return true;
@@ -5043,6 +5269,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        std::uint32_t pool_grid, const float* hidden_source,
                        MtpTrace* trace, bool kv_only, bool draft_subset) const {
   const Config& c = config();
+  // The draft layer is stock: clear any trunk loop context so the attention
+  // and GDN hooks treat it as a pass-0, unlooped layer.
+  loop_layer_ = nullptr;
+  loop_pass_ = 0;
+  loop_final_ = true;
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;

@@ -746,6 +746,8 @@ void PrintServeHelp(std::string_view program_name,
     std::string mtp_relaxed = "0";
     std::string mtp_head_proxy = "on";
     bool prompt_lookup = true;
+    std::string loop_adapter_path;
+    std::uint32_t loop_passes = 0;
     std::uint32_t prefill_batch_tokens = 0;
     std::size_t max_pending_requests = 16;
     std::size_t max_pending_requests_per_client = 4;
@@ -856,6 +858,14 @@ void PrintServeHelp(std::string_view program_name,
         "Qwen3.8-Flash-Next: after an MTP draft, propose the tokens that "
         "followed a 12+ token match earlier in the conversation",
         "Speculative", &prompt_lookup);
+    parser.AddOption("", "--loop-adapter", "PATH",
+                     "Qwen3.8-Flash-Next: looped recurrent-depth overlay "
+                     "(ckpt_final.safetensors)",
+                     "Speculative", &loop_adapter_path);
+    parser.AddOption("", "--loop-passes", "N",
+                     "Loops through the recurrent core (0 = checkpoint "
+                     "num_passes)",
+                     "Speculative", &loop_passes);
     // Deprecated: prompts beside decoders are split by layers now; kept
     // accepted (and ignored) so existing serve command lines keep working.
     parser.AddCustomOption(
@@ -1268,6 +1278,8 @@ int RunServe(std::span<const char* const> args) {
     std::string mtp_relaxed = "0";
     std::string mtp_head_proxy = "on";
     bool prompt_lookup = true;
+    std::string loop_adapter_path;
+    std::uint32_t loop_passes = 0;
     std::uint32_t prefill_batch_tokens = 0;
     std::size_t max_pending_requests = 16;
     std::size_t max_pending_requests_per_client = 4;
@@ -1372,6 +1384,14 @@ int RunServe(std::span<const char* const> args) {
         "Qwen3.8-Flash-Next: after an MTP draft, propose the tokens that "
         "followed a 12+ token match earlier in the conversation",
         "Speculative", &prompt_lookup);
+    llm_parser.AddOption("", "--loop-adapter", "PATH",
+                         "Qwen3.8-Flash-Next: looped recurrent-depth overlay "
+                         "(ckpt_final.safetensors)",
+                         "Speculative", &loop_adapter_path);
+    llm_parser.AddOption(
+        "", "--loop-passes", "N",
+        "Loops through the recurrent core (0 = checkpoint num_passes)",
+        "Speculative", &loop_passes);
     // Deprecated: prompts beside decoders are split by layers now; kept
     // accepted (and ignored) so existing serve command lines keep working.
     llm_parser.AddCustomOption(
@@ -1569,7 +1589,7 @@ int RunServe(std::span<const char* const> args) {
                            .staging_capacity_bytes = cache_disk_staging_bytes,
                            .model_artifact_fingerprint = {},
                        },
-                       vision_model_path)) {
+                       vision_model_path, loop_adapter_path, loop_passes)) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";
       return 1;
     }

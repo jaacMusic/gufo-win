@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_DEVICE_MODEL_HPP_
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_DEVICE_MODEL_HPP_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/qwen38_flash_next/loop_adapter.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 #ifdef GUFO_NPU
@@ -80,6 +82,50 @@ struct DeviceLayer {
   DeviceMixer nextn_head;
 };
 
+/// The looped-recurrent-depth overlay (see loop_adapter.hpp) uploaded as
+/// F32. Pass 0 always runs the stock weights, so the overlay only matters
+/// when passes > 1. All tensors are plain F32 [rows][cols] row-major;
+/// per-pass gate vectors cover passes 1..T-1.
+struct DeviceLoopLora {
+  DeviceTensor a;  ///< [16][in]
+  DeviceTensor b;  ///< [out][16]
+  /// (passes - 1) * 16 folded gates, or null when the pair is static.
+  const float* gates{nullptr};
+};
+
+struct DeviceLoopLayer {
+  DeviceLoopLora in_qkv, in_z, in_a, in_b, out_proj;
+  DeviceLoopLora q, k, v, o;
+  DeviceLoopLora router, shexp_gate, shexp_up, shexp_down;
+};
+
+struct DeviceLoopEntry {
+  DeviceTensor norm_s, norm_a;
+  DeviceTensor a;  ///< [128][2 * hc_dim]
+  DeviceTensor b;  ///< [hc_dim][128]
+  /// (passes - 1) * hc_dim per-pass gates; gs is tanh-folded.
+  const float* gs{nullptr};
+  const float* gm{nullptr};
+};
+
+struct DeviceLoopMixer {
+  DeviceTensor norm;
+  DeviceTensor a;  ///< [128][hc_dim]
+  DeviceTensor b;  ///< [hc_dim][128]
+};
+
+struct DeviceLoop {
+  std::uint32_t passes{1};
+  std::uint32_t hc_dim{0};
+  DeviceLoopEntry entry;
+  std::array<DeviceLoopMixer, LoopAdapter::kCoreSteps> mixers;
+  std::array<DeviceLoopLayer, LoopAdapter::kCoreSteps> core;
+  std::array<DeviceLoopLayer, LoopAdapter::kCodaLayers> coda;
+  /// (passes - 1) * kCoreSteps * hc_dim per-pass mixer g / delta-kappa.
+  const float* mixer_g{nullptr};
+  const float* mixer_dk{nullptr};
+};
+
 /// How Upload stores a hyper-connection inject projection read in `disk`
 /// format. The binder accepts F32, Q8_0 and BF16 rows, and each reaches the
 /// device as F32 rows for the fused inject kernels, which compute a prompt
@@ -117,7 +163,7 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr
+      const LoopAdapter* loop = nullptr, std::string* error_msg = nullptr
 #ifdef GUFO_NPU
       ,
       std::shared_ptr<npu::ServerPrefill> prefill = {}
@@ -155,6 +201,8 @@ public:
                                    std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
+  /// The looped-recurrent-depth overlay; null when none was uploaded.
+  const DeviceLoop* loop() const noexcept { return loop_.get(); }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
   const DeviceLayer& mtp() const noexcept { return mtp_; }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
@@ -179,6 +227,7 @@ private:
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;
   DeviceLayer mtp_;
+  std::unique_ptr<DeviceLoop> loop_;
   bool has_mtp_{false};
   std::vector<void*> allocations_;
   std::size_t bytes_{0};

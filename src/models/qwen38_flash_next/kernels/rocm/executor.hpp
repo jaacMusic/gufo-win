@@ -478,6 +478,12 @@ private:
   bool GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
                   const float* x, float* out, std::uint32_t n_tokens,
                   const DeviceTensor* down, std::string* error_msg) const;
+  /// Adds one loop-adapter LoRA pair (x @ a^T) gated for `pass` @ b^T into
+  /// the first `l.b.rows` floats of each `dst_row_stride`-strided dst row.
+  /// Uses s_.lora_y / s_.lora_delta; the caller owns stream ordering.
+  bool LoraAdd(const DeviceLoopLora& l, const float* x, float* dst,
+               std::uint32_t n, std::uint32_t dst_row_stride,
+               std::string* error_msg) const;
   /// Reuse or populate the F16 activation staging buffer.
   void PrepareHalfInput(const float* x, std::uint32_t rows,
                         std::uint32_t cols) const;
@@ -781,6 +787,15 @@ private:
     /// their scores.
     float* mtp_rescore;
     std::uint8_t* mtp_rescore_rows;
+    // loop adapter (allocated only when the overlay is resident)
+    float* loop_anchor{nullptr};  ///< res snapshot before the loop passes
+    float* loop_m_prev{nullptr};  ///< res snapshot of the previous pass
+    float* loop_cat{
+        nullptr};  ///< [t][2*hc] entry norm input / [t][hc] mixer norm
+    float* loop_delta{nullptr};  ///< entry/mixer rank output (b @ y)
+    float* loop_y{nullptr};      ///< [t][128] entry/mixer rank space
+    float* lora_y{nullptr};      ///< [t][16] LoRA rank space
+    float* lora_delta{nullptr};  ///< [t][max lora out] LoRA output rows
   };
   mutable Scratch s_{};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
@@ -974,6 +989,12 @@ private:
     std::uint32_t n{0};
   };
   mutable PendingCombine pending_combine_;
+  /// Loop-adapter context for the layer being run: its LoRA set, the pass
+  /// index (0 = stock), and whether this pass may write state snapshots.
+  /// Null layer = no overlay work; set by ForwardBody per layer.
+  mutable const DeviceLoopLayer* loop_layer_{nullptr};
+  mutable std::uint32_t loop_pass_{0};
+  mutable bool loop_final_{true};
   /// Layer hook (SetLayerHook): the callback, its layer boundaries, and the
   /// device buffer used to park shared scratch rows around a yield.
   mutable std::function<void()> hook_;

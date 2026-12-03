@@ -89,6 +89,12 @@ struct ModelOptions {
   /// rescore the near-best rows exactly (head read ~3.2x smaller). On by
   /// default; off reads the full Q8_0 head every draft step.
   bool mtp_head_proxy = true;
+  /// Loop adapter overlay (alesha-pro/Looped-Qwen3.8-Flash-Next
+  /// `ckpt_final.safetensors`). Empty leaves the stock forward. The loaded
+  /// pass count is fixed for the process lifetime.
+  std::string loop_adapter_path;
+  /// 0 uses the checkpoint's `num_passes` (4). 1 is the stock forward.
+  std::uint32_t loop_passes = 0;
 };
 
 class Session;

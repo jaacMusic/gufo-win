@@ -754,6 +754,39 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
 
+/// Loop-adapter helpers (loop_adapter.hpp). All graph-safe elementwise ops.
+/// Entry norm into the packed GEMM input [t][2*hc]: cat[t][0:hc] =
+/// GroupedNorm(m_prev) rescaled by the anchor's per-stream RMS,
+/// cat[t][hc:2hc] = GroupedNorm(anchor).
+void LoopEntryNorm(const float* m_prev, const float* norm_s,
+                   const float* anchor, const float* norm_a, float* cat,
+                   std::uint32_t n, std::uint32_t hc_dim, std::uint32_t streams,
+                   float eps, hipStream_t stream);
+/// y[t][r] *= gate[r] * (alpha / rank) for loop pass `pass`; null gates use
+/// the static scale (coda pairs).
+void LoopRankGate(float* y, const float* gates, std::uint32_t pass,
+                  std::uint32_t n, hipStream_t stream);
+/// dst[t][i] += src[t][i] over n rows of `rows` floats; `dst_row_stride`
+/// may exceed `rows` (projections stacked in one buffer).
+void LoopAddInto(float* dst, const float* src, std::uint32_t n,
+                 std::uint32_t rows, std::uint32_t dst_row_stride,
+                 hipStream_t stream);
+/// Loop entry: out = anchor + gs * (ns - anchor) + gm * delta with the
+/// rms-rescaled ns from LoopEntryNorm; gs/gm indexed [(pass - 1) * hc_dim + i].
+void LoopEntryOut(const float* anchor, const float* ns, const float* delta,
+                  const float* gs, const float* gm, float* out, std::uint32_t n,
+                  std::uint32_t hc_dim, std::uint32_t pass, hipStream_t stream);
+/// Loop mixer: out = x * (1 + dk) + g * delta, g/dk indexed
+/// [(pass - 1) * kCoreSteps * hc_dim + step * hc_dim + i]. In-place safe.
+void LoopMixerOut(const float* x, const float* delta, const float* g,
+                  const float* dk, float* out, std::uint32_t n,
+                  std::uint32_t step, std::uint32_t hc_dim,
+                  std::uint32_t core_steps, std::uint32_t pass,
+                  hipStream_t stream);
+/// Copies n rows of hc_dim floats (anchor / m_prev snapshots).
+void LoopCopyRows(const float* src, float* dst, std::uint32_t n,
+                  std::uint32_t hc_dim, hipStream_t stream);
+
 }  // namespace gufo::models::qwen38_flash_next::rocm
 
 #endif  // GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_KERNELS_HPP_

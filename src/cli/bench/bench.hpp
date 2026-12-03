@@ -31,6 +31,9 @@ struct BenchOptions {
   std::string dspark_model_path;
   std::uint32_t draft_tokens{7};
   std::uint32_t min_draft_tokens{1};
+  // Looped recurrent-depth adapter overlay (Looped-Qwen3.8-Flash-Next).
+  std::string loop_adapter_path;
+  std::uint32_t loop_passes{0};
   sampling::SamplingConfig sampling{.seed = 0};
   bool verbose{false};
 };
