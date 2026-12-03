@@ -1534,15 +1534,6 @@ int RunServe(std::span<const char* const> args) {
         static_cast<std::uint32_t>(draft_tokens);
     speculative_config.min_draft_tokens =
         static_cast<std::uint32_t>(min_draft_tokens);
-    // The loop adapter's extra passes keep per-pass recurrent state that the
-    // speculative rollback rows do not cover, so MTP would rewind only pass 0.
-    if (speculative_config.backend == server::TextSpeculativeBackend::kMtp &&
-        !loop_adapter_path.empty() && loop_passes != 1) {
-      std::cerr << "Warning: MTP speculative decoding is off with the loop "
-                   "adapter (per-pass state has no rollback rows)\n";
-      speculative_config.backend = server::TextSpeculativeBackend::kDisabled;
-      speculative_config.draft_model_path.clear();
-    }
     if (model.empty()) {
       std::cerr << "Error: --model <PATH> is required\n";
       return 2;

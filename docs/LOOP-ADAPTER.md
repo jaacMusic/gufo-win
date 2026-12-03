@@ -35,10 +35,9 @@ shape/version mismatch abort `Model::Load` with an error.
   share the stock state.
 - Loop mode forces the F32 GEMM routes on looped layers (fused F16/Q8
   projection and output epilogues are bypassed) and skips PLE injection for
-  passes after the first. Prefix-cache snapshots include the per-pass state.
-  MTP speculative decoding is off with the adapter: the extra passes have no
-  rollback rows, so a rejected draft would rewind only pass 0. The draft path
-  is otherwise unchanged and reads the final post-loop residual.
+  passes after the first. Prefix-cache snapshots and speculative rollback rows
+  include the per-pass state, so MTP works with the adapter. The draft path is
+  unchanged and reads the final post-loop residual.
 
 Out of scope by design: the checkpoint's LoopCD branch (shipped `omega = 0`,
 identity) and the `dflash_bridges` tensors (not consumed).

@@ -998,7 +998,6 @@ private:
   /// Null layer = no overlay work; set by ForwardBody per layer.
   mutable const DeviceLoopLayer* loop_layer_{nullptr};
   mutable std::uint32_t loop_pass_{0};
-  mutable bool loop_final_{true};
   /// Layer hook (SetLayerHook): the callback, its layer boundaries, and the
   /// device buffer used to park shared scratch rows around a yield.
   mutable std::function<void()> hook_;

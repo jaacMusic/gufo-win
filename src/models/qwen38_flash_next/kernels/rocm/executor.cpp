@@ -347,6 +347,12 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
       layer.conv_snapshots.rows[row] = nullptr;
       layer.state_snapshots.rows[row] = nullptr;
     }
+    for (auto& pass : loop_linear_) {
+      for (auto& layer : pass) {
+        layer.conv_snapshots.rows[row] = nullptr;
+        layer.state_snapshots.rows[row] = nullptr;
+      }
+    }
     ple_snapshots_.rows[row] = nullptr;
   }
   rollback_allocations_.resize(depth);
@@ -1246,6 +1252,19 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const std::size_t linear =
       c.num_layers - c.num_layers / c.full_attention_interval;
+  // A rejected draft rewinds every loop pass, so passes past the first keep
+  // their own rollback rows.
+  const std::uint32_t extra =
+      model_->loop() != nullptr && model_->loop()->passes > 1
+          ? model_->loop()->passes - 1
+          : 0;
+  std::size_t core_linear = 0;
+  for (std::uint32_t il = LoopAdapter::kCoreSteps;
+       il < 2 * LoopAdapter::kCoreSteps; ++il) {
+    if (c.IsLinearLayer(il))
+      ++core_linear;
+  }
+  const std::size_t loop_linear = std::size_t{extra} * core_linear;
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
@@ -1253,7 +1272,8 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
   for (auto row = session.rollback_depth_; row < depth; ++row) {
     const auto state = GdnRollbackRowFloats(row, c.ssm_num_k_heads,
                                             c.ssm_num_v_heads, c.ssm_head_dim);
-    const auto bytes = (linear * (conv + state) + ple) * sizeof(float);
+    const auto bytes =
+        ((linear + loop_linear) * (conv + state) + ple) * sizeof(float);
     float* allocation = nullptr;
     if (!Check(hipMalloc(&allocation, bytes), "rollback allocation", error_msg))
       return false;
@@ -1267,6 +1287,18 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       next += conv;
       session.linear_[il].state_snapshots.rows[row] = next;
       next += state;
+    }
+    for (std::uint32_t p = 0; p < extra; ++p) {
+      for (std::uint32_t il = LoopAdapter::kCoreSteps;
+           il < 2 * LoopAdapter::kCoreSteps; ++il) {
+        if (!c.IsLinearLayer(il))
+          continue;
+        auto& l = session.loop_linear_[p][il];
+        l.conv_snapshots.rows[row] = next;
+        next += conv;
+        l.state_snapshots.rows[row] = next;
+        next += state;
+      }
     }
     if (ple != 0) {
       session.ple_snapshots_.rows[row] = next;
@@ -1491,6 +1523,7 @@ std::size_t Executor::SessionBytes(
   const std::size_t hidden_rows =
       std::size_t{std::max(options_.max_speculative, max_copy_rows())} + 1;
   std::size_t loop = 0;
+  std::size_t loop_rollback = 0;
   if (const DeviceLoop* adapter = model_->loop();
       adapter != nullptr && adapter->passes > 1) {
     std::size_t core_linear = 0;
@@ -1503,14 +1536,18 @@ std::size_t Executor::SessionBytes(
         ++core_attention;
       }
     }
-    loop = std::size_t{adapter->passes - 1} *
-           (core_linear * (conv + state) * sizeof(float) +
-            core_attention * (kv + index));
+    const std::size_t extra = std::size_t{adapter->passes - 1};
+    loop = extra * (core_linear * (conv + state) * sizeof(float) +
+                    core_attention * (kv + index));
+    loop_rollback =
+        extra * core_linear *
+        (conv * rollback_depth + rollback_state) * sizeof(float);
   }
   return ((linear * conv + ple) * (rollback_depth + 1) +
           linear * (state + rollback_state)) *
              sizeof(float) +
-         attention * (kv + index) + loop + sizeof(Session::Control) +
+         attention * (kv + index) + loop + loop_rollback +
+         sizeof(Session::Control) +
          (mode == core::SessionMode::kSpeculative
               ? kv + index + hidden_rows * c.HcDim() * sizeof(float) +
                     (model_->draft_output().empty()
@@ -2848,12 +2885,10 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
       s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
       tiled && !half_output ? s_.x_q8t : nullptr,
-      // shortcut: extra loop passes have no rollback rows, so speculative
-      // rollback restores only pass 0's recurrence; upgrade if MTP+loop ships.
-      (speculative && loop_final_ && loop_pass_ == 0) ? s.state_snapshots
-                                                      : RollbackRows{},
-      (speculative && loop_final_ && loop_pass_ == 0) ? s.conv_snapshots
-                                                      : RollbackRows{},
+      // Every pass snapshots its own recurrence: a rejected draft rewinds
+      // all of them.
+      speculative ? s.state_snapshots : RollbackRows{},
+      speculative ? s.conv_snapshots : RollbackRows{},
       n_tokens, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
       c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
       c.rms_eps, stream_, out_half, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
@@ -4186,7 +4221,6 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   const bool looping = loop != nullptr;
   loop_layer_ = nullptr;
   loop_pass_ = 0;
-  loop_final_ = true;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
   const auto run_layer = [&](std::uint32_t il) -> bool {
     if (Tl().Layers()) {
@@ -4349,7 +4383,6 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     LoopCopyRows(s_.res, s_.loop_m_prev, n, loop->hc_dim, stream_);
     for (std::uint32_t p = 1; p < loop->passes; ++p) {
       loop_pass_ = p;
-      loop_final_ = p + 1 == loop->passes;
       loop_layer_ = nullptr;
       // Entry: res = anchor + gs * (GroupedNorm(m_prev) rescaled to the
       // anchor's per-stream RMS - anchor) + gm * (cat @ a^T @ b^T).
@@ -4586,6 +4619,22 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
             !CopyFloats(conv_rows.rows[wide_slot], l.conv_state, conv_elems,
                         stream_, "conv rollback", error_msg)) {
           return false;
+        }
+      }
+      // Extra loop passes snapshot their own recurrence; rewind them to the
+      // same kept prefix.
+      for (auto& pass : session.loop_linear_) {
+        for (auto& l : pass) {
+          if (l.state == nullptr) {
+            continue;
+          }
+          RestoreGdnState(l.state, l.state_snapshots, local,
+                          c.ssm_num_k_heads, c.ssm_num_v_heads, stream_);
+          if (!Check(hipGetLastError(), "state rollback", error_msg) ||
+              !CopyFloats(l.conv_snapshots.rows[wide_slot], l.conv_state,
+                          conv_elems, stream_, "conv rollback", error_msg)) {
+            return false;
+          }
         }
       }
       if (session.ple_history_ == nullptr) {
@@ -5409,7 +5458,6 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   // and GDN hooks treat it as a pass-0, unlooped layer.
   loop_layer_ = nullptr;
   loop_pass_ = 0;
-  loop_final_ = true;
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;
