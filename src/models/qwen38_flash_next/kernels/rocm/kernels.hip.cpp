@@ -9002,8 +9002,10 @@ __global__ void LoopRankGateKernel(float* y, const float* gates,
   if (i >= std::size_t{n} * rank) {
     return;
   }
-  const float gate =
-      gates == nullptr ? 1.0F : gates[(pass - 1) * rank + i % rank];
+  // Static coda pairs carry no gates and are applied on pass 0.
+  const float gate = gates == nullptr || pass == 0
+                         ? 1.0F
+                         : gates[(pass - 1) * rank + i % rank];
   y[i] *= gate * 2.0F;  // lora_alpha / lora_rank
 }
 

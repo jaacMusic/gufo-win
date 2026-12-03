@@ -133,15 +133,19 @@ handle the extra states. The serve gate that disabled MTP was removed and
 ## Known limits
 
 - `ForwardBatch` / `ForwardBatchImpl` still runs stock layers and does not
-  execute the loop core. Single-session `Forward` (decode, prefill, MTP verify)
-  does. Concurrent looped sessions would silently run unlooped.
+  execute the loop core; it now rejects a looped model instead of silently
+  running unlooped. Single-session `Forward` (decode, prefill, MTP verify)
+  does. Concurrent looped sessions fail with "batched decode does not support
+  the loop adapter".
 - `ForwardWide` is declared but unused; it also has no loop path.
 - No GPU snapshot round-trip or rollback test exists for the loop. Validation
   is the CPU loop-adapter test, the build, and code review.
 - `reference.cpp` shares state across passes, so a device-vs-reference loop
   test would not catch a state-isolation regression until it is updated.
 - `t_max` is ignored. For T >= 4, Strata clamps `p_idx`/`rem_idx` to
-  `[0, min(n_slots-1, t_max-2)]`; gufo does not. T=2 and T=3 are unaffected.
+  `[0, min(n_slots-1, t_max-2)]`; gufo does not, so the loader rejects a pass
+  count above a declared numeric `t_max`. The checkpoint's `t_max` is null, so
+  the clamp never applies; T=2 and T=3 are unaffected.
 - DFlash2 is not supported for `qwen4exp`: gufo's Flash-Next serve accepts only
   MTP, there is no DFlash2 draft artifact for this checkpoint, and DFlash2 is
   still speculative decoding, so it needs the same per-pass rollback.

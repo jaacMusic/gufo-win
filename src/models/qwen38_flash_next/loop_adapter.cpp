@@ -359,6 +359,14 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
     *error = "loop pass count out of range";
     return std::nullopt;
   }
+  // Strata clamps p_idx/rem_idx to [0, min(slots - 1, t_max - 2)]; without the
+  // clamp a pass above t_max reads a different gate slot than the reference.
+  if (const json::Value* t_max = loop->find("t_max");
+      t_max != nullptr && t_max->is_number() &&
+      passes > static_cast<std::uint32_t>(t_max->as_size())) {
+    *error = "loop pass count exceeds the checkpoint's t_max";
+    return std::nullopt;
+  }
   if (!RequireNumber(*loop, "core_start", 16, "loop config", error) ||
       !RequireNumber(*loop, "core_end", 32, "loop config", error) ||
       !RequireNumber(*loop, "lora_rank", kLoraRank, "loop config", error) ||

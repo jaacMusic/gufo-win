@@ -371,6 +371,9 @@ void CheckRejections() {
   load(root / "rank", 0, SidecarJson("\"lora_rank\": 16", "\"lora_rank\": 32"));
   load(root / "passes", 9, SidecarJson());
   load(root / "zero", 0, SidecarJson("\"num_passes\": 4", "\"num_passes\": 0"));
+  // num_passes 4 above a declared t_max of 2 needs Strata's gate clamp.
+  load(root / "t_max", 0,
+       SidecarJson("\"max_passes\": 8", "\"max_passes\": 8, \"t_max\": 2"));
 
   // Missing tensor: a checkpoint without one LoRA pair must fail.
   auto missing = tensors;

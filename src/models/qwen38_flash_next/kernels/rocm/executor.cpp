@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -392,7 +393,8 @@ void Session::Reset() {
   // Extra loop passes start each sequence from a zero recurrence, like pass 0.
   for (auto& pass : loop_linear_) {
     for (auto& l : pass) {
-      if (l.state == nullptr) continue;
+      if (l.state == nullptr)
+        continue;
       (void)hipMemset(l.conv_state, 0,
                       static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
                           c.SsmConvChannels() * sizeof(float));
@@ -1042,8 +1044,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     const std::uint32_t extra = loop->passes - 1;
     s->loop_linear_.resize(extra);
     s->loop_attention_.resize(extra);
-    for (auto& pass : s->loop_linear_) pass.resize(c.num_layers);
-    for (auto& pass : s->loop_attention_) pass.resize(c.num_layers);
+    for (auto& pass : s->loop_linear_)
+      pass.resize(c.num_layers);
+    for (auto& pass : s->loop_attention_)
+      pass.resize(c.num_layers);
     for (std::uint32_t p = 0; p < extra; ++p) {
       for (std::uint32_t il = LoopAdapter::kCoreSteps;
            il < 2 * LoopAdapter::kCoreSteps; ++il) {
@@ -1539,9 +1543,8 @@ std::size_t Executor::SessionBytes(
     const std::size_t extra = std::size_t{adapter->passes - 1};
     loop = extra * (core_linear * (conv + state) * sizeof(float) +
                     core_attention * (kv + index));
-    loop_rollback =
-        extra * core_linear *
-        (conv * rollback_depth + rollback_state) * sizeof(float);
+    loop_rollback = extra * core_linear *
+                    (conv * rollback_depth + rollback_state) * sizeof(float);
   }
   return ((linear * conv + ple) * (rollback_depth + 1) +
           linear * (state + rollback_state)) *
@@ -2880,19 +2883,19 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       project_output && !tiled && !MatrixRows(n_tokens) &&
       c.ssm_head_dim == 128 && l.ssm_out.type == GgmlType::kQ8_0 &&
       l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim) && ll == nullptr;
-  GatedDeltaNet(
-      qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
-      l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
-      s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-      tiled && !half_output ? s_.x_q8t : nullptr,
-      // Every pass snapshots its own recurrence: a rejected draft rewinds
-      // all of them.
-      speculative ? s.state_snapshots : RollbackRows{},
-      speculative ? s.conv_snapshots : RollbackRows{},
-      n_tokens, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
-      c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
-      c.rms_eps, stream_, out_half, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
-      s.chain, ll == nullptr ? chain_words : nullptr);
+  GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
+                l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
+                s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
+                tiled && !half_output ? s_.x_q8t : nullptr,
+                // Every pass snapshots its own recurrence: a rejected draft
+                // rewinds all of them.
+                speculative ? s.state_snapshots : RollbackRows{},
+                speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
+                c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
+                c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative,
+                convolved, c.rms_eps, stream_, out_half,
+                out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready, s.chain,
+                ll == nullptr ? chain_words : nullptr);
   MarkPhase(Timeline::kPhGdnScan, n_tokens);
   if (project_output) {
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
@@ -3062,10 +3065,10 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
          pos, c.rope_theta, stream_, s.rope);
     // Each pass pools its own block keys from its own raw-key ring.
-    PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
-                      first_block, pos, n_tokens, pool_grid, c.compress_ratio,
-                      c.indexer_head_dim, c.rotary_dim, c.rope_theta,
-                      c.rms_eps, index_capacity, stream_, s.rope);
+    PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k, first_block,
+                      pos, n_tokens, pool_grid, c.compress_ratio,
+                      c.indexer_head_dim, c.rotary_dim, c.rope_theta, c.rms_eps,
+                      index_capacity, stream_, s.rope);
     // Align score rows to full cache lines. The selector still considers
     // only complete causal blocks, so padding cannot change the ranking.
     // Wide prefill is never captured: compact score rows to the populated
@@ -4263,8 +4266,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       attn->rope = session.attention_[il].rope;
     }
     if (l.linear) {
-      if (!LinearAttention(l, *lin, s_.mixed, s_.block_out, n,
-                           speculative, error_msg, false, true,
+      if (!LinearAttention(l, *lin, s_.mixed, s_.block_out, n, speculative,
+                           error_msg, false, true,
                            &session.control_->gdn_chain_rows
 #ifdef GUFO_NPU
                            ,
@@ -4370,6 +4373,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       }
     }
   } else {
+    // The loop driver runs the whole body; Forward passes a single range.
+    assert(first_layer == 0 && end_layer == c.num_layers);
     // Prelude (0..15) and the core's first pass run with the stock weights;
     // the anchor snapshot is taken when the core begins.
     for (std::uint32_t il = 0; il < 2 * LoopAdapter::kCoreSteps; ++il) {
@@ -4628,8 +4633,8 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
           if (l.state == nullptr) {
             continue;
           }
-          RestoreGdnState(l.state, l.state_snapshots, local,
-                          c.ssm_num_k_heads, c.ssm_num_v_heads, stream_);
+          RestoreGdnState(l.state, l.state_snapshots, local, c.ssm_num_k_heads,
+                          c.ssm_num_v_heads, stream_);
           if (!Check(hipGetLastError(), "state rollback", error_msg) ||
               !CopyFloats(l.conv_snapshots.rows[wide_slot], l.conv_state,
                           conv_elems, stream_, "conv rollback", error_msg)) {
@@ -4857,7 +4862,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   for (std::uint32_t p = 0; p + 1 < h.loop_passes; ++p) {
     for (std::uint32_t il = LoopAdapter::kCoreSteps;
          il < 2 * LoopAdapter::kCoreSteps && il < h.num_layers; ++il) {
-      if (((il + 1) % h.full_attention_interval) != 0) continue;
+      if (((il + 1) % h.full_attention_interval) != 0)
+        continue;
       const auto* at = session != nullptr && p < session->loop_attention_.size()
                            ? &session->loop_attention_[p][il]
                            : nullptr;
@@ -4873,7 +4879,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
           return 0;
       } else {
         const auto first = index_begin & (session->index_capacity_ - 1);
-        const auto tail = std::min(index_rows, session->index_capacity_ - first);
+        const auto tail =
+            std::min(index_rows, session->index_capacity_ - first);
         if (!region(at->index_k + std::size_t{first} * h.indexer_head_dim,
                     tail * index_row_bytes, "pass indexer tail", false) ||
             !region(at->index_k, (index_rows - tail) * index_row_bytes,
@@ -4927,9 +4934,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
-  SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
-                         model_->loop() != nullptr ? model_->loop()->passes : 1);
+  SnapshotHeader h = MakeSnapshotHeader(
+      config(), session.mtp_enabled_, session,
+      model_->loop() != nullptr ? model_->loop()->passes : 1);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -4961,9 +4968,9 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     AssignError(error_msg, "kept trunk rows exceed the position or batch");
     return false;
   }
-  SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
-                         model_->loop() != nullptr ? model_->loop()->passes : 1);
+  SnapshotHeader h = MakeSnapshotHeader(
+      config(), session.mtp_enabled_, session,
+      model_->loop() != nullptr ? model_->loop()->passes : 1);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -5066,9 +5073,9 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
-  const SnapshotHeader mine =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session,
-                         model_->loop() != nullptr ? model_->loop()->passes : 1);
+  const SnapshotHeader mine = MakeSnapshotHeader(
+      config(), session.mtp_enabled_, session,
+      model_->loop() != nullptr ? model_->loop()->passes : 1);
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;

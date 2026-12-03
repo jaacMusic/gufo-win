@@ -837,6 +837,11 @@ bool Executor::ForwardWide(Session& session,
 
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
+  // The looped core exists only in the single-session Forward path; a batched
+  // pass would silently run the stock trunk instead.
+  if (model_->loop() != nullptr) {
+    return Fail(error, "batched decode does not support the loop adapter");
+  }
   DropReadyQ8();
   if (!UsePrimaryStream(error)) {
     return false;
