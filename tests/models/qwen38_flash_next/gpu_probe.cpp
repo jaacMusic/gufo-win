@@ -3,6 +3,7 @@
 //
 // gpu_probe --model FIRST_SHARD.gguf --prompt TEXT [--reference]
 //           [--batch T] [--context N] [--dump logits.bin]
+//           [--loop-adapter ckpt_final.safetensors [--loop-passes N]]
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
@@ -78,6 +79,8 @@ int main(int argc, char** argv) {
   std::string prompt = "The capital of France is";
   std::string dump_path;
   std::string mtp_path;
+  std::string loop_path;
+  std::uint32_t loop_passes = 0;
   bool mtp_audit = false;
   bool reference = false;
   bool cost_audit = false;
@@ -134,6 +137,16 @@ int main(int argc, char** argv) {
       }
     } else if (arg == "--dump") {
       dump_path = next();
+    } else if (arg == "--loop-adapter") {
+      loop_path = next();
+    } else if (arg == "--loop-passes") {
+      const auto value = next();
+      const auto [end, ec] = std::from_chars(
+          value.data(), value.data() + value.size(), loop_passes);
+      if (ec != std::errc{} || end != value.data() + value.size()) {
+        std::fprintf(stderr, "--loop-passes requires an integer\n");
+        return 2;
+      }
     } else {
       std::fprintf(stderr, "unknown argument %s\n", arg.c_str());
       return 2;
@@ -173,6 +186,15 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto& c = weights->config;
+  std::optional<q::LoopAdapter> loop;
+  if (!loop_path.empty()) {
+    loop = q::LoopAdapter::Load(c, loop_path, loop_passes, &error);
+    if (!loop) {
+      std::fprintf(stderr, "loop adapter failed: %s\n", error.c_str());
+      return 1;
+    }
+    std::printf("loop adapter: %u passes\n", loop->Passes());
+  }
   if (cost_depth &&
       (c.context_length < 96 || *cost_depth > c.context_length - 96)) {
     std::fprintf(stderr, "--depth leaves no room for the cost-audit suffix\n");
@@ -203,7 +225,7 @@ int main(int argc, char** argv) {
   }
   auto device = q::rocm::DeviceModel::Upload(
       *weights, *reader, mtp_weights ? &*mtp_weights : nullptr,
-      mtp_reader.get(), &error);
+      mtp_reader.get(), loop ? &*loop : nullptr, &error);
   if (!device) {
     std::fprintf(stderr, "upload failed: %s\n", error.c_str());
     return 1;
@@ -308,8 +330,9 @@ int main(int argc, char** argv) {
   }
 
   if (reference) {
-    q::ReferenceModel ref(*weights, ngram.get(),
-                          static_cast<std::uint32_t>(tokens.size()));
+    q::ReferenceModel ref(
+        *weights, ngram.get(), static_cast<std::uint32_t>(tokens.size()),
+        q::ReferenceModel::Storage::kFloat32, loop ? &*loop : nullptr);
     std::vector<float> ref_logits(c.vocab_size);
     const std::size_t first = tokens.size() - logit_rows;
     for (std::size_t i = 0; i < tokens.size(); ++i) {

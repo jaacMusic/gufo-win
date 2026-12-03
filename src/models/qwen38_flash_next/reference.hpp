@@ -106,6 +106,9 @@ private:
   std::uint32_t position_{0};
   std::vector<LinearState> linear_;
   std::vector<AttentionState> attention_;
+  /// Passes 1..T-1 keep their own recurrence and cache, like the executor.
+  std::vector<std::vector<LinearState>> loop_linear_;
+  std::vector<std::vector<AttentionState>> loop_attention_;
   AttentionState mtp_attention_;
   std::vector<float> mtp_hidden_;
   std::uint32_t mtp_position_{0};

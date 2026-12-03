@@ -23,6 +23,14 @@ ReferenceModel::ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
       loop_(loop) {
   linear_.resize(c_.num_layers);
   attention_.resize(c_.num_layers);
+  if (loop_ != nullptr && loop_->Active()) {
+    loop_linear_.resize(loop_->Passes() - 1);
+    loop_attention_.resize(loop_->Passes() - 1);
+    for (auto& pass : loop_linear_)
+      pass.resize(c_.num_layers);
+    for (auto& pass : loop_attention_)
+      pass.resize(c_.num_layers);
+  }
   Reset();
 }
 
@@ -74,22 +82,29 @@ void ReferenceModel::Reset() {
   mtp_position_ = 0;
   mtp_attention_ = {};
   mtp_hidden_.clear();
-  for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
+  const auto reset_layer = [&](std::uint32_t il, LinearState& lin,
+                               AttentionState& att) {
     if (c_.IsLinearLayer(il)) {
-      auto& s = linear_[il];
-      s.conv.assign(static_cast<std::size_t>(c_.ssm_conv_kernel - 1) *
-                        c_.SsmConvChannels(),
-                    0.0F);
-      s.state.assign(static_cast<std::size_t>(c_.ssm_num_v_heads) *
-                         c_.ssm_head_dim * c_.ssm_head_dim,
-                     0.0F);
+      lin.conv.assign(static_cast<std::size_t>(c_.ssm_conv_kernel - 1) *
+                          c_.SsmConvChannels(),
+                      0.0F);
+      lin.state.assign(static_cast<std::size_t>(c_.ssm_num_v_heads) *
+                           c_.ssm_head_dim * c_.ssm_head_dim,
+                       0.0F);
     } else {
-      auto& s = attention_[il];
-      s.k.clear();
-      s.v.clear();
-      s.index_k.clear();
-      s.block_k.clear();
-      s.blocks = 0;
+      att.k.clear();
+      att.v.clear();
+      att.index_k.clear();
+      att.block_k.clear();
+      att.blocks = 0;
+    }
+  };
+  for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
+    reset_layer(il, linear_[il], attention_[il]);
+  }
+  for (std::size_t p = 0; p < loop_linear_.size(); ++p) {
+    for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
+      reset_layer(il, loop_linear_[p][il], loop_attention_[p][il]);
     }
   }
   ngram_history_.Reset();
@@ -642,10 +657,11 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
     }
     HcMix(l.hc_attn, res, mixed, inject);
     if (l.linear) {
-      LinearAttention(l, linear_[il], mixed, block_out, loras, pass);
+      LinearAttention(l, pass == 0 ? linear_[il] : loop_linear_[pass - 1][il],
+                      mixed, block_out, loras, pass);
     } else {
-      Attention(l, attention_[il], mixed, position_, block_out, nullptr, loras,
-                pass);
+      Attention(l, pass == 0 ? attention_[il] : loop_attention_[pass - 1][il],
+                mixed, position_, block_out, nullptr, loras, pass);
     }
     HcCombine(res, block_out, inject);
 

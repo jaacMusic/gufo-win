@@ -138,10 +138,10 @@ handle the extra states. The serve gate that disabled MTP was removed and
   does. Concurrent looped sessions fail with "batched decode does not support
   the loop adapter".
 - `ForwardWide` is declared but unused; it also has no loop path.
-- No GPU snapshot round-trip or rollback test exists for the loop. Validation
-  is the CPU loop-adapter test, the build, and code review.
-- `reference.cpp` shares state across passes, so a device-vs-reference loop
-  test would not catch a state-isolation regression until it is updated.
+- No GPU snapshot round-trip or rollback test exists for the loop. Prefill
+  quality is covered by `qwen38_flash_next_gpu_probe --reference
+  --loop-adapter <ckpt_final.safetensors> [--loop-passes N]`, which compares
+  device logits against the F32 reference.
 - `t_max` is ignored. For T >= 4, Strata clamps `p_idx`/`rem_idx` to
   `[0, min(n_slots-1, t_max-2)]`; gufo does not, so the loader rejects a pass
   count above a declared numeric `t_max`. The checkpoint's `t_max` is null, so
@@ -166,4 +166,13 @@ handle the extra states. The serve gate that disabled MTP was removed and
 cmake --build build/release --target gufo --parallel 4
 cmake --build build/gpu-test --target qwen38_flash_next_loop_adapter_test --parallel 4
 build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_loop_adapter_test.exe
+cmake --build build/gpu-test --target qwen38_flash_next_gpu_probe --parallel 4
+build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe.exe \
+  --model <trunk.gguf> --prompt "The capital of France is" --reference \
+  --loop-adapter <ckpt_final.safetensors> --loop-passes 2
 ```
+
+On UD-Q4_K_XL with the 5-token prompt, T=1/2/4 all agree with the F32
+reference on the argmax at every position, KL 0.009..0.064 and max|d| <= 1.51
+logits (the T=1 stock run is the quantization noise floor). T=2 logits differ
+from T=1 (mean 0.24, max 2.9), so the loop path is live.
