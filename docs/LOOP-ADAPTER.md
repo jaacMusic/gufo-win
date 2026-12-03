@@ -15,9 +15,11 @@ gufo bench    -m <trunk.gguf>      --loop-adapter <ckpt_final.safetensors> [--lo
 ```
 
 `ckpt_final.safetensors` (268 MB, FP32) plus its `ckpt_final.json` sidecar
-come from the checkpoint repo. `--loop-passes 0` (default) uses the
-checkpoint's `num_passes` (4). Pass counts above the checkpoint's cap or any
-shape/version mismatch abort `Model::Load` with an error.
+come from the checkpoint repo. `--loop-passes 0` (default) runs 2 passes, the
+checkpoint's verified T=2 (`VLLM_LOOPED_NUM_PASSES=2`); `--loop-passes 4`
+reproduces the checkpoint's trained `num_passes`. Pass counts above the
+checkpoint's cap or any shape/version mismatch abort `Model::Load` with an
+error.
 
 ## Semantics
 

@@ -6,8 +6,8 @@ against the checkpoint and the upstream reference implementations.
 - Checkpoint: `alesha-pro/Looped-Qwen3.8-Flash-Next`
   (`ckpt_final.safetensors` + `ckpt_final.json`).
 - Adapter SHA-256: `021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602`.
-- Runtime target: `--loop-passes 2` (T=2: pass 0 plus one extra pass, 64
-  effective layers).
+- Runtime default: `--loop-passes 2` (T=2: pass 0 plus one extra pass, 64
+  effective layers); `--loop-passes 0` selects it.
 - Upstream references: Strata `feat/looped-qwen4exp`
   (`engine/src/kernels/cuda/loop_adapter.cu`,
   `engine/include/strata/kernels/loop_adapter.hpp`) and

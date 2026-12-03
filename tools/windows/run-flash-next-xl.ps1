@@ -61,7 +61,7 @@ param(
   [string]$MtpModel = "",
   # Looped recurrent-depth overlay (gufo --loop-adapter: ckpt_final.safetensors
   # from the Looped-Qwen3.8-Flash-Next repo, ~268 MB) + reruns through the
-  # recurrent core (gufo --loop-passes; 0 = the checkpoint's num_passes).
+  # recurrent core (gufo --loop-passes; 0 = 2 passes).
   # Empty path = stock forward, overlay never loaded.
   [string]$LoopAdapter = "",
   [ValidateRange(0, 8)] [int]$LoopPasses = 0,

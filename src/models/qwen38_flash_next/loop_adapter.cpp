@@ -352,7 +352,9 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
     return std::nullopt;
   }
   if (passes == 0) {
-    passes = static_cast<std::uint32_t>(num_passes->as_size());
+    // HF README / VLLM_LOOPED_NUM_PASSES: T=2 is the verified default.
+    const auto trained = static_cast<std::uint32_t>(num_passes->as_size());
+    passes = trained < 2 ? trained : 2;
   }
   if (passes < 1 || passes > kMaxPasses ||
       passes > static_cast<std::uint32_t>(max_passes->as_size())) {

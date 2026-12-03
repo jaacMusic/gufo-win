@@ -246,10 +246,14 @@ void CheckLoadAndFold() {
   const auto file = WriteCheckpoint(dir, tensors, SidecarJson());
 
   std::string error;
-  const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 0, &error);
+  const auto by_default = qfn::LoopAdapter::Load(c, file.string(), 0, &error);
+  Require(by_default.has_value(), error.c_str());
+  Require(by_default->Passes() == 2, "default pass count not 2");
+  Require(by_default->Active(), "default passes reported inactive");
+
+  const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 4, &error);
   Require(adapter.has_value(), error.c_str());
-  Require(adapter->Passes() == 4, "num_passes default not applied");
-  Require(adapter->Active(), "T=4 reported inactive");
+  Require(adapter->Passes() == 4, "explicit pass count not applied");
   const std::size_t d = c.HcDim();
   const std::size_t passes = 4;
   Require(adapter->entry_gs.size() == (passes - 1) * d, "entry_gs size");
@@ -371,8 +375,8 @@ void CheckRejections() {
   load(root / "rank", 0, SidecarJson("\"lora_rank\": 16", "\"lora_rank\": 32"));
   load(root / "passes", 9, SidecarJson());
   load(root / "zero", 0, SidecarJson("\"num_passes\": 4", "\"num_passes\": 0"));
-  // num_passes 4 above a declared t_max of 2 needs Strata's gate clamp.
-  load(root / "t_max", 0,
+  // Explicit 4 passes above a declared t_max of 2 needs Strata's gate clamp.
+  load(root / "t_max", 4,
        SidecarJson("\"max_passes\": 8", "\"max_passes\": 8, \"t_max\": 2"));
 
   // Missing tensor: a checkpoint without one LoRA pair must fail.

@@ -170,8 +170,7 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
                    "Speculative", &opt.loop_adapter_path);
   parser.AddCustomOption(
       "", "--loop-passes", "N",
-      "Loops through the recurrent core (0 = checkpoint num_passes)",
-      "Speculative",
+      "Loops through the recurrent core (0 = 2 passes)", "Speculative",
       [&opt](std::string_view, std::string_view value,
              std::string* error) -> bool {
         std::uint32_t count = 0;

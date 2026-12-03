@@ -225,8 +225,7 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
                    "(ckpt_final.safetensors)",
                    "Speculative", &opt.loop_adapter_path);
   parser.AddOption("", "--loop-passes", "N",
-                   "Loops through the recurrent core (0 = checkpoint "
-                   "num_passes)",
+                   "Loops through the recurrent core (0 = 2 passes)",
                    "Speculative", &opt.loop_passes);
   parser.AddCustomOption(
       "", "--draft-tokens", "N",

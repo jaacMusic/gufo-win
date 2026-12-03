@@ -863,8 +863,7 @@ void PrintServeHelp(std::string_view program_name,
                      "(ckpt_final.safetensors)",
                      "Speculative", &loop_adapter_path);
     parser.AddOption("", "--loop-passes", "N",
-                     "Loops through the recurrent core (0 = checkpoint "
-                     "num_passes)",
+                     "Loops through the recurrent core (0 = 2 passes)",
                      "Speculative", &loop_passes);
     // Deprecated: prompts beside decoders are split by layers now; kept
     // accepted (and ignored) so existing serve command lines keep working.
@@ -1388,10 +1387,9 @@ int RunServe(std::span<const char* const> args) {
                          "Qwen3.8-Flash-Next: looped recurrent-depth overlay "
                          "(ckpt_final.safetensors)",
                          "Speculative", &loop_adapter_path);
-    llm_parser.AddOption(
-        "", "--loop-passes", "N",
-        "Loops through the recurrent core (0 = checkpoint num_passes)",
-        "Speculative", &loop_passes);
+    llm_parser.AddOption("", "--loop-passes", "N",
+                         "Loops through the recurrent core (0 = 2 passes)",
+                         "Speculative", &loop_passes);
     // Deprecated: prompts beside decoders are split by layers now; kept
     // accepted (and ignored) so existing serve command lines keep working.
     llm_parser.AddCustomOption(
