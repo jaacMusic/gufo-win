@@ -59,6 +59,12 @@ param(
   [string]$ModelFile = "",
   [string]$MmprojFile = "",
   [string]$MtpModel = "",
+  # Looped recurrent-depth overlay (gufo --loop-adapter: ckpt_final.safetensors
+  # from the Looped-Qwen3.8-Flash-Next repo, ~268 MB) + reruns through the
+  # recurrent core (gufo --loop-passes; 0 = the checkpoint's num_passes).
+  # Empty path = stock forward, overlay never loaded.
+  [string]$LoopAdapter = "",
+  [ValidateRange(0, 8)] [int]$LoopPasses = 0,
   # Text-only: skip the --mmproj sidecar entirely (image requests are rejected).
   [switch]$NoVision,
   # gufo rejects requests whose model string != --served-model-name; default matches
@@ -170,6 +176,11 @@ if ($Mode -eq "serve") {
   if ($MaxPendingPerClient) { $arguments += @("--max-pending-per-client", "$MaxPendingPerClient") }
   if ($PrefillChunk -gt 0) { $arguments += @("--prefill-chunk", "$PrefillChunk") }
   if ($PrefillBatch -gt 0) { $arguments += @("--prefill-batch", "$PrefillBatch") }
+  if ($LoopAdapter) {
+    if (-not (Test-Path $LoopAdapter)) { throw "loop adapter not found: $LoopAdapter" }
+    $arguments += @("--loop-adapter", $LoopAdapter)
+    if ($LoopPasses -gt 0) { $arguments += @("--loop-passes", "$LoopPasses") }
+  }
   if ($Mmproj) { $arguments += @("--mmproj", $Mmproj) }
   if ($CacheDisk -and $CacheDisk -ne "off") {
     $cacheDir = if ($CacheDisk -eq "on") { Join-Path $env:LOCALAPPDATA "gufo-cache" } else { $CacheDisk }
