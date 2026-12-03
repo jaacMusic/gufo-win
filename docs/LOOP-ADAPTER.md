@@ -29,9 +29,10 @@ shape/version mismatch abort `Model::Load` with an error.
   per-stream RMS - anchor) + gm * delta(m_prev)`; before each core layer a
   rank-16 mixer applies `res = res * (1 + dk) + g * delta(m_prev)`.
 - LoRA corrections: every core/coda projection gets `out += (x @ A) *
-  (gate * alpha/rank) @ B` with `rank = 16`, `alpha = 32`. Core attention
-  layers re-store the current position's K/V and index rows each pass (the
-  last pass wins); Gated-DeltaNet state continues across passes.
+  (gate * alpha/rank) @ B` with `rank = 16`, `alpha = 32`. Each pass `p >= 1`
+  owns its own QSA K/V cache, indexer rows/blocks and Gated-DeltaNet
+  recurrence, matching the checkpoint's per-pass slots; pass 0 and the coda
+  share the stock state.
 - Loop mode forces the F32 GEMM routes on looped layers (fused F16/Q8
   projection and output epilogues are bypassed) and skips PLE injection for
   passes after the first. MTP speculative decoding is unchanged; the draft

@@ -125,6 +125,10 @@ private:
   std::uint32_t position_{0};
   std::vector<LinearState> linear_;
   std::vector<AttentionState> attention_;
+  /// Loop passes 1..T-1 keep their own GDN recurrence and QSA KV/indexer
+  /// state, indexed [pass-1][layer]; only core layers are populated.
+  std::vector<std::vector<LinearState>> loop_linear_;
+  std::vector<std::vector<AttentionState>> loop_attention_;
   float* ple_history_{nullptr};  ///< [PleConvHistory()][hc_dim]
   RollbackRows ple_snapshots_;   ///< [max_spec-1][PleConvHistory()][hc_dim]
   NgramHistory ngram_;

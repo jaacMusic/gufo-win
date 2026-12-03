@@ -383,6 +383,18 @@ void Session::Reset() {
                           c.ssm_head_dim * c.ssm_head_dim * sizeof(float));
     }
   }
+  // Extra loop passes start each sequence from a zero recurrence, like pass 0.
+  for (auto& pass : loop_linear_) {
+    for (auto& l : pass) {
+      if (l.state == nullptr) continue;
+      (void)hipMemset(l.conv_state, 0,
+                      static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
+                          c.SsmConvChannels() * sizeof(float));
+      (void)hipMemset(l.state, 0,
+                      static_cast<std::size_t>(c.ssm_num_v_heads) *
+                          c.ssm_head_dim * c.ssm_head_dim * sizeof(float));
+    }
+  }
   blocks_ = 0;
   if (ple_history_ != nullptr) {
     (void)hipMemset(ple_history_, 0,
@@ -1017,6 +1029,45 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
           error_msg, &s->allocated_bytes_);
     }
   }
+  if (const DeviceLoop* loop = model_->loop();
+      loop != nullptr && loop->passes > 1) {
+    // Every pass past the first owns its GDN recurrence and QSA KV/indexer
+    // state: the checkpoint trains them as independent slots.
+    const std::uint32_t extra = loop->passes - 1;
+    s->loop_linear_.resize(extra);
+    s->loop_attention_.resize(extra);
+    for (auto& pass : s->loop_linear_) pass.resize(c.num_layers);
+    for (auto& pass : s->loop_attention_) pass.resize(c.num_layers);
+    for (std::uint32_t p = 0; p < extra; ++p) {
+      for (std::uint32_t il = LoopAdapter::kCoreSteps;
+           il < 2 * LoopAdapter::kCoreSteps; ++il) {
+        if (c.IsLinearLayer(il)) {
+          auto& l = s->loop_linear_[p][il];
+          l.conv_state =
+              Alloc<float>(a, conv_elems, error_msg, &s->allocated_bytes_);
+          l.state =
+              Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
+        } else {
+          auto& at = s->loop_attention_[p][il];
+          at.k_cache =
+              Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                            error_msg, &s->allocated_bytes_);
+          at.v_cache =
+              Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                            error_msg, &s->allocated_bytes_);
+          at.index_k = Alloc<float>(
+              a,
+              static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
+              error_msg, &s->allocated_bytes_);
+          at.block_k = Alloc<__half>(
+              a,
+              static_cast<std::size_t>(max_context / c.compress_ratio + 1) *
+                  c.indexer_head_dim,
+              error_msg, &s->allocated_bytes_);
+        }
+      }
+    }
+  }
   if (c.ple_layer >= 0) {
     const std::size_t hist =
         static_cast<std::size_t>(c.PleConvHistory()) * c.HcDim();
@@ -1439,10 +1490,27 @@ std::size_t Executor::SessionBytes(
   // width, or a wide copy's) plus the draft block's own row (h).
   const std::size_t hidden_rows =
       std::size_t{std::max(options_.max_speculative, max_copy_rows())} + 1;
+  std::size_t loop = 0;
+  if (const DeviceLoop* adapter = model_->loop();
+      adapter != nullptr && adapter->passes > 1) {
+    std::size_t core_linear = 0;
+    std::size_t core_attention = 0;
+    for (std::uint32_t il = LoopAdapter::kCoreSteps;
+         il < 2 * LoopAdapter::kCoreSteps; ++il) {
+      if (c.IsLinearLayer(il)) {
+        ++core_linear;
+      } else {
+        ++core_attention;
+      }
+    }
+    loop = std::size_t{adapter->passes - 1} *
+           (core_linear * (conv + state) * sizeof(float) +
+            core_attention * (kv + index));
+  }
   return ((linear * conv + ple) * (rollback_depth + 1) +
           linear * (state + rollback_state)) *
              sizeof(float) +
-         attention * (kv + index) + sizeof(Session::Control) +
+         attention * (kv + index) + loop + sizeof(Session::Control) +
          (mode == core::SessionMode::kSpeculative
               ? kv + index + hidden_rows * c.HcDim() * sizeof(float) +
                     (model_->draft_output().empty()
@@ -2780,8 +2848,12 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
       l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
       s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
       tiled && !half_output ? s_.x_q8t : nullptr,
-      (speculative && loop_final_) ? s.state_snapshots : RollbackRows{},
-      (speculative && loop_final_) ? s.conv_snapshots : RollbackRows{},
+      // shortcut: extra loop passes have no rollback rows, so speculative
+      // rollback restores only pass 0's recurrence; upgrade if MTP+loop ships.
+      (speculative && loop_final_ && loop_pass_ == 0) ? s.state_snapshots
+                                                      : RollbackRows{},
+      (speculative && loop_final_ && loop_pass_ == 0) ? s.conv_snapshots
+                                                      : RollbackRows{},
       n_tokens, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
       c.ssm_conv_kernel, MatrixRows(n_tokens) && !speculative, convolved,
       c.rms_eps, stream_, out_half, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
@@ -2954,14 +3026,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                 stream_);
     Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
          pos, c.rope_theta, stream_, s.rope);
-    if (loop_pass_ == 0) {
-      // Later passes re-store index_k at the current position but do not
-      // repool: the block keys pooled by the first pass win (reference.cpp).
-      PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
-                        first_block, pos, n_tokens, pool_grid, c.compress_ratio,
-                        c.indexer_head_dim, c.rotary_dim, c.rope_theta,
-                        c.rms_eps, index_capacity, stream_, s.rope);
-    }
+    // Each pass pools its own block keys from its own raw-key ring.
+    PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
+                      first_block, pos, n_tokens, pool_grid, c.compress_ratio,
+                      c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+                      c.rms_eps, index_capacity, stream_, s.rope);
     // Align score rows to full cache lines. The selector still considers
     // only complete causal blocks, so padding cannot change the ranking.
     // Wide prefill is never captured: compact score rows to the populated
@@ -4150,8 +4219,17 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1;
+    // Passes past the first run against their own recurrent/KV state; pass 0
+    // and the coda share the stock layer state.
+    Session::LinearState* lin = &session.linear_[il];
+    Session::AttentionState* attn = &session.attention_[il];
+    if (loop_pass_ > 0) {
+      lin = &session.loop_linear_[loop_pass_ - 1][il];
+      attn = &session.loop_attention_[loop_pass_ - 1][il];
+      attn->rope = session.attention_[il].rope;
+    }
     if (l.linear) {
-      if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
+      if (!LinearAttention(l, *lin, s_.mixed, s_.block_out, n,
                            speculative, error_msg, false, true,
                            &session.control_->gdn_chain_rows
 #ifdef GUFO_NPU
@@ -4161,7 +4239,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                )) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
+    } else if (!Attention(l, *attn, s_.mixed, s_.block_out, n,
                           &session.control_->position,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
