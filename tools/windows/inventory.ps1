@@ -106,10 +106,24 @@ function Get-GufoQuantLabel([string]$FileName) {
 
 # Every GGUF under the roots, one record each (split models once, by their
 # first shard). In the Hugging Face cache the newest snapshot holding a file wins.
+# A split set can exist in several snapshots at once: an aborted download leaves
+# a newer snapshot holding only the first shard. The full set is the usable one.
+function Test-GufoSplitComplete($File) {
+  $split = [regex]::Match($File.Name, "^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+  if (-not $split.Success -or [int]$split.Groups[2].Value -ne 1) { return $true }
+  $of = $split.Groups[3].Value
+  for ($n = 2; $n -le [int]$of; $n++) {
+    $shard = Join-Path $File.DirectoryName ("{0}-{1:D5}-of-{2}.gguf" -f $split.Groups[1].Value, $n, $of)
+    if (-not (Test-Path -LiteralPath $shard)) { return $false }
+  }
+  $true
+}
+
 function Find-GufoGgufs([string[]]$ExtraDirs = @()) {
   $records = @()
   $seenPaths = @{}
   $seenHubFiles = @{}
+  $partialHubFiles = @{}
   foreach ($root in (Get-GufoModelRoots $ExtraDirs)) {
     $items = @()
     if ($root.Hub) {
@@ -122,10 +136,19 @@ function Find-GufoGgufs([string[]]$ExtraDirs = @()) {
             $relative = $file.FullName.Substring($snapshot.FullName.Length + 1)
             $hubKey = "$repoName|$relative"
             if ($seenHubFiles.ContainsKey($hubKey)) { continue }
+            $item = @{ File = $file; Repo = $repoName; Snapshot = $snapshot.FullName }
+            if (-not (Test-GufoSplitComplete $file)) {
+              # keep the first stub as a fallback, but look for a complete set
+              if (-not $partialHubFiles.ContainsKey($hubKey)) { $partialHubFiles[$hubKey] = $item }
+              continue
+            }
             $seenHubFiles[$hubKey] = $true
-            $items += @{ File = $file; Repo = $repoName; Snapshot = $snapshot.FullName }
+            $items += $item
           }
         }
+      }
+      foreach ($key in $partialHubFiles.Keys) {
+        if (-not $seenHubFiles.ContainsKey($key)) { $items += $partialHubFiles[$key] }
       }
     } else {
       foreach ($file in (Get-ChildItem -LiteralPath $root.Path -Recurse -Depth 4 -Filter "*.gguf" -File -ErrorAction SilentlyContinue)) {
@@ -196,9 +219,22 @@ function New-GufoRecord($File, [string]$Repo, [string]$Snapshot, $Header, [int64
     $record.MatchName = ConvertTo-GufoMatchName ([string]$base)
     $record.Note = "draft for $base"
   } elseif ($arch -eq "qwen4exp") {
-    if ($nextn -gt 0) {
+    # Qwen4-35B-A3B (embedding 2048) carries nextn layers in the TARGET too, so
+    # "has nextn" cannot mean "is a draft" there: a qwen4exp file that is not a
+    # Flash-Next draft (embedding 2048) is the Qwen4 A3B target itself.
+    if ($nextn -gt 0 -and $embedding -ne 2048) {
       $record.Kind = "mtp"
       $record.Family = "fn"
+    } elseif ($embedding -eq 2048) {
+      # a sidecar MTP file has no trunk layers of its own
+      if ($nextn -gt 0 -and [int](Get-HeaderValue $Header "$arch.block_count" 0) -le $nextn) {
+        $record.Kind = "mtp"
+        $record.Family = "a3b"
+      } else {
+        $record.Kind = "target"
+        $record.Family = "a3b"
+        $record.HasMtp = $nextn -gt 0
+      }
     } else {
       $record.Kind = "target"
       $record.Family = "fn"
@@ -238,6 +274,17 @@ function Get-GufoFamilyInfo([string]$Family) {
       DraftDownload = 'hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf'
       Overhead = 3.0 } }
   }
+}
+
+# Model id a target is served under: HF cache file -> <repo>:<quant>, else
+# <org from general.repo_url>/<general.name>, else the family default.
+function Get-GufoServedName($Target) {
+  $served = (Get-GufoFamilyInfo $Target.Family).ServedName
+  if ([string](Get-HeaderValue $Target.Header "general.repo_url" "") -match 'huggingface\.co/([^/]+)') {
+    $served = "$($Matches[1])/$($Target.Name)"
+  }
+  if ($Target.Repo -and $Target.Quant) { $served = "$($Target.Repo):$($Target.Quant)" }
+  $served
 }
 
 # Candidates for a target, best first: same download, then made for this

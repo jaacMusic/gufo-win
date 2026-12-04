@@ -1,0 +1,87 @@
+# Qwen4-35B-A3B benchmarks
+
+Status: **first retained numbers** for the shared engine, one machine and one
+artifact revision. They qualify the port and the Qwen4 fast paths; they are not
+yet a release gate.
+
+## Environment
+
+| Item | Value |
+| --- | --- |
+| Date | 2026-12-04 |
+| OS | Windows 11 |
+| GPU | AMD Strix Halo `gfx1151` |
+| Unified memory | 128 GB, 96 GB dedicated carve |
+| Build | Release, `build/release/gufo.exe` |
+| Target | `unsloth/Qwen4-35B-A3B-GGUF` `85a5118`, `UD-Q4_K_M`, two shards |
+| MTP | `mtp-Qwen4-35B-A3B-Q8_0.gguf`, adaptive, 7 draft tokens |
+| Sampling | Greedy (`temperature=0`) |
+
+## Throughput
+
+`gufo bench -p 2048 -n 128 -r 2`, same binary and artifact. `pp` is prompt
+tokens/s, `tg` is decode tokens/s; depths are pre-filled context.
+
+| Depth | AR pp | AR tg | MTP tg | Upstream AR pp | Upstream AR tg |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 2743 ± 4 | 61.6 ± 0.7 | 71.9 ± 0.6 | 3306 | 58.4 |
+| 8192 | 1982 ± 1 | 58.6 ± 0.0 | — | 3166 | 56.4 |
+| 32768 | 1809 ± 1 | 54.8 ± 0.2 | — | 3010 | 56.2 |
+
+Runs of the final binary measured pp2048 2743, 2724 and 2958 and tg128 61.6,
+63.0 and 64.3 at depth 0, with d8192 pp 1982-2147 and d32768 pp 1809-1935; the
+run-to-run spread is larger than the printed error bars. Decode at depth 0 is
+~5-10% above upstream; prefill at depth is still below.
+
+Upstream's numbers are from `docs/models/qwen4-35b-a3b.md` (2026-12-04, same
+GPU, `-p 2048 -n 128 -r 2`) but on their `UD-Q4_K_XL` artifact, so the exact
+percentages are not comparable; the direction is.
+
+Load time is 13.6 s. MTP at depth is not listed: `gufo bench` fills depth by
+repeating the prompt, greedy decoding copies the repetition, and almost every
+draft is accepted (176-183 tok/s at 8K/32K). That measures the filler, not the
+model.
+
+## Before and after the Qwen4 fast paths
+
+Same binary before the port review and after it, AR only.
+
+| Depth | pp before | pp after | tg before | tg after |
+| --- | --- | --- | --- | --- |
+| 0 | 1453 | 2743 | 53.2 | 61.6 |
+| 8192 | 1650 | 1982 | 57.4 | 58.6 |
+| 32768 | 1496 | 1809 | 52.9 | 54.8 |
+
+See [experiments](EXPERIMENTS.md) for the individual changes.
+
+## Smoke run
+
+| Path | Metric | Value |
+| --- | --- | --- |
+| Load | target load time | 13.6 s |
+| `gufo prompt` | decode | 69.5 tok/s |
+| `gufo prompt` | MTP | 5 cycles, 7 drafted, 4 accepted |
+| `/v1/chat/completions` | prompt / completion tokens | 57 / 18 |
+| `/v1/chat/completions` | decode | 72.1 tok/s |
+| `/v1/chat/completions` | TTFT | 243.4 ms |
+| `/v1/chat/completions` | MTP | 16 drafted, 8 accepted |
+
+The prompt was `Say hello in one short sentence.` with `--think off`; the chat
+request was `Reply with exactly: OK` with `max_tokens=32`.
+
+## Not measured
+
+- Prefill at 131K and 262K, the validated context limit.
+- Decode at depth with MTP on a prompt that is not a repeated filler.
+- Batched/C>1 throughput.
+- Memory high-water mark during load and at depth.
+- llama.cpp baseline on the same GGUF.
+- Qwen3.8-Flash-Next on this binary for a direct regression comparison.
+
+## TODO
+
+1. Run the bench with `--context 131072` and a real long document.
+2. Record peak memory during load and at depth.
+3. Compare against llama.cpp with identical sampling and context.
+4. Re-run Qwen3.8-Flash-Next on the same binary to confirm the shared-engine
+   changes did not regress its established numbers.

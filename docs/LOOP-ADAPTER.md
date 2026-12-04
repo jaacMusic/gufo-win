@@ -15,11 +15,15 @@ gufo bench    -m <trunk.gguf>      --loop-adapter <ckpt_final.safetensors> [--lo
 ```
 
 `ckpt_final.safetensors` (268 MB, FP32) plus its `ckpt_final.json` sidecar
-come from the checkpoint repo. `--loop-passes 0` (default) runs 2 passes, the
-checkpoint's verified T=2 (`VLLM_LOOPED_NUM_PASSES=2`); `--loop-passes 4`
-reproduces the checkpoint's trained `num_passes`. Pass counts above the
-checkpoint's cap or any shape/version mismatch abort `Model::Load` with an
-error.
+come from the checkpoint repo. The merged
+[`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
+adapter uses the same 863-tensor layout and also loads; its sidecar just omits
+`arch` and `fp32_lora_eval`, which fall back to the v3 defaults.
+`--loop-passes 0` (default) runs 2 passes, the
+verified T=2 (`VLLM_LOOPED_NUM_PASSES=2`); `--loop-passes 4` reproduces the
+original alesha v3 checkpoint's trained `num_passes` (the merged adapter is
+trained at T=2). Pass counts above the checkpoint's cap or any shape/version
+mismatch abort `Model::Load` with an error.
 
 ## Semantics
 
@@ -43,6 +47,29 @@ error.
 
 Out of scope by design: the checkpoint's LoopCD branch (shipped `omega = 0`,
 identity) and the `dflash_bridges` tensors (not consumed).
+
+## Memory
+
+The overlay itself is 268 MB FP32. The runtime cost beyond the stock model has
+two parts:
+
+- Per extra pass, QSA layers `19, 23, 27, 31` keep their own K/V cache; each
+  layer costs `2 * context * 512 * 2` bytes. The same pass also owns 12 GDN
+  recurrences and an indexer ring. Required by the checkpoint: the vLLM
+  reference allocates a separate `Attention`/`QSAIndexer` per extra pass, so
+  these caches cannot be shared with pass 0.
+  At `--context` 32768 / 131072 / 262144 this is about 0.36 / 1.13 / 2.16 GiB
+  per extra pass (T=2, the default), and three times that at `--loop-passes 4`.
+- Prefill snapshots (`anchor`, `m_prev`, LoRA staging) scale with the
+  `--prefill-batch` chunk, not with the prompt length: about 1.0 GiB at 8192
+  rows, 2.0 GiB at the 16384-row default, plus the 268 MB overlay. The entry
+  and mixer work buffers alias existing scratch and add no separate arrays.
+
+So T=2 at the native 262144 context and default 16384-row prefill adds about
+4.4 GiB; T=4 adds about 8.8 GiB. To fit a smaller budget, lower `--context`
+first (linear in per-pass state), then `--prefill-batch` to 8192 or 4096
+(smaller snapshots, a few percent slower prefill), and keep the default
+two passes.
 
 Review notes and the defect history are in
 [LOOP-ADAPTER-REVIEW.md](LOOP-ADAPTER-REVIEW.md).

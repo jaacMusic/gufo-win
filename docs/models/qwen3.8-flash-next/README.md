@@ -5,6 +5,11 @@ Supported target: `unsloth/Qwen3.8-Flash-Next-GGUF`, **UD-Q4_K_XL** (four shards
 Optional shared-Q8 MTP predictor; optional BF16 vision projector.
 Original unquantized-model and GGUF-conversion parity remain unqualified.
 
+Qwen3.8-Flash-Next and Qwen4-35B-A3B share the same `qwen4exp` executor and
+profile whitelist. Qwen4 support is additive: this model's profile, separate
+tensor names and quantization paths are unchanged. See the
+[shared engine notes](../qwen4exp-engine.md).
+
 **UD-IQ4_XS** also loads (unqualified): its IQ3_S/IQ4_XS gate/up and IQ4_NL
 down experts run on the vendored MMQ/MMVQ kernels, and its Q6_K embedding and
 output head are re-encoded to Q8_0 at load (Q8_0's step is about a quarter of

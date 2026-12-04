@@ -374,9 +374,11 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   if (tokenizer == nullptr) {
     return nullptr;
   }
-  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
-      std::optional<std::string_view>{"qwen35"}) {
+  if (const auto pre = reader.GetMetadataString("tokenizer.ggml.pre");
+      pre == std::optional<std::string_view>{"qwen35"} ||
+      pre == std::optional<std::string_view>{"qwen4"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
+    tokenizer->ignore_merges_ = pre == std::optional<std::string_view>{"qwen4"};
   }
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
@@ -649,7 +651,21 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   std::size_t offset = 0;
   while (offset < text.size()) {
     const std::size_t end = Qwen35PieceEnd(text, offset);
-    const auto piece_tokens = BpeMergeChunk(text.substr(offset, end - offset));
+    const std::string_view piece = text.substr(offset, end - offset);
+    if (ignore_merges_) {
+      std::string encoded;
+      encoded.reserve(piece.size() * 2);
+      for (const unsigned char byte : piece) {
+        encoded.append(ByteToGpt2Utf8(byte));
+      }
+      const auto exact = token_to_id_.find(encoded);
+      if (exact != token_to_id_.end()) {
+        tokens.push_back(exact->second);
+        offset = end;
+        continue;
+      }
+    }
+    const auto piece_tokens = BpeMergeChunk(piece);
     tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
     offset = end;
   }

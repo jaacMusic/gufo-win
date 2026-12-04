@@ -8,17 +8,17 @@ commit or date reviewed; the dated review doc keeps the findings.
 
 | Repo | URL | Role | Record | Last reviewed |
 | --- | --- | --- | --- | --- |
-| `gufo-org/gufo` | <https://github.com/gufo-org/gufo> | Upstream parent; sweep target | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [PORT-CANDIDATES-202611.md](PORT-CANDIDATES-202611.md) | `f816a9bf` (2026-12-02) |
-| `niko1221/strata` | <https://github.com/niko1221/strata> | Strata engine; spec and port review | [STRATA-SPEC-REVIEW.md](STRATA-SPEC-REVIEW.md) | `4b9e05a` (2026-10-25, passes through 2026-10-30) |
-| `sangharshadhyeta/Strata-HotRod` | <https://github.com/sangharshadhyeta/Strata-HotRod> | SSD-streaming fork of Strata | [HOTROD-REVIEW.md](HOTROD-REVIEW.md) | `4ea40f1d` (2026-11-24) |
-| `mrsirg97-rgb/libosmos` | <https://github.com/mrsirg97-rgb/libosmos> | Same-hardware engine (`gfx1151`) | [LIBOSMOS-REVIEW.md](LIBOSMOS-REVIEW.md) | `main` (2026-11-18) |
+| `gufo-org/gufo` | <https://github.com/gufo-org/gufo> | Upstream parent; sweep target | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [PORT-CANDIDATES-202611.md](PORT-CANDIDATES-202611.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `1f7792ba` (2026-12-04) |
+| `niko1221/strata` | <https://github.com/niko1221/strata> | Strata engine; spec and port review | [STRATA-SPEC-REVIEW.md](STRATA-SPEC-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `067c61cd` (2026-12-04) |
+| `sangharshadhyeta/Strata-HotRod` | <https://github.com/sangharshadhyeta/Strata-HotRod> | SSD-streaming fork of Strata | [HOTROD-REVIEW.md](HOTROD-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `3e1e37f2` (2026-12-04) |
+| `mrsirg97-rgb/libosmos` | <https://github.com/mrsirg97-rgb/libosmos> | Same-hardware engine (`gfx1151`) | [LIBOSMOS-REVIEW.md](LIBOSMOS-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `3ee2b1fd` (2026-12-04) |
 | `HazyResearch/ncm` | <https://github.com/HazyResearch/ncm> | Next-Concept Modeling reference | [NCM-REVIEW.md](NCM-REVIEW.md) | 2026-11-12 |
-| `jesdga95/basalt` | <https://github.com/jesdga95/basalt> | CUDA sm_120 reference; head screen, batched windows | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | `4596d63` (2026-11-19), swept to 2026-11-26 |
+| `jesdga95/basalt` | <https://github.com/jesdga95/basalt> | CUDA sm_120 reference; head screen, batched windows | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `f16feaf7` (2026-12-04) |
 | `haloforge-labs/bubo` | <https://github.com/haloforge-labs/bubo> | Same-hardware engine; serving-cache comparison | [AGENT-SESSION.md](AGENT-SESSION.md) | `d922839` (engine 0.10.0) |
-| `wallawalla47/infernix` | <https://github.com/wallawalla47/infernix> | CUDA reference (RTX 5090) | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | `..cc1ca419` (2026-11-13) |
+| `wallawalla47/infernix` | <https://github.com/wallawalla47/infernix> | CUDA reference (RTX 5090) | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `ea63078f` (2026-12-04) |
 | `kaelow/qwenllama.cpp` | <https://github.com/kaelow/qwenllama.cpp> | llama.cpp fork, tracked | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-08-31 |
 | `oRKLLM/llama.cpp-rockchip` | <https://github.com/oRKLLM/llama.cpp-rockchip> | llama.cpp fork, tracked | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-10-26 |
-| `ikawrakow/ik_llama.cpp` | <https://github.com/ikawrakow/ik_llama.cpp> | llama.cpp fork, surveyed 2026-10-25 | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-10-25 |
+| `ikawrakow/ik_llama.cpp` | <https://github.com/ikawrakow/ik_llama.cpp> | llama.cpp fork, surveyed 2026-10-25 | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md) | `0ca5f15b` (2026-12-04) |
 
 ## Referenced in the notes
 

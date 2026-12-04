@@ -239,27 +239,40 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
       c.ssm_num_v_heads == 0 || c.ssm_num_v_heads % c.ssm_num_k_heads != 0 ||
       c.ssm_inner_size != c.SsmValueDim() || c.num_experts == 0 ||
       c.num_experts_used == 0 || c.num_experts_used > c.num_experts ||
-      c.expert_ff == 0 || c.shared_expert_ff == 0) {
+      c.expert_ff == 0 || c.shared_expert_ff == 0 || c.nextn_layers > 1) {
     r.Fail("qwen4exp metadata describes an unsupported shape");
     return std::nullopt;
   }
   // These dimensions select specialized attention, indexer, DeltaNet and
-  // expert kernels. Reject other profiles before allocating or launching;
-  // satisfying divisibility alone does not make a shape executable.
-  if (c.num_layers != 48 || c.nextn_layers > 1 || c.hidden_size != 2560 ||
-      c.hc_count != 4 || c.hc_low_rank != 320 ||
-      c.full_attention_interval != 4 || c.num_heads != 24 ||
-      c.num_kv_heads != 2 || c.head_dim != 256 || c.rotary_dim != 64 ||
-      c.rope_sections != std::array<std::uint32_t, 4>{11, 11, 10, 0} ||
-      c.indexer_heads != 4 || c.indexer_head_dim != 128 ||
-      c.indexer_top_k != 2048 || c.compress_ratio != 4 ||
-      c.ssm_conv_kernel != 4 || c.ssm_head_dim != 128 ||
-      c.ssm_num_k_heads != 16 || c.ssm_num_v_heads != 48 ||
-      c.num_experts != 512 || c.num_experts_used != 10 || c.expert_ff != 640 ||
-      c.shared_expert_ff != 640 ||
-      (c.ple_layer >= 0 &&
-       (c.ple_ngram_size != 3 || c.ple_heads_per_ngram != 8 ||
-        c.ple_head_dim != 160 || c.ple_conv_kernel != 4))) {
+  // expert kernels. Shapes outside the known profiles fall back to the
+  // generic paths, which are correct but slower. Keep this table in sync with
+  // docs/models/qwen4exp-engine.md.
+  const auto common_geometry = [&c] {
+    return c.hc_count == 4 && c.full_attention_interval == 4 &&
+           c.num_kv_heads == 2 && c.head_dim == 256 && c.rotary_dim == 64 &&
+           c.rope_sections == std::array<std::uint32_t, 4>{11, 11, 10, 0} &&
+           c.indexer_heads == 4 && c.indexer_head_dim == 128 &&
+           c.indexer_top_k == 2048 && c.compress_ratio == 4 &&
+           c.ssm_conv_kernel == 4 && c.ssm_head_dim == 128 &&
+           c.ssm_num_k_heads == 16;
+  };
+  const bool qwen38_flash_next =
+      common_geometry() && c.num_layers == 48 && c.hidden_size == 2560 &&
+      c.hc_low_rank == 320 && c.num_heads == 24 && c.ssm_num_v_heads == 48 &&
+      c.num_experts == 512 && c.num_experts_used == 10 && c.expert_ff == 640 &&
+      c.shared_expert_ff == 640 &&
+      (c.ple_layer < 0 ||
+       (c.ple_ngram_size == 3 && c.ple_heads_per_ngram == 8 &&
+        c.ple_head_dim == 160 && c.ple_conv_kernel == 4));
+  const bool qwen4_35b_a3b =
+      common_geometry() && c.num_layers == 40 && c.hidden_size == 2048 &&
+      c.hc_low_rank == 256 && c.num_heads == 16 && c.ssm_num_v_heads == 32 &&
+      c.num_experts == 256 && c.num_experts_used == 8 && c.expert_ff == 512 &&
+      c.shared_expert_ff == 512 &&
+      (c.ple_layer < 0 ||
+       (c.ple_ngram_size == 3 && c.ple_heads_per_ngram == 8 &&
+        c.ple_head_dim == 128 && c.ple_conv_kernel == 4));
+  if (!qwen38_flash_next && !qwen4_35b_a3b) {
     r.Fail("unsupported Qwen3.8-Flash-Next kernel geometry");
     return std::nullopt;
   }

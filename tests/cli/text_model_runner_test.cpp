@@ -1514,13 +1514,14 @@ void TestRamSharedPrefixIsLearnedAndRestoredAcrossConversations() {
       std::make_shared<GrowingSnapshotRunner>(stats, 64, 256, 1 << 20);
   TextRunnerPool pool(runner, 1);
   // Two sibling conversations of one agent: a shared system prompt, then a
-  // divergent turn. 256 tokens clears the 128-token learning floor.
+  // divergent turn. Both parts clear the 128-token learning floor: a shorter
+  // turn is cheaper to prefill again than to stop for.
   std::vector<TextRunnerToken> system(256);
   for (std::size_t index = 0; index < system.size(); ++index)
     system[index] = static_cast<TextRunnerToken>(index);
   const auto conversation = [&](TextRunnerToken turn) {
     auto prompt = system;
-    for (TextRunnerToken suffix = 0; suffix < 5; ++suffix)
+    for (TextRunnerToken suffix = 0; suffix < 128; ++suffix)
       prompt.push_back(turn + suffix);
     return prompt;
   };
@@ -1528,7 +1529,7 @@ void TestRamSharedPrefixIsLearnedAndRestoredAcrossConversations() {
   {
     auto request = pool.Acquire(conversation(1000));
     Expect(!request.cache_hit(), "first conversation is cold");
-    Expect(request.Prefill(4096).consumed_tokens == 261,
+    Expect(request.Prefill(4096).consumed_tokens == 384,
            "nothing is shared yet, so prefill runs uninterrupted");
     Expect(request.Commit().shared_prefix_snapshots == 0,
            "no divergence point exists after one conversation");
@@ -1543,7 +1544,7 @@ void TestRamSharedPrefixIsLearnedAndRestoredAcrossConversations() {
     Expect(first.consumed_tokens == 256 && !first.decode_ready,
            "prefill stops at the learned divergence point");
     const auto second = request.Prefill(4096);
-    Expect(second.consumed_tokens == 5 && second.decode_ready,
+    Expect(second.consumed_tokens == 128 && second.decode_ready,
            "prefill resumes after the boundary");
     Expect(request.Commit().shared_prefix_snapshots == 1,
            "the divergence point is retained in RAM without a disk tier");
@@ -1556,7 +1557,7 @@ void TestRamSharedPrefixIsLearnedAndRestoredAcrossConversations() {
     Expect(request.cache_hit() && request.cached_prompt_tokens() == 256,
            "third conversation restores the learned prefix from RAM");
     const auto step = request.Prefill(4096);
-    Expect(step.consumed_tokens == 5 && step.decode_ready,
+    Expect(step.consumed_tokens == 128 && step.decode_ready,
            "only the conversation's own turn is prefilled");
     const auto commit = request.Commit();
     Expect(commit.shared_prefix_snapshots == 0,

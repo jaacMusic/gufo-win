@@ -160,6 +160,27 @@ Metadata ValidMetadata() {
 void CheckMalformedMetadata() {
   const auto valid = ValidMetadata();
   assert(Parse(valid));
+  // Qwen4-35B-A3B: smaller geometry with the same structural rules.
+  auto qwen4 = valid;
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"block_count", 41},
+           {"nextn_predict_layers", 1},
+           {"embedding_length", 2048},
+           {"hyper_connection.low_rank", 256},
+           {"attention.head_count", 16},
+           {"ssm.time_step_rank", 32},
+           {"ssm.inner_size", 4096},
+           {"expert_count", 256},
+           {"expert_used_count", 8},
+           {"expert_feed_forward_length", 512},
+           {"expert_shared_feed_forward_length", 512}}) {
+    qwen4[std::string{"qwen4exp."} + key] = value;
+  }
+  std::get<std::vector<std::uint64_t>>(
+      qwen4["qwen4exp.attention.compress_ratios"])
+      .resize(41);
+  assert(Parse(qwen4));
   for (const auto key : {"qwen4exp.rope.dimension_sections",
                          "qwen4exp.attention.compress_ratios"}) {
     auto wrong = valid;

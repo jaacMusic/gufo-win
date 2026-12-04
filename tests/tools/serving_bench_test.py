@@ -113,7 +113,8 @@ LLAMA_TIMINGS = {
 class FakeResponse:
     status = 200
 
-    def __init__(self, usage=None, timings=None, content=("one", " two")):
+    def __init__(self, usage=None, timings=None, content=("one", " two"),
+                 finish_reason=None):
         usage = GUFO_USAGE if usage is None else usage
         chunks = [
             {
@@ -134,6 +135,18 @@ class FakeResponse:
                             "index": 0,
                             "delta": {"content": part},
                             "finish_reason": None,
+                        }
+                    ]
+                }
+            )
+        if finish_reason is not None:
+            chunks.append(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason,
                         }
                     ]
                 }
@@ -471,6 +484,19 @@ check(
     cached.cached_prompt_tokens == 2 and cached.prefill_tokens == 10,
     "partial timings account for the cache before filling in prefill tokens",
 )
+
+# The terminal choice chunk precedes the usage-only chunk; keep the reason
+# instead of inferring EOS from [DONE] or a token count below the limit.
+for reason in ("stop", "length", "tool_calls"):
+    observed = request_with(
+        lambda request, timeout: FakeResponse(finish_reason=reason),
+    )
+    check(observed.finish_reason == reason,
+          "terminal finish reason survives the empty-choices usage chunk")
+    check(observed.public()["finish_reason"] == reason,
+          "public per-request samples retain the finish reason")
+check(request_with(fake_urlopen).finish_reason is None,
+      "a stream without a finish reason remains unknown")
 
 try:
     request_with(fake_urlopen_llama, endpoint_profile="gufo")

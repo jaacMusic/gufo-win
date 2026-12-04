@@ -25,6 +25,9 @@ struct BenchOptions {
   std::string logit_out;
   std::string logit_schedules{"1:1,2,3,4,5,6,7,8"};
   std::string speculative_backend{""};
+  // "" or "off": draft as --speculative says; "target": keep the MTP state
+  // resident and draft nothing.
+  std::string spec_mode;
   std::string mtp_model_path;
   std::string dflash_model_path;
   std::string draft_policy;

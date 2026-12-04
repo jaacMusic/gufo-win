@@ -109,6 +109,16 @@ void CheckFailureRecovery(const std::shared_ptr<qfn::Model>& model) {
   Require(model->SessionBytes(gufo::core::SessionMode::kSpeculative, 4096) >
               initial_bytes + checkpoint_bytes,
           "unused deep rollback state was allocated eagerly");
+  {
+    std::string ar_error;
+    const auto plain = model->CreateSession(
+        gufo::core::SessionMode::kAutoregressive, 4096, &ar_error);
+    Require(plain != nullptr, ar_error);
+    Require(
+        plain->AllocatedBytes() <=
+            model->SessionBytes(gufo::core::SessionMode::kAutoregressive, 4096),
+        "session allocation exceeds its resource claim");
+  }
   const auto pattern =
       model->Tokenize("Explain virtual memory in a short sentence.");
   std::vector<std::int32_t> prompt(2048);

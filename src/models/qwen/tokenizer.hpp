@@ -142,6 +142,8 @@ private:
   TokenId endoftext_token_id_{kInvalidTokenId};
   TokenId pad_token_id_{kInvalidTokenId};
   PreTokenizer pre_tokenizer_{PreTokenizer::kNone};
+  /// Qwen4 reads a whole pre-tokenized piece as one token before BPE.
+  bool ignore_merges_{false};
 };
 
 }  // namespace gufo::tokenization

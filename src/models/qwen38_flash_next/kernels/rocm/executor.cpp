@@ -692,12 +692,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.shexp_up = f32(T * c.shared_expert_ff);
   s.shexp_out = f32(T * hidden);
   if (model.loop() != nullptr) {
-    // Loop overlay scratch. anchor / m_prev survive across passes; cat,
-    // delta, y and the LoRA staging are stream-ordered transients.
+    // Loop overlay scratch. anchor / m_prev survive across passes; cat and
+    // delta are dead outside run_layer, so they reuse the expert stage and
+    // the grouped-norm buffer instead of reserving two more T-row arrays.
     s.loop_anchor = f32(T * hc_dim);
     s.loop_m_prev = f32(T * hc_dim);
-    s.loop_cat = f32(T * 2 * hc_dim);
-    s.loop_delta = f32(T * hc_dim);
+    // The stage is at least T * (linear_projection + hc_dim) floats, which
+    // covers the T * (2 * hc_dim) entry/mixer input.
+    s.loop_cat = s.gate_e;
+    s.loop_delta = s.xn;
     s.loop_y = f32(T * 128);
     s.lora_y = f32(T * LoopAdapter::kLoraRank);
     // One row per token, wide enough for the largest LoRA output (q: 2 *
@@ -1509,6 +1512,11 @@ std::size_t Executor::SessionBytes(
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
+  // The chained-decode update ring every linear layer allocates.
+  const std::size_t chain =
+      linear * kGdnChainSlots *
+      GdnChainRowFloats(c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim) *
+      sizeof(float);
   const std::size_t kv =
       2 * std::size_t{max_context} * c.AttentionKvDim() * sizeof(__half);
   const std::size_t index =
@@ -1549,7 +1557,7 @@ std::size_t Executor::SessionBytes(
   return ((linear * conv + ple) * (rollback_depth + 1) +
           linear * (state + rollback_state)) *
              sizeof(float) +
-         attention * (kv + index) + loop + loop_rollback +
+         attention * (kv + index) + loop + loop_rollback + chain +
          sizeof(Session::Control) +
          (mode == core::SessionMode::kSpeculative
               ? kv + index + hidden_rows * c.HcDim() * sizeof(float) +
@@ -2113,8 +2121,10 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // keeps the separate kernels.
   const Config& c = config();
   return hc_fused_state_ != nullptr && !MatrixRows(n_tokens) &&
-         n_tokens <= kVecBatch && c.hc_count == 4 && c.hidden_size == 2560 &&
-         c.hc_low_rank == 320 && m.down.type == GgmlType::kQ8_0 &&
+         n_tokens <= kVecBatch && c.hc_count == 4 &&
+         ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
+          (c.hidden_size == 2048 && c.hc_low_rank == 256)) &&
+         m.down.type == GgmlType::kQ8_0 &&
          m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
          m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
          m.up.cols == c.hc_low_rank;
@@ -2268,14 +2278,15 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                       c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
+       (c.hidden_size == 2048 && c.hc_low_rank == 256)) &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
                        reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_)) {
+                       c.hc_low_rank, c.HcDim(), stream_)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -2965,16 +2976,17 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const bool fused_projection =
         !projections_ready && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
-        c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-        c.rotary_dim == 64 && ll == nullptr;
+        l.attn_qkv.rows == (2 * c.num_heads + 4) * c.head_dim &&
+        l.attn_qkv.cols == c.hidden_size &&
+        (c.num_heads == 24 || c.num_heads == 16) && c.num_kv_heads == 2 &&
+        c.head_dim == 256 && c.rotary_dim == 64 && ll == nullptr;
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
           l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
-          s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps, stream_,
-          s.rope);
+          s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps,
+          c.num_heads, c.hidden_size, stream_, s.rope);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -3452,7 +3464,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
-          l.ffn_down_exps.type == GgmlType::kQ8_0) &&
+          l.ffn_down_exps.type == GgmlType::kQ8_0 ||
+          l.ffn_down_exps.type == GgmlType::kQ5_K) &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
 }
 
@@ -3523,9 +3536,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
     }
-    const WeightType down_type = l.ffn_down_exps.type == GgmlType::kQ8_0
-                                     ? WeightType::kQ8_0
-                                     : WeightType::kQ5_1;
+    const WeightType down_type =
+        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                  : WeightType::kQ5_1;
     // Prefill takes the 64-token down tiles: they decode each expert's
     // weights over more rows, also where narrower tiles would be fewer.
     const bool wide_down = routed_64_tiles_ != 0;
@@ -3835,17 +3849,28 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   if (speculative && !EnsureRollback(session, n - 1, error_msg))
     return false;
-  // Failed eager/captured work can still be reading pinned inputs. Drain it
-  // before another request reuses those buffers; successful forwards already
-  // synchronize below and need no additional wait.
+  // Failed eager/captured work can still be reading pinned inputs, and the
+  // n-gram reader can still be writing pinned rows. Drain both before another
+  // request reuses those buffers, and drop the pass's deferred residual, MoE
+  // and Q8 state so the next pass does not consume it. Successful forwards
+  // already synchronize below and need no additional wait.
   struct PinnedInputGuard {
+    const Executor* executor;
     hipStream_t stream;
     bool completed{false};
     ~PinnedInputGuard() {
-      if (!completed)
+      if (!completed) {
+        if (executor->ple_pending_)
+          (void)executor->WaitPle(nullptr);
         (void)hipStreamSynchronize(stream);
+        // The next forward must not reuse this pass's deferred scratch.
+        executor->defer_residual_ = false;
+        executor->res_deferred_ = false;
+        executor->moe_pending_ = false;
+        executor->DropReadyQ8();
+      }
     }
-  } pinned_inputs{stream_};
+  } pinned_inputs{this, stream_};
   ++session.mutation_epoch_;
   session.spec_base_ = start_pos;
   session.spec_tokens_ = speculative ? n : 0;
@@ -3996,7 +4021,6 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     Tl().Host(Timeline::kSynced);
     Tl().MaybeReport(stream_);
   }
-  pinned_inputs.completed = true;
   // The pass has completed: its candidate lists are on the host.
   verify_candidates_ready_ = candidates ? n_logits : 0;
   if (n_logits > 0 && logits != nullptr) {
@@ -4017,6 +4041,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                     s_.res))
       return false;
   }
+  pinned_inputs.completed = true;
   return true;
 }
 
@@ -4551,8 +4576,8 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     const std::size_t conv_elems =
         static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
     const std::size_t slot = keep - 1;
-    // A wide verification (ForwardWide) ran consecutive segments of at most
-    // eight rows. Cut back within the segment holding the last kept row;
+    // A segmented verification ran consecutive segments of at most eight
+    // rows. Cut back within the segment holding the last kept row;
     // keeping a whole segment restores the next one's starting state.
     constexpr std::uint32_t kSegment =
         static_cast<std::uint32_t>(sizeof(RollbackRows::rows) /

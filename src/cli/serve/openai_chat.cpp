@@ -831,10 +831,18 @@ std::optional<json::Value> TryParseJson(std::string_view value) noexcept {
 // line start, or an inline backtick run whose matching run closes on the
 // same line (CommonMark). A tool marker inside such a span is documentation,
 // not a call, so it must not switch the reply to tool-call mode.
-// shortcut: tilde fences and marker literals split across streamed pieces
-// are not recognized; upgrade only if models hit them.
-bool InCodeSpan(std::string_view text, std::size_t pos) {
+// shortcut: tilde fences are not recognized, nor fences and marker literals
+// split across streamed pieces; upgrade only if models hit them.
+// When non-null, receives the opening delimiter of a span that only the
+// final bytes close; the next piece can lengthen that run and reopen it.
+bool InCodeSpan(std::string_view text, std::size_t pos,
+                std::size_t* provisional = nullptr, bool* in_fence = nullptr) {
+  if (provisional != nullptr)
+    *provisional = std::string_view::npos;
+  if (in_fence != nullptr)
+    *in_fence = false;
   bool fence = false;
+  std::size_t opener = std::string_view::npos;
   bool at_line_start = true;
   std::size_t i = 0;
   while (i < pos) {
@@ -848,8 +856,24 @@ bool InCodeSpan(std::string_view text, std::size_t pos) {
       ++run;
     }
     if (at_line_start && run >= 3) {
-      fence = !fence;
       const std::size_t eol = text.find('\n', i + run);
+      if (fence) {
+        // A closing fence carries only spaces or tabs after its run.
+        const std::size_t stop =
+            eol == std::string_view::npos ? text.size() : eol;
+        if (text.find_first_not_of(" \t", i + run) < stop) {
+          i += run;
+          at_line_start = false;
+          continue;
+        }
+        // The final line can still grow and disprove this close.
+        if (eol == std::string_view::npos && provisional != nullptr)
+          *provisional = opener;
+        opener = std::string_view::npos;
+      } else {
+        opener = i;
+      }
+      fence = !fence;
       i = eol == std::string_view::npos ? text.size() : eol + 1;
       at_line_start = true;
       continue;
@@ -875,6 +899,8 @@ bool InCodeSpan(std::string_view text, std::size_t pos) {
         if (pos < close + run) {
           return true;
         }
+        if (provisional != nullptr && close + run == text.size())
+          *provisional = i;
         i = close + run;
         at_line_start = false;
         continue;
@@ -883,7 +909,23 @@ bool InCodeSpan(std::string_view text, std::size_t pos) {
     i += run;
     at_line_start = false;
   }
+  if (in_fence != nullptr)
+    *in_fence = fence;
   return fence;
+}
+
+// True when the last line starts a fence but carries trailing text, so a
+// closing fence an earlier piece showed is disproved and the span reopens.
+bool EndsWithDisprovedFence(std::string_view text) {
+  const std::size_t newline = text.rfind('\n');
+  const std::size_t line = newline == std::string_view::npos ? 0 : newline + 1;
+  std::size_t run = 0;
+  while (line + run < text.size() && text[line + run] == '`') {
+    ++run;
+  }
+  if (run < 3)
+    return false;
+  return text.find_first_not_of(" \t", line + run) != std::string_view::npos;
 }
 
 std::size_t EarliestMarker(std::string_view text,
@@ -893,7 +935,9 @@ std::size_t EarliestMarker(std::string_view text,
     for (std::size_t position = text.find(candidate);
          position != std::string_view::npos;
          position = text.find(candidate, position + 1)) {
-      if (InCodeSpan(text, position)) {
+      bool in_fence = false;
+      if (InCodeSpan(text, position, nullptr, &in_fence) &&
+          !(in_fence && EndsWithDisprovedFence(text))) {
         continue;
       }
       if (position < earliest) {
@@ -1527,7 +1571,7 @@ public:
         state_ = State::kContent;
         trim_reasoning_separator_ = true;
       } else {
-        std::size_t held = HeldMarkerPrefix(pending_);
+        std::size_t held = Held(final);
         for (std::size_t len = std::min(pending_.size(), kThinkEnd.size() - 1);
              len > 0; --len) {
           if (kThinkEnd.starts_with(pending_.substr(pending_.size() - len))) {
@@ -1565,8 +1609,7 @@ public:
         return true;
       }
 
-      const std::size_t held = HeldMarkerPrefix(pending_);
-      const std::size_t ready = pending_.size() - held;
+      const std::size_t ready = pending_.size() - Held(final);
       if (ready > 0 && !emit_piece_(pending_.substr(0, ready), false)) {
         return false;
       }
@@ -1575,6 +1618,20 @@ public:
     }
 
     return true;
+  }
+
+  // Bytes at the end of pending_ that more text must decide: a marker
+  // prefix, and, until the last piece, a span that only the final bytes
+  // close. The next piece can reopen it, which makes a call marker inside
+  // it markup after all, and streamed bytes cannot be taken back.
+  [[nodiscard]] std::size_t Held(bool final) const {
+    std::size_t held = HeldMarkerPrefix(pending_);
+    std::size_t provisional = std::string_view::npos;
+    if (!final)
+      InCodeSpan(pending_, pending_.size(), &provisional);
+    if (provisional != std::string_view::npos)
+      held = std::max(held, pending_.size() - provisional);
+    return held;
   }
 
   bool Finish(bool hide_tool_markup) {

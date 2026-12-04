@@ -15,6 +15,10 @@ Second sweep, 2026-11-30, from fork base `aea665bc`: upstream PR #1459
 (`524c5bd0`, single-user Flash-Next decode) plus the rest of `cead7b61..main`
 through Nov 30. Those items continue the numbering as **P10-P19**.
 
+Third sweep, 2026-12-03, from fork base `7bd9134f`: upstream
+`f816a9bf..a23fa635` (24 commits). Two fixes were ported as **P22** and
+**P23**; the rest of the window is recorded in the 2026-12-03 sweep section.
+
 ## How to fetch upstream diffs in this repo
 
 The review clones under `%LOCALAPPDATA%\Temp\opencode` (`gufo-linux`,
@@ -812,6 +816,138 @@ near L ≈ 5 (`a^L` where the marginal acceptance is worth one row); 7 is
 already past it. Raising acceptance itself needs a draft tree or a wider draft
 model (`AGENT-SESSION.md`: "no flag moved it"), which is model work, not a
 port.
+
+## Sweep 2026-12-03: upstream `f816a9bf..a23fa635`
+
+24 commits, 2026-12-02 to 2026-12-03. Two are real fixes in code this fork
+shares; neither is a kernel micro-optimisation, so the 99 %-of-bandwidth
+conclusion above still applies. The other 22 either touch a subsystem this
+fork does not have, another model, or the Rust/CLI serving stack.
+
+### P22 — Clean up executor state after a failed forward (upstream `524dc482`, PR #1596)
+
+Status: **ported 2026-12-03** in
+`src/models/qwen38_flash_next/kernels/rocm/executor.cpp` (the
+`PinnedInputGuard` inside `Executor::Forward`, around line 3844). No throughput
+claim; this is a correctness fix for the next request.
+
+Pre-change the guard only called `hipStreamSynchronize(stream_)` when the
+forward did not complete. That drained readers of the pinned input buffers but
+left three kinds of state from the failed pass alive:
+
+- the n-gram/PLE reader could still be writing pinned rows (`ple_pending_`), so
+  the next pass could overwrite or consume a half-written buffer;
+- deferred residual/MoE work (`defer_residual_`, `res_deferred_`,
+  `moe_pending_`) could be picked up by the next pass;
+- the ready Q8 staging and a pending combine could still describe the failed
+  pass (`DropReadyQ8()`).
+
+The guard now holds `this`; on failure it waits for `WaitPle(nullptr)` when
+needed, synchronizes the execution stream, clears all three deferred flags, and
+drops the ready Q8 rows plus the pending combine. Successful forwards are
+unchanged: they already synchronize below and set `completed`.
+
+Verification: release and gpu-test builds pass, and the 16
+`qwen38_flash_next.*` tests pass. The failure path itself was not fault-injected;
+the change is small enough to review directly, but a future test that forces a
+mid-forward failure would close that gap.
+
+### P23 — Continue a greedy prompt-lookup copy past committed history (upstream `15f8dcf5`, PR #1601)
+
+Status: **ported 2026-12-03** in
+`src/models/qwen38_flash_next/engine.cpp`, `Session::AppendLookup` (around line
+1346). Functional acceptance fix, no A/B timing yet.
+
+The old copy was capped by both the request's chain room and
+`lookup_.IndexedTokens() - match.start`, and read every proposal from
+`tokens_[match.start + count]`. For a greedy request the index reaches the
+committed history, so a repeated token or a short cycle can only copy one period
+per cycle: the match is one period back, the available window ends at the
+history boundary, and the copy never reaches the copy-first or wide-copy widths.
+Padding, separators, and repeated JSON/list content are exactly that shape.
+
+The new code distinguishes the indexed source from the committed history:
+
+```cpp
+const std::size_t history = tokens_.size();
+const std::size_t indexed = lookup_.IndexedTokens();
+const std::size_t room = cap - pending.chain.size();
+const std::size_t available = pending.sampled || indexed < history
+                                  ? std::min(room, indexed - match.start)
+                                  : room;
+...
+const std::size_t at = match.start + count;
+const std::int32_t token =
+    at < history ? tokens_[at] : pending.chain[at - history];
+```
+
+A sampled request still indexes only its prompt, so its copy stays inside that
+source; only greedy requests continue past the history into the chain they are
+already proposing to verify. This is the upstream #1601 shape, with this fork's
+existing `long_match` handling in `Find()` preserved.
+
+Functional smoke test, one server, `--speculative mtp --prompt-lookup`,
+`temperature 0`, `ignore_eos`:
+
+| Prompt | Generated | Draft accepted | Lookup accepted |
+| --- | ---: | ---: | ---: |
+| `0, ` repeated 400× | 128 | 109/109 | 102/102 |
+| `1, 2, ` repeated 300× | 96 | 81/81 | 74/74 |
+
+Both outputs continued the requested cycle and never fell back to prose. This
+proves the copy now reaches the wide path; it does not measure a general decode
+gain, because non-repetitive text still stops at the first mismatch. There is no
+unit test for this path: `prompt_lookup_test.cpp` is not registered in CMake and
+only exercises `PromptLookup`, not `Session::AppendLookup`.
+
+### Rest of the 2026-12-03 window
+
+| Upstream | Finding |
+| --- | --- |
+| `11fcfbf2` #1607 | Cache captures off the execution stream while a peer records a decode graph. Needs DFlash2/continuation capture state; absent here. |
+| `dbda78d7` #1550 | incoai's DFlash2 drafter. Same 5.3k-line subsystem already scoped out in the 2026-12-02 open-PR section; not a cherry-pick. |
+| `a23fa635` #1605 | Cache keeps a resumed conversation's newest disk checkpoint. Upstream cache/runtime path; the local continuation cache has a different shape. |
+| `e4b3dd8f` #1562 | State page pool shared across threads. Demand-mapped/state-page subsystem absent here. |
+| `dccecaa7` #1593, `e610a778` #1576 | DiskStore claim index/refcounts and eviction rescans. Upstream cache store absent here. |
+| `7afd6609` #1544 | Remap barrier for reused given-back addresses. Upstream memory/remap path absent here. |
+| `9b41ed0c` #1587, `4e48fd90` #1583, `e172a00f` #1585, `f81a286a` #1590, `352f84c8` #1582, `6c1be212` #1580 | Rust/CLI serving split. This fork's CLI and HTTP layer are not that code. |
+| `2ea1987c` #1592 | CPU sampler numeric core moved to Rust. No local Rust sampler core. |
+| `223dd019` #1589, `f7bd605e` #1573 | inkling2 prefill and DSpark removal. Other model. |
+| `78c3a465` #1588 | Loom SDK 0.3.0. Other subsystem. |
+| `3beb9e71` #1581, `fddf55f6` #1572, `37a2d122` #1575, `fa9ae3f7` #1574 | Devlab timing, functional tests, test mirroring, and `src/core` split. Infrastructure/layout only. |
+| `ca42c176` | Release 0.39.0. No code finding. |
+
+### Open PRs at `a23fa635`
+
+- **#1608, I4R128 rotated 4-bit experts (Halogen):** the only open PR that
+  targets Flash-Next weights. It is a new quant format plus loader/kernel path
+  (about 1.9k added lines) for a Halogen-format checkpoint, not a drop-in change
+  for the current UD-Q4_K_XL file. It reports lower memory (96.6 GB vs 111.3 GB
+  file, 72.2 GB vs 85.9 GB GPU) with mixed decode results. Revisit only if the
+  user wants that checkpoint; do not port it as a generic speed fix.
+- **#1610, live cache frontier across image turns:** needs the extension
+  `TextPromptContext`/runner split that this fork does not have.
+- **#1584, provisional call-markup span in the Rust parser:** our parser and
+  streaming filter are `src/cli/serve/openai_chat.cpp`, not the Rust
+  `generation_parse` crate.
+- **#1559 MixerHeads:** parameterises local mixer head counts; no measured win
+  and no local need for the extra surface.
+- **#1561 Stages lifecycle hooks, #1538/#1535-1537 LoRA, #1036 runtime residual
+  projection, #1027 chat-template extensions:** upstream extension/runtime or
+  per-request adapter surfaces absent here.
+- **#1603/#1604 Q8_0 KV:** inkling2 and Qwen3.8 27B, not Flash-Next.
+- **#1606 loom logits, #1598 Rust video jobs, #1612 Linux CI, #1363 state page
+  reclaim, #1497 prefill fit, #1560 cache observer, #682 gfx1150:** other
+  model/subsystem or a non-production target (`gfx1150`).
+
+Local hygiene: `check-format.py --fix` with clang-format 21.1.8 also realigns
+the comment columns in `src/models/qwen38_flash_next/mtp_costs.hpp`; the cost
+values are unchanged. That file was already unformatted at `7bd9134f`, so the
+alignment is carried only to keep the repository-wide check green.
+
+No new libosmos/basalt/strata sweep was done in this pass. The existing
+"Do not port" table below still applies; the upstream window contained no
+transferable kernel or serving change beyond P22/P23.
 
 ## What is left, if anything is
 

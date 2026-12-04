@@ -41,16 +41,18 @@ struct Conversion {
   std::size_t source_bytes{0};
 };
 
-/// Re-encodes Q6_K rows as Q8_0 (fp16 scale + 32 int8 per block).
-/// Q8_0's per-32 step is about a quarter of Q6_K's per-16 step, so the added
-/// rounding is small next to the Q6_K quantization it sits on.
-void Q6KRowsToQ8_0(const std::uint8_t* src, std::uint8_t* dst, std::size_t rows,
-                   std::size_t cols) {
-  const std::size_t src_row = cols / 256 * 210;
+using DequantizeRowFn = void (*)(const void*, float*, std::size_t);
+
+/// Re-encodes K-quant rows as Q8_0 (fp16 scale + 32 int8 per block).
+/// Q8_0's per-32 step is about a quarter of the K-quant per-16 step, so the
+/// added rounding is small next to the quantization it sits on.
+void RowsToQ8_0(const std::uint8_t* src, std::uint8_t* dst, std::size_t rows,
+                std::size_t cols, std::size_t src_row,
+                DequantizeRowFn dequantize) {
   const std::size_t dst_row = cols / 32 * 34;
   std::vector<float> values(cols);
   for (std::size_t r = 0; r < rows; ++r) {
-    gufo::quant::DequantizeQ6_K(src + r * src_row, values.data(), cols);
+    dequantize(src + r * src_row, values.data(), cols);
     std::uint8_t* out = dst + r * dst_row;
     for (std::size_t b = 0; b < cols / 32; ++b) {
       const float* x = values.data() + b * 32;
@@ -287,21 +289,23 @@ struct Uploader {
     return d;
   }
 
-  /// A Q6_K matrix (the output head of unsloth UD-IQ4_XS) re-encoded as
-  /// Q8_0 on the host, so it runs on the tuned Q8_0 dense tier instead of a
-  /// path the HIP kernels do not have.
-  DeviceTensor CopyQ6KAsQ8_0(const TensorRef& t) {
+  /// A Q6_K/Q5_K matrix (the output head or embedding of unsloth UD-IQ4_XS,
+  /// or routed expert down matrices) re-encoded as Q8_0 on the host, so it
+  /// runs on the tuned Q8_0 dense/routed tier instead of a path the HIP
+  /// kernels do not have.
+  DeviceTensor CopyKQuantAsQ8_0(const TensorRef& t, std::size_t src_row,
+                                DequantizeRowFn dequantize) {
     DeviceTensor d;
     if (t.empty() || !ok) {
       return d;
     }
-    if (t.cols % 256 != 0 || t.experts != 1) {
-      Fail("Q6_K tensor " + std::string(t.name) + " has an unsupported shape");
+    if (t.cols % 256 != 0) {
+      Fail(std::string(t.name) + " has an unsupported shape");
       return d;
     }
-    const std::size_t src_row = t.cols / 256 * 210;
     const std::size_t dst_row = t.cols / 32 * 34;
-    const std::size_t size = dst_row * t.rows;
+    const std::size_t matrix = dst_row * t.rows;
+    const std::size_t size = matrix * t.experts;
     void* ptr = nullptr;
     if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
       Fail("hipMalloc failed for " + std::string(t.name));
@@ -314,23 +318,29 @@ struct Uploader {
     std::vector<std::uint8_t> host(kChunkRows * dst_row);
     const std::size_t workers =
         std::max<std::size_t>(1, std::thread::hardware_concurrency());
-    for (std::size_t r0 = 0; r0 < t.rows; r0 += kChunkRows) {
-      const std::size_t rows = std::min<std::size_t>(kChunkRows, t.rows - r0);
-      const std::size_t per = (rows + workers - 1) / workers;
-      std::vector<std::jthread> pool;
-      for (std::size_t w = 0; w < workers && w * per < rows; ++w) {
-        const std::size_t begin = w * per;
-        const std::size_t count = std::min(per, rows - begin);
-        pool.emplace_back([&, begin, count] {
-          Q6KRowsToQ8_0(src + (r0 + begin) * src_row,
-                        host.data() + begin * dst_row, count, t.cols);
-        });
-      }
-      pool.clear();
-      if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + r0 * dst_row, host.data(),
-                    rows * dst_row, hipMemcpyHostToDevice) != hipSuccess) {
-        Fail("upload failed for " + std::string(t.name));
-        return d;
+    for (std::size_t e = 0; e < t.experts; ++e) {
+      const auto* e_src = src + e * t.rows * src_row;
+      const std::size_t e_dst = e * matrix;
+      for (std::size_t r0 = 0; r0 < t.rows; r0 += kChunkRows) {
+        const std::size_t rows = std::min<std::size_t>(kChunkRows, t.rows - r0);
+        const std::size_t per = (rows + workers - 1) / workers;
+        std::vector<std::jthread> pool;
+        for (std::size_t w = 0; w < workers && w * per < rows; ++w) {
+          const std::size_t begin = w * per;
+          const std::size_t count = std::min(per, rows - begin);
+          pool.emplace_back([&, begin, count] {
+            RowsToQ8_0(e_src + (r0 + begin) * src_row,
+                       host.data() + begin * dst_row, count, t.cols, src_row,
+                       dequantize);
+          });
+        }
+        pool.clear();
+        if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + e_dst + r0 * dst_row,
+                      host.data(), rows * dst_row,
+                      hipMemcpyHostToDevice) != hipSuccess) {
+          Fail("upload failed for " + std::string(t.name));
+          return d;
+        }
       }
     }
     (void)hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin);
@@ -338,7 +348,7 @@ struct Uploader {
     d.type = core::GgmlType::kQ8_0;
     d.cols = static_cast<std::uint32_t>(t.cols);
     d.rows = static_cast<std::uint32_t>(t.rows);
-    d.experts = 1;
+    d.experts = static_cast<std::uint32_t>(t.experts);
     max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     return d;
   }
@@ -538,7 +548,11 @@ struct Uploader {
   void Experts(const LayerWeights& l, DeviceLayer& d) {
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
-    d.ffn_down_exps = Copy(l.ffn_down_exps);
+    d.ffn_down_exps = l.ffn_down_exps.type == core::GgmlType::kQ6_K
+                          ? CopyKQuantAsQ8_0(l.ffn_down_exps,
+                                             l.ffn_down_exps.cols / 256 * 210,
+                                             gufo::quant::DequantizeQ6_K)
+                          : Copy(l.ffn_down_exps);
   }
 };
 
@@ -603,8 +617,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return false;
   };
   const auto layer_supported = [&](const LayerWeights& l) {
+    // Routed Q6_K downs are requantized to Q8_0 by Experts().
     return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
+           (l.ffn_down_exps.type == core::GgmlType::kQ6_K ||
+            supported(l.ffn_down_exps));
   };
   if (!supported(w.token_embd) || !supported(w.output) ||
       !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
@@ -725,7 +741,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   Uploader up{*stager,           conversions,     m->allocations_, m->bytes_,
               m->max_half_cols_, m->max_q8_cols_, error_msg};
   const auto head = [&](const TensorRef& t) {
-    return t.type == core::GgmlType::kQ6_K ? up.CopyQ6KAsQ8_0(t) : up.Copy(t);
+    if (t.type == core::GgmlType::kQ6_K)
+      return up.CopyKQuantAsQ8_0(t, t.cols / 256 * 210,
+                                 gufo::quant::DequantizeQ6_K);
+    if (t.type == core::GgmlType::kQ5_K)
+      return up.CopyKQuantAsQ8_0(t, t.cols / 256 * 176,
+                                 gufo::quant::DequantizeQ5_K);
+    return up.Copy(t);
   };
   // Tuning::hot_first_upload: allocation order decides placement. Once most
   // of the GPU memory is taken, later allocations get slower memory (up to

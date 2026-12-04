@@ -150,6 +150,24 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
       "", "--speculative", "MODE",
       "Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off",
       "Speculative", parse_speculative_backend);
+  parser.AddCustomOption(
+      "", "--spec-mode", "MODE",
+      "Speculative mode: off, or target to keep the MTP state resident "
+      "without drafting",
+      "Speculative",
+      [&opt](std::string_view, std::string_view value,
+             std::string* error) -> bool {
+        if (value == "off") {
+          opt.spec_mode.clear();
+        } else if (value == "target") {
+          opt.spec_mode = value;
+        } else {
+          if (error != nullptr)
+            *error = "Unknown spec mode: " + std::string(value);
+          return false;
+        }
+        return true;
+      });
   parser.AddOption("", "--dflash-model", "PATH",
                    "Path to Qwen DFlash2 GGUF file", "Speculative",
                    &opt.dflash_model_path);
@@ -689,6 +707,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
               opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
           .max_draft_tokens = opt.draft_tokens,
           .vision_model_path = opt.vision_model_path,
+          .mtp_drafting = opt.spec_mode != "target",
           .prompt_lookup = opt.prompt_lookup,
           .loop_adapter_path = opt.loop_adapter_path,
           .loop_passes = opt.loop_passes,
@@ -910,6 +929,11 @@ static std::optional<PromptOptions> ParseTextOptions(
   if (backend == "mtp" && opt.mtp_model_path.empty()) {
     if (error_msg != nullptr)
       *error_msg = "MTP requires --mtp-model";
+    return std::nullopt;
+  }
+  if (opt.spec_mode == "target" && backend != "mtp") {
+    if (error_msg != nullptr)
+      *error_msg = "--spec-mode target requires --speculative mtp";
     return std::nullopt;
   }
 

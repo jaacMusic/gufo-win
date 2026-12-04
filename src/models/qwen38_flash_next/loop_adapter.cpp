@@ -335,8 +335,12 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
   if (!sidecar) {
     return std::nullopt;
   }
+  // The v3.1 merged adapter omits `arch`; its tensor layout still pins
+  // qwen4_exp, so accept an absent field but reject a different one.
+  const json::Value* arch = sidecar->find("arch");
   if (!RequireNumber(*sidecar, "version", 3, "loop adapter", error) ||
-      !RequireString(*sidecar, "arch", "qwen4_exp", "loop adapter", error)) {
+      (arch != nullptr &&
+       !RequireString(*sidecar, "arch", "qwen4_exp", "loop adapter", error))) {
     return std::nullopt;
   }
   const json::Value* loop = sidecar->find("loop_config");
@@ -384,7 +388,8 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
       !RequireNumber(*loop, "loop_cd_omega", 0.0, "loop config", error) ||
       !RequireBool(*loop, "per_pass_conditioning", true, "loop config",
                    error) ||
-      !RequireBool(*loop, "fp32_lora_eval", false, "loop config", error) ||
+      (loop->find("fp32_lora_eval") != nullptr &&
+       !RequireBool(*loop, "fp32_lora_eval", false, "loop config", error)) ||
       !RequireString(*loop, "mode", "gated_workspace", "loop config", error)) {
     return std::nullopt;
   }

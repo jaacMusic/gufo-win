@@ -126,3 +126,16 @@ gufo-server-log.txt
 /build_out.txt
 /log.txt
 /out.txt
+/bench_help.txt
+/bench_out.txt
+/bench_output.txt
+/chat.txt
+/env.txt
+/health.txt
+/new_haiku.txt
+/new_haiku_err.txt
+/output.txt
+/serve.log.txt
+/serve_err.txt
+/serve_out.txt
+/targets.txt

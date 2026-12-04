@@ -730,6 +730,14 @@ if (BUILD_TESTING)
   add_test(NAME ggml_gemm_parity_test COMMAND ggml_gemm_parity_test)
   set_tests_properties(ggml_gemm_parity_test PROPERTIES LABELS "cpu;core;quant")
 
+  add_executable(ggml_block_layout_parity_test
+    tests/core/ggml_block_layout_parity_test.cpp)
+  target_link_libraries(ggml_block_layout_parity_test PRIVATE gufo_core)
+
+  add_test(NAME ggml_block_layout_parity_test COMMAND ggml_block_layout_parity_test)
+  set_tests_properties(ggml_block_layout_parity_test PROPERTIES
+    LABELS "cpu;core;quant")
+
   add_executable(exact_token_test tests/quality/exact_token_test.cpp)
   target_link_libraries(exact_token_test PRIVATE gufo_core)
   add_test(NAME exact_token_test COMMAND exact_token_test)

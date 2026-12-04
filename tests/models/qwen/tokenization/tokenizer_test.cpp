@@ -214,6 +214,35 @@ void TestGgufTokenizerLoading() {
          "Qwen tool-response markers are parsed as special tokens");
 }
 
+void TestQwen4IgnoreMerges() {
+  std::vector<std::string> vocab;
+  vocab.reserve(257);
+  for (int i = 0; i < 256; ++i) {
+    vocab.emplace_back(1, static_cast<char>(i));
+  }
+  vocab.emplace_back("hello");
+  const auto encode = [&](const char* pre) {
+    GgufTokenizerBuilder builder;
+    builder.AddMetadataString("tokenizer.ggml.model", "gpt2");
+    builder.AddMetadataString("tokenizer.ggml.pre", pre);
+    builder.AddMetadataStringArray("tokenizer.ggml.tokens", vocab);
+    auto binary = builder.Build();
+    std::string error;
+    auto reader = gufo::core::GgufReader::OpenMemory(binary.data(),
+                                                     binary.size(), &error);
+    Expect(reader != nullptr, error);
+    auto tokenizer =
+        gufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &error);
+    Expect(tokenizer != nullptr, error);
+    return tokenizer->Encode("hello");
+  };
+  const auto qwen4 = encode("qwen4");
+  Expect(qwen4.size() == 1 && qwen4[0] == 256,
+         "qwen4 ignores merges for a whole-word token");
+  Expect(encode("qwen35").size() > 1,
+         "qwen35 still applies byte-level BPE to the same word");
+}
+
 void TestStopTokensFollowVocabulary() {
   const std::vector<std::string> vocab{"text", "<|endoftext|>", "<|im_start|>",
                                        "<|im_end|>", "<|image_pad|>"};
@@ -394,6 +423,7 @@ int main() {
   std::cout << "Running QwenTokenizer unit tests...\n";
   TestDirectVocabularyTokenizer();
   TestGgufTokenizerLoading();
+  TestQwen4IgnoreMerges();
   TestStopTokensFollowVocabulary();
   TestUnicodeContractionBoundary();
   TestEmptyAndSpecialEdgeCases();

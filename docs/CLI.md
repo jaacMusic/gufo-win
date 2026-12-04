@@ -96,6 +96,9 @@ seed. Speed depends on acceptance and verification cost.
 - `speculative` — `dflash2` for Qwen3.8-27B, `dspark` for DeepSeek V4 Flash,
   `mtp` for models with a supported MTP head, or `off`. HTTP serving
   supports `dflash2`, `dspark`, and Flash-Next `mtp`.
+- `specMode` — `off` (default), or `target`: keep the MTP head loaded and its
+  state resident, but draft nothing — purely autoregressive decoding inside a
+  speculative session. Requires `speculative mtp`.
 - `dflashModel` — path to the DFlash2 companion draft.
 - `dsparkModel` — path to the DSpark support GGUF.
 - `mtpModel` — path to the MTP draft model.

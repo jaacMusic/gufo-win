@@ -56,6 +56,9 @@ struct TextSpeculativeConfig {
   bool prompt_lookup{false};
   /// Draft head 2-bit screening proxy (Qwen3.8-Flash-Next); on by default.
   bool mtp_head_proxy{true};
+  /// False keeps the MTP session resident but decodes autoregressively only
+  /// (`--spec-mode target`); on by default.
+  bool mtp_drafting{true};
 };
 
 struct TextDiskCacheConfig {

@@ -1211,6 +1211,10 @@ int main() {
     ok = Ok(Run(q::WeightType::kQ8_0, 3000, 1, 64, 2560, 640, 0x0C0FFEE0U,
                 64)) &&
          ok;
+    // Q5_K down view at the 64-token tile (Qwen4's down experts).
+    ok = Ok(Run(q::WeightType::kQ5_K, 3000, 1, 64, 2048, 512, 0x5A5A0002U,
+                64)) &&
+         ok;
     // Ragged rows against the 128-row tile and a tiny batch.
     ok = Ok(Run(q::WeightType::kQ4_K, 40, 4, 8, 201, 512, 0xDEADBEEFU)) && ok;
     // The 16-row tile (small buckets) on every type.

@@ -137,7 +137,6 @@ handle the extra states. The serve gate that disabled MTP was removed and
   running unlooped. Single-session `Forward` (decode, prefill, MTP verify)
   does. Concurrent looped sessions fail with "batched decode does not support
   the loop adapter".
-- `ForwardWide` is declared but unused; it also has no loop path.
 - No GPU snapshot round-trip or rollback test exists for the loop. Prefill
   quality is covered by `qwen38_flash_next_gpu_probe --reference
   --loop-adapter <ckpt_final.safetensors> [--loop-passes N]`, which compares

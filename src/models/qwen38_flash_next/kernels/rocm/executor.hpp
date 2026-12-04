@@ -267,7 +267,7 @@ public:
                                        float* logits,
                                        std::string* error_msg) const;
   /// Rows a single session may verify at once when every proposal after the
-  /// anchor is copied from its history (ForwardWide), or 0 without MTP.
+  /// anchor is copied from its history, or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
   /// Rows one decode batch may carry at once: at or below this width every
   /// request keeps the decode-route bits of its own lone step, so batched
@@ -284,15 +284,6 @@ public:
   /// Caps max_copy_rows() before any session is created, so the wide
   /// rollback rows fit beside the sessions.
   void LimitCopyRows(std::uint32_t rows) noexcept { copy_rows_cap_ = rows; }
-  /// Verifies one session's chain of up to max_copy_rows() tokens in one
-  /// pass. The shared projections read their weights once for every row;
-  /// recurrent state, attention and PLE run as consecutive segments of at
-  /// most eight rows, so every row has the arithmetic of an ordinary
-  /// verification. Logit rows are selected as after ForwardBatch, and
-  /// Rollback() cuts the chain back to any kept prefix.
-  [[nodiscard]] bool ForwardWide(Session& session,
-                                 std::span<const std::int32_t> tokens,
-                                 std::string* error_msg) const;
   /// Moves kept trunk hidden row `row` to row 0 (the draft block caught up
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,

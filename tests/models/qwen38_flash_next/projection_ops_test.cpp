@@ -261,7 +261,7 @@ void CheckAttentionProjection(const void* weights, const __half* input,
                            static_cast<float*>(actual[1]) + 8,
                            static_cast<__half*>(actual[2]) + 8,
                            static_cast<__half*>(actual[3]) + 8, batch, position,
-                           1e7F, 1e-6F, stream))
+                           1e7F, 1e-6F, 24, 2560, stream))
     throw std::runtime_error("attention fusion rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "attention capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
@@ -290,7 +290,7 @@ void CheckAttentionProjection(const void* weights, const __half* input,
                           static_cast<float*>(actual[1]) + 8,
                           static_cast<__half*>(actual[2]) + 8,
                           static_cast<__half*>(actual[3]) + 8, 0, position,
-                          1e7F, 1e-6F, nullptr))
+                          1e7F, 1e-6F, 24, 2560, nullptr))
     throw std::runtime_error("attention fusion accepted an empty batch");
   CheckHip(hipGraphExecDestroy(replay), "attention graph free");
   CheckHip(hipGraphDestroy(graph), "attention graph definition free");
@@ -324,7 +324,7 @@ void CheckHcDownProjection(const void* w, const void* tiled,
   CheckHip(hipStreamCreate(&stream), "HC stream");
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal),
            "HC capture");
-  if (!q::HcDownF16Gemm(w, tiled, output + 8, batch, stream))
+  if (!q::HcDownF16Gemm(w, tiled, output + 8, batch, 320, 10240, stream))
     throw std::runtime_error("fused HC down rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "HC capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
@@ -344,7 +344,7 @@ void CheckHcDownProjection(const void* w, const void* tiled,
       throw std::runtime_error(
           "fused HC down changed rounding, guards or replay");
   }
-  if (q::HcDownF16Gemm(w, tiled, output + 8, 95, nullptr))
+  if (q::HcDownF16Gemm(w, tiled, output + 8, 95, 320, 10240, nullptr))
     throw std::runtime_error("fused HC down accepted a short batch");
   CheckHip(hipGraphExecDestroy(replay), "HC graph free");
   CheckHip(hipGraphDestroy(graph), "HC graph definition free");

@@ -29,7 +29,10 @@ param(
   [int]$Sessions = 0,
   [int]$MaxPendingPerClient = 0,
   [int]$PrefillChunk = 0,
-  [string]$CacheDiskDir = ""
+  [string]$CacheDiskDir = "",
+  # Scripted runs: full path of one GGUF. It becomes the only menu entry, so
+  # `-Keys 1E` starts it whatever its position in the full list.
+  [string]$Model = ""
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "inventory.ps1")
@@ -133,12 +136,24 @@ $memory = Get-GufoMemory
 $familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2 }
 $targets = @($all | Where-Object { $_.Kind -eq "target" -and $_.MissingShards.Count -eq 0 } |
   Sort-Object @{ Expression = { $familyOrder[$_.Family] } }, Name, @{ Expression = "Bytes"; Descending = $true })
+if ($Model) {
+  # by path; the snapshot folder differs between checkouts, so fall back to the
+  # file name + size (one quant of one model is a unique pair)
+  $leaf = Split-Path $Model -Leaf
+  $len = if (Test-Path -LiteralPath $Model) { (Get-Item -LiteralPath $Model).Length } else { -1 }
+  $one = @($targets | Where-Object { $_.Path -eq $Model })
+  if ($one.Count -eq 0) {
+    # same file in another snapshot: same name and same bytes on disk
+    $one = @($targets | Where-Object { $_.FileName -eq $leaf -and (Get-Item -LiteralPath $_.Path -ErrorAction SilentlyContinue).Length -eq $len })
+  }
+  if ($one.Count -eq 0) { Write-Host "model not found or not servable: $Model" -ForegroundColor Red; exit 1 }
+  $targets = @($one[0])
+}
 
 # Per target: the draft, the vision sidecar and which features apply.
 function Get-Option($Target) {
   $info = Get-GufoFamilyInfo $Target.Family
-  # HF-style model id (repo:quant) when the file came from the HF cache
-  if ($Target.Repo -and $Target.Quant) { $info.ServedName = "$($Target.Repo):$($Target.Quant)" }
+  $info.ServedName = Get-GufoServedName $Target
   $draft = $null; $draftKind = ""
   switch ($Target.Family) {
     "fn" { $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "MTP" } }
@@ -149,10 +164,20 @@ function Get-Option($Target) {
         $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1
         if ($draft) { $draftKind = "DFlash2" }
       }
+      # Qwen4 A3B: its own MTP sidecar (named after the model) over the in-file layer.
+      # Picked by name under the model's folder whatever the inventory could read
+      # from it; an empty placeholder (0 bytes) is skipped until it is downloaded.
+      if ($Target.Arch -eq "qwen4exp") {
+        $root = Split-Path (Split-Path $Target.Path -Parent) -Parent
+        $mtp = @(Get-ChildItem -LiteralPath $root -Recurse -Depth 2 -Filter "*$($Target.Name)*.gguf" -File -ErrorAction SilentlyContinue |
+          Where-Object { $_.FullName -ne $Target.Path -and $_.Length -gt 0 -and $_.Name -notmatch "-\d{5}-of-\d{5}\.gguf$" } |
+          Sort-Object Length | Select-Object -First 1)
+        if ($mtp) { $draft = [pscustomobject]@{ Path = $mtp[0].FullName; FileName = $mtp[0].Name; Bytes = $mtp[0].Length }; $draftKind = "MTP" }
+      }
     }
   }
   $vision = @(Get-GufoCompanions $Target $all "mmproj" | ForEach-Object { $_.Record }) | Select-Object -First 1
-  if (-not $vision -and $Target.Family -eq "a3b") {
+  if (-not $vision -and $Target.Family -eq "a3b" -and $Target.Arch -ne "qwen4exp") {
     # Fine-tunes of Qwen3.6-35B-A3B keep its vision tower: any BF16 Qwen3.6 sidecar.
     $vision = @($all | Where-Object { $_.Kind -eq "mmproj" -and $_.Embedding -eq $Target.Embedding -and
       [int](Get-HeaderValue $_.Header "general.file_type" 32) -eq 32 }) | Select-Object -First 1
@@ -270,7 +295,10 @@ function New-Plan($o, $f) {
         if ($f.Lookup) { $llm += @("--draft-tokens", "7"); $vars["GUFO_QWEN27_LOOKUP"] = "3" } else { $llm += @("--draft-tokens", "3") }
       }
       "a3b" {
-        if ($o.DraftKind -eq "MTP") { $llm += @("--speculative", "mtp", "--draft-tokens", "6") }
+        if ($o.DraftKind -eq "MTP") {
+          $llm += @("--speculative", "mtp", "--draft-tokens", "6")
+          if ($o.Draft) { $llm += @("--mtp-model", $o.Draft.Path) }
+        }
         else { $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path, "--draft-tokens", "7", "--min-draft-tokens", "1") }
       }
     }

@@ -2363,10 +2363,12 @@ public:
                           std::uint32_t max_context, bool use_mtp,
                           std::uint32_t max_draft_tokens,
                           std::string artifact_fingerprint = {},
-                          std::string mtp_fingerprint = {})
+                          std::string mtp_fingerprint = {},
+                          bool mtp_drafting = true)
       : model_(std::move(model)),
         max_context_(max_context),
         use_mtp_(use_mtp),
+        mtp_drafting_(mtp_drafting),
         max_draft_tokens_(max_draft_tokens) {
     if (!artifact_fingerprint.empty()) {
       persistence_ = TextRunnerPersistenceDescriptor{
@@ -2392,9 +2394,10 @@ public:
                 .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = use_mtp_,
-                .batched_multi_token_decode = use_mtp_,
-                .batched_multi_token_decode_max_width = use_mtp_ ? 8u : 0u,
+                .multi_token_decode = use_mtp_ && mtp_drafting_,
+                .batched_multi_token_decode = use_mtp_ && mtp_drafting_,
+                .batched_multi_token_decode_max_width =
+                    (use_mtp_ && mtp_drafting_) ? 8u : 0u,
                 .prefix_reuse = true,
             },
         .persistence = persistence_,
@@ -2893,6 +2896,7 @@ private:
   std::shared_ptr<QwenFlashNextModel> model_;
   std::uint32_t max_context_;
   bool use_mtp_;
+  bool mtp_drafting_;
   std::uint32_t max_draft_tokens_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
 };
@@ -3128,6 +3132,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         .decode_concurrency = static_cast<std::uint32_t>(
             std::clamp<std::size_t>(session_count, 1, 8)),
         .mtp_survival = speculative_config.mtp_survival,
+        .mtp_drafting = speculative_config.mtp_drafting,
         .mtp_relaxed = speculative_config.mtp_relaxed,
         .prompt_lookup = speculative_config.prompt_lookup,
         .draft_vocabulary =
@@ -3565,7 +3570,8 @@ bool InferenceBackend::load(
         speculative_config.backend == TextSpeculativeBackend::kMtp,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
-        disk_cache_config.draft_model_artifact_fingerprint);
+        disk_cache_config.draft_model_artifact_fingerprint,
+        speculative_config.mtp_drafting);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     // This overload has no vision model; the load() that takes one sets it.

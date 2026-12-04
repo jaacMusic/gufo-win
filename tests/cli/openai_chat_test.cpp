@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/image.hpp"
 #include "src/core/json.hpp"
 
 namespace {
@@ -528,6 +529,44 @@ void TestToolCallLiteralsInCodeStayText() {
   Expect(
       called.body.find(R"("finish_reason":"tool_calls")") != std::string::npos,
       "a tool call after the closing fence is still structured");
+
+  // A piece that ends on the delimiter closing a span around a call must
+  // not stream it: the next piece can lengthen the backtick run or disprove
+  // the closing fence, and streamed bytes cannot be taken back.
+  const std::string call =
+      "<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n"
+      "</parameter>\n</function>\n</tool_call>";
+  struct Reopened {
+    std::vector<std::string> pieces;
+    bool reasoning;
+  };
+  const Reopened reopened[] = {
+      {{"Use `" + call + "`", "`", " more"}, false},
+      {{"```\n" + call + "\n```", "  ", "python"}, false},
+      {{"Use `" + call + "`", "</think> done"}, true},
+  };
+  for (const auto& [pieces, reasoning] : reopened) {
+    FakeBackend holder;
+    holder.pieces = pieces;
+    const auto held = gufo::server::HandleOpenAiChat(
+        Request(std::string("{\"model\":\"test-model\",\"messages\":[{\"role\":"
+                            "\"user\",\"content\":\"document the tool\"}],"
+                            "\"tools\":") +
+                tools + (reasoning ? R"(,"reasoning":{"enabled":true})" : "") +
+                R"(,"tool_choice":"auto","stream":true})"),
+        holder);
+    std::string output = held.body;
+    if (held.streaming_body) {
+      held.streaming_body([&](std::string_view piece) {
+        output += piece;
+        return true;
+      });
+    }
+    Expect(output.find(R"("finish_reason":"tool_calls")") != std::string::npos,
+           "the reopened span's call is still structured: " + output);
+    Expect(output.find("<tool_call>") == std::string::npos,
+           "the reopened span's markup never streamed: " + output);
+  }
 }
 
 void TestParallelCallSeparatorIsNotContent() {
@@ -1617,7 +1656,7 @@ void TestAggregateImageLimit() {
   body["messages"] = gufo::json::Value::array();
   const auto message = gufo::json::parse(R"({"role":"user","content":[
     {"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]})");
-  for (unsigned i = 0; i < 17; ++i)
+  for (std::size_t i = 0; i < gufo::core::kMaxRequestImages + 1; ++i)
     body["messages"].push_back(message);
   const auto response =
       gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
@@ -1965,6 +2004,7 @@ int main() {
   TestToolChoiceEnforcement();
   TestStreamingIsLive();
   TestStreamingWithoutUsage();
+  TestChatUsageReportsReasoningTokens();
   TestUtf8Output();
   TestCachedPrefillMetrics();
   TestBackendSamplingDefaults();

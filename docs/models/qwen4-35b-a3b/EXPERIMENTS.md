@@ -1,0 +1,119 @@
+# Qwen4-35B-A3B experiments
+
+Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
+
+## One engine, profile whitelist
+
+**Tried:** a second executor for Qwen4. **Chosen:** add `qwen4_35b_a3b` next to
+`qwen38_flash_next` in `Config::FromGguf` and share the executor.
+
+The architecture, recurrent/QSA layout, hyper-connections, router, PLE and MTP
+are the same code with different constants. A second engine would duplicate the
+largest and least stable part of the model. The directory name
+`qwen38_flash_next` is kept to avoid a wide mechanical rename; the profile table
+is the supported-model list.
+
+The tradeoff is that geometry checks are centralized and must be extended
+deliberately. A model outside both profiles is rejected instead of silently
+running with a guessed shape.
+
+## Fused tensor views, not copies
+
+**Tried:** materialize the fused HC/QKV/gate/beta/alpha tensors as separate
+buffers. **Chosen:** `Binder::Rows` creates sub-ranges of the mapped tensor.
+
+The converter concatenates whole output rows, so a row offset is exact for the
+K-quant formats involved. Views avoid a copy, avoid extra load memory and keep
+the old code's `TensorRef` interface. The risk is a wrong row order; it is
+pinned by the llama.cpp converter's merge order and checked by the fact that
+load and generation produce coherent text.
+
+## Q5_K token embedding to Q8_0
+
+**Tried:** teach the embedding path Q5_K. **Chosen:** re-encode to Q8_0 at load.
+
+`SmallType` is the embedding kernel's compact format set (BF16/F16/Q8_0/F32).
+Adding Q5_K there would touch every embedding consumer for one tensor. The
+conversion costs about 0.2 GiB and a small amount of rounding. A native Q5_K
+embedding path remains future work if the memory or accuracy becomes material.
+
+## Q6_K routed-down experts to Q8_0
+
+**Tried:** leave Q6_K for the generic routed kernel. **Chosen:** re-encode the
+eight Q6_K `ffn_down_exps` tensors to Q8_0.
+
+No production routed kernel reads Q6_K; the first smoke test failed at
+`blk.32.ffn_down_exps.weight`. Conversion reuses the existing Q6_K row
+dequantizer with expert-major addressing. Q8_0 is accepted by `WmmaExperts` and
+the generic path. Cost is about 0.5 GiB plus rounding, deterministic per load.
+
+## Qwen4 fast paths
+
+**Tried:** keep the generic kernels for the first working port.
+**Chosen:** once the port passed, extend the specialized paths to the Qwen4
+geometry, following upstream's Qwen4 pass (gufo#1614).
+
+| Change | Geometry | Effect |
+| --- | --- | --- |
+| `WmmaCausalAttention` packs 4 queries x 8 heads | 16 heads / 2 KV | most of the prefill gain |
+| Fused attention, SSM+conv, HC down and HC mix prefill GEMMs | 2048 hidden, 256 rank, 12288 SSM rows | rest of the prefill gain |
+| One-launch HC decode mixer | rank 256 | decode at depth 0 |
+| Q5_K in the routed down kernel at 64-token tiles | expert_ff 512 | prefill at depth |
+| Q5_K down view, four rows per wave in MMQ | layers 0-7 (IQ4_XS gate/up) | prefill at depth |
+
+Registered bench (`-p 2048 -n 128 -r 2`, UD-Q4_K_M, AR): 1453 -> 2743 pp2048,
+53.2 -> 61.6-63.0 tg128 at depth 0; 1650 -> 1982 pp, 57.4 -> 58.6 tg at 8192;
+1496 -> 1809 pp, 52.9 -> 54.8 tg at 32768.
+
+Decode now beats upstream's published Qwen4 numbers at depth 0 and 8192.
+Prefill is still behind at depth because the sparse indexer path is the general
+one; that is not a Qwen4-specific gap.
+
+## Reviewed and not taken
+
+- **Native Q6_K output head** (+3% upstream): the UD-Q4_K_M output head is
+  Q8_0, so the path would never run.
+- **F16 SSM output-projection route** (+0.6-0.9% upstream): needs an
+  `input_stride` dense variant this executor never calls.
+- **Built-in MTP from `blk.40`** (upstream: +8%, saves the 2 GiB sidecar): the
+  built-in block is Q5_K and dense Q5_K has no decode kernel here; it needs
+  upstream's load-time Q8_0 re-encode. The Q8_0 sidecar already gives the
+  speedup, so the loader stays sidecar-only.
+- **MTP draft vocabulary 65,536** and **unrolled Q6_K head GEMV**: rejected
+  upstream; not repeated.
+
+## Tokenizer `qwen4`
+
+**Tried:** treat `qwen4` like `qwen35`. **Chosen:** same splitting, plus an
+exact-token check before BPE.
+
+llama.cpp maps both pre-tokenizer names to QWEN35 but enables `ignore_merges`
+only for `qwen4`. The test uses a word that is one whole token but would be
+split by BPE: `qwen4` must emit the whole token, `qwen35` must not. The old
+behavior is unchanged.
+
+## Chat template deferred
+
+**Tried:** recognize the Qwen4 template in the same change. **Chosen:** defer it
+and document the fallback.
+
+The template changes system-prompt text, reasoning framing, tool-call XML and
+generation prompt. Recognizing the hash without implementing those semantics
+would be worse than the current explicit legacy path. Load and HTTP generation
+work now; template work is a separate, testable change.
+
+## MTP sidecar
+
+**Tried:** read the MTP block from `blk.40` in the target GGUF. **Chosen:** keep
+the existing sidecar flow.
+
+The target contains a nextn block, but the loader intentionally binds only the
+trunk and `MtpWeights::Bind` expects a separate reader. The Q8_0 sidecar passes
+the same profile and `MtpMatches`, so no new code path is needed. Loading MTP
+from the target would be a separate feature, not a Qwen4 requirement.
+
+## Qwen3.8 compatibility
+
+No old profile value, tensor name fallback or Qwen35 tokenizer branch was
+removed. The config test still covers the old profile. A full Qwen3.8 run is a
+release check, not a reason to duplicate code paths during the port.

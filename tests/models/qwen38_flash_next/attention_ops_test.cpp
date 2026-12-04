@@ -232,11 +232,13 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
 /// Runs the per-token reference and the fused WMMA route over the same
 /// cache and reports the worst absolute error of the gated context.
 double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
-               std::uint32_t seed, bool sparse = false, bool bounded = false) {
+               std::uint32_t seed, bool sparse = false, bool bounded = false,
+               std::uint32_t heads = kHeads) {
   const std::uint32_t n_kv = start_pos + n_tokens;
   const std::uint32_t max_blocks = (n_kv + kRatio - 1) / kRatio;
   const std::uint32_t mask_words = (max_blocks + 31) / 32;
-  const std::size_t q_count = static_cast<std::size_t>(n_tokens) * kQWidth;
+  const std::size_t q_count =
+      static_cast<std::size_t>(n_tokens) * heads * kDim;
   const std::size_t kv_count = static_cast<std::size_t>(n_kv) * kKvWidth;
 
   const auto qv = MakeValues(q_count, seed, 4.0F);
@@ -295,7 +297,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   const std::uint32_t* mask_ptr = masked ? d_mask.get() : nullptr;
 
   q::Attention(d_q.get(), d_k.get(), d_v.get(), mask_ptr, mask_words,
-               d_ref.get(), nullptr, 1, n_tokens, d_pos.get(), kHeads, kKvHeads,
+               d_ref.get(), nullptr, 1, n_tokens, d_pos.get(), heads, kKvHeads,
                kDim, kRatio, nullptr);
   q::SigmoidMul(d_ref.get(), d_gate.get(), q_count, nullptr);
   // The split-key form of the reference must match its single-block form
@@ -303,11 +305,11 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   {
     constexpr std::uint32_t kSplits = 8;
     HipBuffer<float> d_split(q_count);
-    HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * kHeads *
+    HipBuffer<float> d_partials(static_cast<std::size_t>(n_tokens) * heads *
                                 kSplits * (kDim + 2));
     q::Attention(d_q.get(), d_k.get(), d_v.get(), mask_ptr, mask_words,
                  d_split.get(), d_partials.get(), kSplits, n_tokens,
-                 d_pos.get(), kHeads, kKvHeads, kDim, kRatio, nullptr);
+                 d_pos.get(), heads, kKvHeads, kDim, kRatio, nullptr);
     q::SigmoidMul(d_split.get(), d_gate.get(), q_count, nullptr);
     CheckHip(hipDeviceSynchronize(), "split attention");
     const auto a = Download(&d_ref, q_count);
@@ -323,7 +325,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   }
   if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
-                              start_pos, kHeads, kKvHeads, kDim, kRatio,
+                              start_pos, heads, kKvHeads, kDim, kRatio,
                               nullptr)) {
     throw std::runtime_error("WMMA attention rejected the model geometry");
   }
@@ -333,7 +335,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   const auto out = Download(&d_wmma, q_count);
   if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                               mask_ptr, mask_words, d_wmma.get(), n_tokens,
-                              start_pos, kHeads, kKvHeads, kDim, kRatio,
+                              start_pos, heads, kKvHeads, kDim, kRatio,
                               nullptr)) {
     throw std::runtime_error("WMMA attention replay rejected the geometry");
   }
@@ -346,7 +348,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     Upload(&d_wmma, std::vector<float>(q_count, poison));
     if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
                                 mask_ptr, mask_words, d_wmma.get(), n_tokens,
-                                start_pos, kHeads, kKvHeads, kDim, kRatio,
+                                start_pos, heads, kKvHeads, kDim, kRatio,
                                 nullptr, true)) {
       throw std::runtime_error("last-tile attention rejected the geometry");
     }
@@ -354,7 +356,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     const std::uint32_t tile_rows = mask_ptr ? 4 : 16;
     const std::size_t begin =
         static_cast<std::size_t>((n_tokens - 1) / tile_rows * tile_rows) *
-        kQWidth;
+        heads * kDim;
     for (std::size_t i = 0; i < q_count; ++i) {
       if (i < begin ? tail[i] != poison
                     : std::memcmp(&out[i], &tail[i], sizeof(float)) != 0) {
@@ -371,11 +373,11 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   }
   if (worst > 1e-2) {
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
-      for (std::uint32_t h = 0; h < kHeads; ++h) {
+      for (std::uint32_t h = 0; h < heads; ++h) {
         double w = 0.0;
         for (std::uint32_t d = 0; d < kDim; ++d) {
           const std::size_t i =
-              (static_cast<std::size_t>(t) * kHeads + h) * kDim + d;
+              (static_cast<std::size_t>(t) * heads + h) * kDim + d;
           w = std::max(w, std::abs(static_cast<double>(ref[i] - out[i])));
         }
         if (w > 1e-2) {
@@ -670,6 +672,19 @@ int main() {
       // The reference accumulates FP32 probabilities; the WMMA route rounds
       // Q and P to FP16, so the contract is a small absolute envelope on
       // values of order one.
+      ok = ok && worst < 2e-2;
+    }
+    // Qwen4-35B-A3B: 16 query heads over the same two KV heads, four
+    // queries x eight heads per 16-row tile.
+    const Case qwen4[] = {
+        {100, 0, false, false}, {96, 4096, true, true}, {77, 51, true, false}};
+    for (const Case& c : qwen4) {
+      const double worst = Compare(c.n_tokens, c.start_pos, c.masked, seed++,
+                                   c.sparse, c.bounded, 16);
+      std::cout << "WMMA attention 16 heads n=" << c.n_tokens
+                << " start=" << c.start_pos
+                << (c.masked ? (c.sparse ? " sparse" : " masked") : " dense")
+                << " worst absolute error " << worst << '\n';
       ok = ok && worst < 2e-2;
     }
     return ok ? 0 : 1;

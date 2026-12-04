@@ -3956,10 +3956,7 @@ __device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
 // sparse selection: keys at or past the query's incomplete tail block are
 // always visible, earlier blocks only when their bit is set.
 constexpr std::uint32_t kWmmaHeadDim = 256;
-constexpr std::uint32_t kWmmaQueryHeads = 24;
 constexpr std::uint32_t kWmmaKvHeads = 2;
-constexpr std::uint32_t kWmmaGqa = kWmmaQueryHeads / kWmmaKvHeads;
-constexpr std::uint32_t kWmmaAttnWidth = kWmmaQueryHeads * kWmmaHeadDim;
 constexpr std::uint32_t kWmmaKvWidth = kWmmaKvHeads * kWmmaHeadDim;
 constexpr std::uint32_t kWmmaHeads = 2;  // query heads per block, divides GQA
 // Sixteen queries keep the causal-tail accumulator in registers.
@@ -3979,7 +3976,8 @@ constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
 /// tiles are gathered from the union of the block's query selections and
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
-template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads>
+template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
+         std::uint32_t kQueryHeads>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -3989,12 +3987,15 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
+  // Query heads per KV head, and the row width of the q and output rows.
+  constexpr std::uint32_t kWmmaGqa = kQueryHeads / kWmmaKvHeads;
+  constexpr std::uint32_t kWmmaAttnWidth = kQueryHeads * kWmmaHeadDim;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
   constexpr std::uint32_t kRowBlocks = kPackHeads
                                            ? (kQueryRows * kWmmaGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kWmmaGqa == 48,
-                "four queries pack twelve heads into three tiles");
+  static_assert(!kPackHeads || (kQueryRows * kWmmaGqa) % 16 == 0,
+                "packed queries x heads fill whole 16-row tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -4002,7 +4003,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == (kPackHeads ? 3 : 2), "two waves per S tile");
+  static_assert(2 * kSTiles <= 8, "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
@@ -6023,9 +6024,25 @@ __device__ __forceinline__ void FusedCodes(const std::int8_t* qs, int i,
   __builtin_memcpy(v, qs + 4 * i, sizeof(v));
 }
 
-template<int kTokens>
+template<int kTokens, std::uint32_t kGeomHidden, std::uint32_t kGeomRank>
 __launch_bounds__(kThreads) __global__
     void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st) {
+  // This launch's geometry (Flash-Next 2560 x rank 320, Qwen4-35B-A3B 2048 x
+  // rank 256), shadowing the namespace maxima HcFusedState is sized for.
+  constexpr std::uint32_t kFusedHidden = kGeomHidden;
+  constexpr std::uint32_t kFusedRank = kGeomRank;
+  constexpr std::uint32_t kFusedDim = kFusedStreams * kFusedHidden;
+  constexpr std::uint32_t kFusedRankBlocks = kFusedRank / 32;
+  constexpr std::uint32_t kFusedDimBlocks = kFusedDim / 32;
+  constexpr std::uint32_t kFusedDownTiles = kFusedRank / kFusedWaves;
+  constexpr std::uint32_t kFusedUnits = kFusedHidden / 32;
+  constexpr std::uint32_t kFusedParts = kFusedHidden / kThreads;
+  static_assert(
+      kFusedRankBlocks >= 8 && kFusedRankBlocks <= 16 &&
+          kFusedDimBlocks % 32 == 0 &&
+          kFusedParts <=
+              ::gufo::models::qwen38_flash_next::rocm::kFusedParts,
+      "geometry fits the fused state and lane mapping");
   __shared__ float shared[32];
   __shared__ unsigned item;
   __shared__ unsigned last;
@@ -6156,10 +6173,11 @@ __launch_bounds__(kThreads) __global__
   constexpr int kAhead = kTokens <= 4 ? 16 : 8;
   bool lo_ready = false;
   for (unsigned unit; (unit = FusedTake(&st->taken[2], &item)) < kFusedUnits;) {
-    // Four lanes per Q8 block; lanes 0-7 also take the row's last two.
+    // Four lanes per Q8 block; past eight blocks (rank 320: two more) the
+    // first lanes also take the row's remaining blocks.
     const int kb0 = lane / 4;
     const int kqs = (lane % 4) * 2;
-    const bool second = lane < 8;
+    const bool second = lane < static_cast<int>(kFusedRankBlocks - 8) * 4;
     const int kb1 = second ? kb0 + 8 : kb0;
     const unsigned s = wave / 2;
     const unsigned e0 = (wave % 2) * 16;
@@ -6610,31 +6628,39 @@ std::size_t HcMixQ8FusedStateBytes() {
   return sizeof(HcFusedState);
 }
 
-template<int kTokens>
+template<int kTokens, std::uint32_t kHidden, std::uint32_t kRank>
 static void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
                                std::uint32_t n_tokens, hipStream_t stream) {
   if (n_tokens == kTokens) {
     // A block per down tile and mix unit, so every unit can load its
     // weights early; the first blocks take the combine rows before units.
-    hipLaunchKernelGGL(HcMixQ8FusedKernel<kTokens>,
-                       dim3(kFusedDownTiles + kFusedUnits), dim3(kThreads), 0,
-                       stream, mix, state);
+    hipLaunchKernelGGL((HcMixQ8FusedKernel<kTokens, kHidden, kRank>),
+                       dim3(kRank / kFusedWaves + kHidden / 32), dim3(kThreads),
+                       0, stream, mix, state);
   } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
-    LaunchHcMixQ8Fused<kTokens + 1>(mix, state, n_tokens, stream);
+    LaunchHcMixQ8Fused<kTokens + 1, kHidden, kRank>(mix, state, n_tokens,
+                                                    stream);
   }
 }
 
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream) {
+  const bool flash_next = mix.hidden == 2560 && mix.rank == 320;
+  const bool qwen4 = mix.hidden == 2048 && mix.rank == 256;
   if (state == nullptr || n_tokens == 0 || n_tokens > kFusedMaxTokens ||
-      mix.hidden != kFusedHidden || mix.streams != kFusedStreams ||
-      mix.rank != kFusedRank || mix.gamma == nullptr ||
-      mix.lo_q8_cols < kFusedRank || mix.lo_q8_cols % 32 != 0 ||
+      !(flash_next || qwen4) || mix.streams != kFusedStreams ||
+      mix.gamma == nullptr || mix.lo_q8_cols < mix.rank ||
+      mix.lo_q8_cols % 32 != 0 ||
       (mix.inject_w != nullptr && mix.inject_out == nullptr)) {
     return false;
   }
-  LaunchHcMixQ8Fused<1>(mix, static_cast<HcFusedState*>(state), n_tokens,
-                        stream);
+  if (flash_next) {
+    LaunchHcMixQ8Fused<1, 2560, 320>(mix, static_cast<HcFusedState*>(state),
+                                     n_tokens, stream);
+  } else {
+    LaunchHcMixQ8Fused<1, 2048, 256>(mix, static_cast<HcFusedState*>(state),
+                                     n_tokens, stream);
+  }
   return true;
 }
 
@@ -6839,19 +6865,22 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
 constexpr std::size_t kW8A8NarrowMaxTokens = 1024;
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr)
+                   std::uint32_t n_tokens, std::uint32_t rank,
+                   std::uint32_t hc_dim, hipStream_t stream) {
+  // Flash-Next [320, 10240], Qwen4-35B-A3B [256, 8192]: whole 64-row tiles.
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      rank == 0 || rank % 64 != 0 || hc_dim % 32 != 0)
     return false;
   if (n_tokens <= kW8A8NarrowMaxTokens) {
     // 32-row tiles read one activation tile per row block in L2 at prefill.
     hipLaunchKernelGGL(
         (W8A8BlockedWmmaGEMMKernel<32, 128, 8, 1, 8, true, true>),
-        dim3(10, (n_tokens + 127) / 128), dim3(kThreads), 0, stream, w, x_tiled,
-        out, n_tokens, 320, 10240);
+        dim3(rank / 32, (n_tokens + 127) / 128), dim3(kThreads), 0, stream, w,
+        x_tiled, out, n_tokens, rank, hc_dim);
   } else {
     hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
-                       dim3((n_tokens + 127) / 128, 5), dim3(kThreads), 0,
-                       stream, w, x_tiled, out, n_tokens, 320, 10240);
+                       dim3((n_tokens + 127) / 128, rank / 64), dim3(kThreads),
+                       0, stream, w, x_tiled, out, n_tokens, rank, hc_dim);
   }
   return true;
 }
@@ -6948,15 +6977,14 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                          out_half, m, k, nullptr);
       return true;
     case WeightType::kQ5_K:
-      if constexpr (BN > 48) {
-        return false;
-      } else {
-        hipLaunchKernelGGL(
-            (RoutedF16GEMMKernel<WeightType::kQ5_K, kBM, BN, kBK>), grid,
-            dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
-            rows_out, swiglu_gate, out, out_half, m, k, nullptr);
-        return true;
-      }
+      // The Qwen4 artifact's routed down projection is Q5_K on 33 of 40
+      // layers; the wide (64-token) tile keeps those layers on the F16
+      // matrix-core route instead of the MMQ fallback.
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ5_K, kBM, BN, kBK>), grid,
+          dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+          rows_out, swiglu_gate, out, out_half, m, k, nullptr);
+      return true;
     default:
       return false;
   }
@@ -7115,7 +7143,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const __half* xn = nullptr, __half* mixed_half = nullptr,
     void* mixed_q8 = nullptr, const float* conv_w = nullptr,
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
-    const unsigned row_tile_offset = 0) {
+    const unsigned row_tile_offset = 0, std::uint32_t conv_channels = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -7404,15 +7432,21 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   if constexpr (kAttention) {
     static_assert(BM == 256 && BN == 128 && WM == 8 && WN == 1);
     static_assert(!kHcMix && !kSsmConv);
-    constexpr unsigned stride = 36, dim = 256, width = 6144, kvwidth = 512;
+    // Rows: [query | gate] per query head, then two key and two value heads.
+    constexpr unsigned stride = 36, dim = 256, kvwidth = 512;
+    const unsigned gated_rows = static_cast<unsigned>(m / dim) - 4;
+    const unsigned width = gated_rows / 2 * dim;
     float* scratch = reinterpret_cast<float*>(s_lds);
     float* tile = scratch + wave_id * 16 * stride;
     const unsigned projection_head = r_block / 256;
-    const bool query = projection_head < 48 && (projection_head % 2) == 0;
-    const bool key = projection_head >= 48 && projection_head < 50;
-    const bool gate = projection_head < 48 && (projection_head % 2) == 1;
-    const unsigned head =
-        projection_head < 48 ? projection_head / 2 : projection_head % 2;
+    const bool query =
+        projection_head < gated_rows && (projection_head % 2) == 0;
+    const bool key =
+        projection_head >= gated_rows && projection_head < gated_rows + 2;
+    const bool gate =
+        projection_head < gated_rows && (projection_head % 2) == 1;
+    const unsigned head = projection_head < gated_rows ? projection_head / 2
+                                                       : projection_head % 2;
 #pragma unroll
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
@@ -7628,7 +7662,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           static_assert(BM == 256 && BN == 128 && BK == 2 && WM == 8 &&
                         WN == 1);
           static_assert(!kHcMix);
-          constexpr std::uint32_t channels = 10240;
+          // The convolved q|k|v rows; the z rows after them pass through.
+          const std::uint32_t channels = conv_channels;
           if (tok < batch) {
 #pragma unroll
             for (int v = 0; v < 4; ++v) {
@@ -7694,25 +7729,29 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
                       float* gate, __half* keys, __half* values,
                       std::uint32_t n_tokens, const std::uint32_t* position,
-                      float theta, float eps, hipStream_t stream,
+                      float theta, float eps, std::uint32_t heads,
+                      std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope) {
-  if (n_tokens == 0 || weights == nullptr || input == nullptr ||
-      q_gamma == nullptr || k_gamma == nullptr || query == nullptr ||
-      gate == nullptr || keys == nullptr || values == nullptr ||
-      position == nullptr)
+  if ((heads != 24 && heads != 16) || hidden % 32 != 0 || n_tokens == 0 ||
+      weights == nullptr || input == nullptr || q_gamma == nullptr ||
+      k_gamma == nullptr || query == nullptr || gate == nullptr ||
+      keys == nullptr || values == nullptr || position == nullptr)
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma,  query, gate, keys,
                                          values,  position, theta, eps,  rope};
-  // One 256-row tile per query, gate, key or value head (52). Four row
-  // tiles per token tile in launch order share each activation tile's read
-  // (8.8 to 7.9 ms at 4,096 tokens). One K block per LDS stage halves the
-  // stage to 24 KB, so three blocks share a WGP instead of two (7.8 to
-  // 7.3 ms); the K order is unchanged.
+  // One 256-row tile per query, gate, key or value head. Four row tiles per
+  // token tile in launch order share each activation tile's read (8.8 to
+  // 7.9 ms at 4,096 tokens). One K block per LDS stage halves the stage to
+  // 24 KB, so three blocks share a WGP instead of two (7.8 to 7.3 ms); the
+  // K order is unchanged.
+  // Query and gate rows per head, then two key and two value heads.
+  const unsigned row_tiles = 2 * heads + 4;
+  const std::size_t rows = std::size_t{row_tiles} * 256;
   hipLaunchKernelGGL(
       (DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false, true>),
-      dim3((n_tokens + 127) / 128, 52), dim3(kThreads), 0, stream, weights,
-      input, nullptr, n_tokens, 13312, 2560, nullptr, nullptr, nullptr, nullptr,
-      nullptr, output);
+      dim3((n_tokens + 127) / 128, row_tiles), dim3(kThreads), 0, stream,
+      weights, input, nullptr, n_tokens, rows, hidden, nullptr, nullptr,
+      nullptr, nullptr, nullptr, output);
   return true;
 }
 
@@ -7721,16 +7760,24 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank,
                   hipStream_t stream) {
-  if (n_tokens < 96 || hidden != 2560 || rank != 320 || up == nullptr ||
-      low_rank == nullptr || xn == nullptr ||
+  if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 ||
+      rank % 32 != 0 || up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;
   }
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
-  hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
-                     dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                     4 * hidden, rank, xn, mixed_half, mixed_q8);
+  if (grid.y == 32) {
+    // Qwen4-35B-A3B's 8192 rows: all 32 row tiles of a token tile in launch
+    // order share its activation tile. Only the launch order changes.
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+  } else {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+  }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
     hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,
@@ -7841,8 +7888,11 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
 #endif
                      ,
                      hipStream_t z_stream, hipEvent_t z_start) {
-  if (n_tokens == 0 || m != 16384 || k != 2560 || channels != 10240 ||
-      kernel != kSsmConvTaps) {
+  // Flash-Next [16384 = 10240 qkv + 6144 z, 2560], Qwen4-35B-A3B
+  // [12288 = 8192 + 4096, 2048].
+  const bool geometry = (m == 16384 && k == 2560 && channels == 10240) ||
+                        (m == 12288 && k == 2048 && channels == 8192);
+  if (n_tokens == 0 || !geometry || kernel != kSsmConvTaps) {
     return false;
   }
 #ifdef GUFO_NPU
@@ -7884,13 +7934,13 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
 #endif
            ),
       dim3(kThreads), 0, stream, w, x, qkvz, n_tokens, m, k, nullptr, nullptr,
-      nullptr, conv_w, convolved);
+      nullptr, conv_w, convolved, {}, 0, channels);
   if (z_tile_first != 0)
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 2, 8, 1, 2>),
                        dim3((n_tokens + 127) / 128, m / 256 - z_tile_first),
                        dim3(kThreads), 0, z_stream, w, x, qkvz, n_tokens, m, k,
                        nullptr, nullptr, nullptr, nullptr, nullptr, {},
-                       z_tile_first);
+                       z_tile_first, channels);
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,
       dim3(Blocks(channels / 4), (n_tokens + kSsmProjectionTileTokens - 1) /
@@ -8543,6 +8593,37 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
   }
 }
 
+template<std::uint32_t kQueryHeads>
+static void LaunchWmmaCausalAttention(
+    const float* q, const float* gate, const __half* k_cache,
+    const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
+    float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
+    hipStream_t stream, bool last_only) {
+  constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
+  if (mask != nullptr) {
+    constexpr std::uint32_t kPackedQueries = 4;
+    const std::uint32_t first_group =
+        last_only ? (n_tokens - 1) / kPackedQueries : 0;
+    const dim3 grid(
+        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
+        kWmmaKvHeads);
+    hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                  true, kQueryHeads>),
+                       grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                       v_cache, mask, mask_words, out, start_pos, n_tokens,
+                       first_group);
+    return;
+  }
+  const std::uint32_t first_group =
+      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
+  const dim3 grid((n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+                  kWmmaKvHeads * (kGqa / kWmmaHeads));
+  hipLaunchKernelGGL(
+      (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, kQueryHeads>),
+      grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+      mask_words, out, start_pos, n_tokens, first_group);
+}
+
 bool WmmaCausalAttention(const float* q, const float* gate,
                          const __half* k_cache, const __half* v_cache,
                          const std::uint32_t* mask, std::uint32_t mask_words,
@@ -8551,33 +8632,19 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only) {
-  if (heads != kWmmaQueryHeads || kv_heads != kWmmaKvHeads ||
+  // Flash-Next packs 24 query heads, Qwen4-35B-A3B 16, over two KV heads.
+  if ((heads != 24 && heads != 16) || kv_heads != kWmmaKvHeads ||
       d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0 ||
       (mask != nullptr && mask_words > kWmmaMaxMaskWords)) {
     return false;
   }
-  if (mask != nullptr) {
-    constexpr std::uint32_t kPackedQueries = 4;
-    const std::uint32_t first_group =
-        last_only ? (n_tokens - 1) / kPackedQueries : 0;
-    const dim3 grid(
-        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
-        kWmmaKvHeads);
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true>), grid,
-        dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-        out, start_pos, n_tokens, first_group);
-    return true;
+  if (heads == 24) {
+    LaunchWmmaCausalAttention<24>(q, gate, k_cache, v_cache, mask, mask_words,
+                                  out, n_tokens, start_pos, stream, last_only);
+  } else {
+    LaunchWmmaCausalAttention<16>(q, gate, k_cache, v_cache, mask, mask_words,
+                                  out, n_tokens, start_pos, stream, last_only);
   }
-  const std::uint32_t first_group =
-      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
-  const dim3 grid(
-      (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
-      kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
-  hipLaunchKernelGGL(
-      (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false>), grid,
-      dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask, mask_words,
-      out, start_pos, n_tokens, first_group);
   return true;
 }
 

@@ -828,13 +828,6 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
   return ForwardBatchImpl(items, false, error);
 }
 
-bool Executor::ForwardWide(Session& session,
-                           std::span<const std::int32_t> tokens,
-                           std::string* error) const {
-  const BatchItem item{&session, tokens, true};
-  return ForwardBatchImpl(std::span(&item, 1), true, error);
-}
-
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
   // The looped core exists only in the single-session Forward path; a batched

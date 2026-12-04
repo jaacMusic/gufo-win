@@ -734,6 +734,7 @@ void PrintServeHelp(std::string_view program_name,
     std::string reasoning_effort = "auto";
     std::string preserve_thinking = "auto";
     std::string speculative_backend;
+    std::string spec_mode = "off";
     std::string dflash_model_path;
     std::string draft_policy;
     std::string dspark_model_path;
@@ -805,6 +806,10 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("", "--speculative", "MODE",
                      "HTTP draft backend: dspark, dflash2, mtp, or off",
                      "Speculative", &speculative_backend);
+    parser.AddOption("", "--spec-mode", "MODE",
+                     "Speculative mode: off, or target to keep the MTP "
+                     "state resident without drafting (Flash-Next)",
+                     "Speculative", &spec_mode);
     parser.AddOption("", "--dflash-model", "PATH",
                      "Path to Qwen DFlash2 GGUF file", "Speculative",
                      &dflash_model_path);
@@ -1265,6 +1270,7 @@ int RunServe(std::span<const char* const> args) {
     std::string reasoning_effort = "auto";
     std::string preserve_thinking = "auto";
     std::string speculative_backend;
+    std::string spec_mode = "off";
     std::string dflash_model_path;
     std::string draft_policy;
     std::string dspark_model_path;
@@ -1329,6 +1335,10 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption("", "--speculative", "MODE",
                          "HTTP draft backend: dspark, dflash2, mtp, or off",
                          "Speculative", &speculative_backend);
+    llm_parser.AddOption("", "--spec-mode", "MODE",
+                         "Speculative mode: off, or target to keep the MTP "
+                         "state resident without drafting (Flash-Next)",
+                         "Speculative", &spec_mode);
     llm_parser.AddOption("", "--dflash-model", "PATH",
                          "Path to Qwen DFlash2 GGUF file", "Speculative",
                          &dflash_model_path);
@@ -1544,6 +1554,17 @@ int RunServe(std::span<const char* const> args) {
                    "on or off\n";
       return 2;
     }
+    if (spec_mode != "off" && spec_mode != "target") {
+      std::cerr << "Error: --spec-mode is off or target\n";
+      return 2;
+    }
+    if (spec_mode == "target" &&
+        (speculative_config.backend != server::TextSpeculativeBackend::kMtp ||
+         mtp_model_path.empty())) {
+      std::cerr << "Error: --spec-mode target requires --mtp-model\n";
+      return 2;
+    }
+    speculative_config.mtp_drafting = spec_mode != "target";
     speculative_config.mtp_survival = mtp_policy == "survival";
     speculative_config.mtp_latin_draft_vocabulary = mtp_draft_vocab == "latin";
     speculative_config.mtp_head_proxy = mtp_head_proxy != "off";

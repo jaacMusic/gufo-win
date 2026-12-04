@@ -355,6 +355,29 @@ void CheckPassOverrideAndStock() {
           "T=1 folded gates present");
 }
 
+std::string Without(const std::string& text, const std::string& part) {
+  std::string out = text;
+  const std::size_t at = out.find(part);
+  if (at == std::string::npos) {
+    throw std::runtime_error("sidecar key not found: " + part);
+  }
+  out.erase(at, part.size());
+  return out;
+}
+
+void CheckMergedV31Sidecar() {
+  const qfn::Config c = MiniConfig();
+  std::string sidecar = SidecarJson();
+  sidecar = Without(sidecar, "\"arch\": \"qwen4_exp\",");
+  sidecar = Without(sidecar, "\"fp32_lora_eval\": false,");
+  const fs::path dir = fs::temp_directory_path() / "gufo_loop_adapter_v31";
+  const auto file = WriteCheckpoint(dir, TensorSet(c), sidecar);
+  std::string error;
+  const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 2, &error);
+  Require(adapter.has_value(), error.c_str());
+  Require(adapter->Passes() == 2, "v3.1 pass count");
+}
+
 void CheckRejections() {
   const qfn::Config c = MiniConfig();
   const auto tensors = TensorSet(c);
@@ -373,6 +396,7 @@ void CheckRejections() {
   load(root / "mode", 0,
        SidecarJson("\"gated_workspace\"", "\"recurrent_deltas\""));
   load(root / "rank", 0, SidecarJson("\"lora_rank\": 16", "\"lora_rank\": 32"));
+  load(root / "arch", 0, SidecarJson("\"qwen4_exp\"", "\"other_arch\""));
   load(root / "passes", 9, SidecarJson());
   load(root / "zero", 0, SidecarJson("\"num_passes\": 4", "\"num_passes\": 0"));
   // Explicit 4 passes above a declared t_max of 2 needs Strata's gate clamp.
@@ -406,6 +430,7 @@ void CheckRejections() {
 int main() {
   CheckLoadAndFold();
   CheckPassOverrideAndStock();
+  CheckMergedV31Sidecar();
   CheckRejections();
   std::cout << "Loop adapter checks passed.\n";
 }

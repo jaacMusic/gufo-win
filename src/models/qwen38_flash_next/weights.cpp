@@ -118,20 +118,47 @@ struct Binder {
     return t;
   }
 
+  /// Row-range view of a fused tensor; the converter concatenates whole
+  /// matrices along the output dimension.
+  TensorRef Rows(const TensorRef& t, std::uint64_t start, std::uint64_t rows) {
+    if (t.empty()) {
+      return t;
+    }
+    const auto bytes = static_cast<std::size_t>(t.RowBytes()) * start;
+    TensorRef slice = t;
+    slice.data = static_cast<const std::uint8_t*>(t.data) + bytes;
+    slice.file_offset += bytes;
+    slice.rows = rows;
+    return slice;
+  }
+
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    m.up =
-        Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    if (with_inject) {
-      m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+    // Newer converters fuse the down projection and the inject rows into one
+    // matrix: down first, then inject.
+    if (with_inject &&
+        reader.FindTensor(prefix + "_down_inject.weight") != nullptr) {
+      const TensorRef fused = Get(
+          prefix + "_down_inject.weight", hc_dim, c.hc_low_rank + c.hc_count, 1,
+          {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16, GgmlType::kF16,
+           GgmlType::kF32});
+      m.down = Rows(fused, 0, c.hc_low_rank);
+      m.inject = Rows(fused, c.hc_low_rank, c.hc_count);
+    } else {
+      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
+                   {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16,
+                    GgmlType::kF16, GgmlType::kF32});
+      if (with_inject) {
+        m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
+                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
+                        GgmlType::kBF16});
+      }
     }
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
+               {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16,
+                GgmlType::kF16, GgmlType::kF32});
     return m;
   }
 
@@ -142,8 +169,8 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32};
+    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                        GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
     const auto experts = {GgmlType::kQ4_K,   GgmlType::kQ5_K,  GgmlType::kQ6_K,
                           GgmlType::kQ5_1,   GgmlType::kQ8_0,  GgmlType::kIQ3_S,
                           GgmlType::kIQ4_XS, GgmlType::kIQ4_NL};
@@ -152,16 +179,35 @@ struct Binder {
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-      l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      // Newer converters emit one [qkv | gate] matrix and one [beta | alpha]
+      // matrix; older artifacts keep them separate.
+      if (reader.FindTensor(p + "attn_qkv_gate.weight") != nullptr) {
+        const TensorRef fused =
+            Get(p + "attn_qkv_gate.weight", hidden,
+                c.SsmConvChannels() + c.SsmValueDim(), 1, dense);
+        l.ssm_qkv = Rows(fused, 0, c.SsmConvChannels());
+        l.ssm_gate = Rows(fused, c.SsmConvChannels(), c.SsmValueDim());
+      } else {
+        l.ssm_qkv =
+            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+        l.ssm_gate =
+            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-                        {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
-      l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+      if (reader.FindTensor(p + "ssm_beta_alpha.weight") != nullptr) {
+        const TensorRef fused =
+            Get(p + "ssm_beta_alpha.weight", hidden, 2 * c.ssm_num_v_heads, 1,
+                {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0,
+                 GgmlType::kQ5_K});
+        l.ssm_beta = Rows(fused, 0, c.ssm_num_v_heads);
+        l.ssm_alpha = Rows(fused, c.ssm_num_v_heads, c.ssm_num_v_heads);
+      } else {
+        l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
+                          {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+        l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
+                         {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+      }
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -200,7 +246,7 @@ struct Binder {
       l.ple_norm_conv =
           Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_conv1d = Get(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim, 1,
-                         {GgmlType::kF32});
+                         {GgmlType::kF32, GgmlType::kF16});
     }
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
@@ -257,8 +303,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
+  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                      GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.

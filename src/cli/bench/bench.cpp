@@ -207,6 +207,24 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
   parser.AddCustomOption("", "--speculative", "MODE",
                          "Draft backend: dflash2, mtp, dspark, or off",
                          "Speculative", parse_speculative_backend);
+  parser.AddCustomOption("", "--spec-mode", "MODE",
+                         "Speculative mode: off, or target to keep the MTP "
+                         "state resident without drafting",
+                         "Speculative",
+                         [&opt](std::string_view, std::string_view value,
+                                std::string* error) -> bool {
+                           if (value == "off") {
+                             opt.spec_mode.clear();
+                           } else if (value == "target") {
+                             opt.spec_mode = value;
+                           } else {
+                             if (error != nullptr)
+                               *error =
+                                   "Unknown spec mode: " + std::string(value);
+                             return false;
+                           }
+                           return true;
+                         });
   parser.AddOption("", "--dflash-model", "PATH",
                    "Path to Qwen DFlash2 GGUF file", "Speculative",
                    &opt.dflash_model_path);
@@ -1087,6 +1105,7 @@ int RunQwen38FlashNextBenchmark(
           .max_context = static_cast<std::uint32_t>(required_context),
           .mtp_model_path = mtp ? options.mtp_model_path : "",
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
+          .mtp_drafting = options.spec_mode != "target",
           .loop_adapter_path = options.loop_adapter_path,
           .loop_passes = options.loop_passes,
       },
@@ -1399,6 +1418,11 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
       *error_msg =
           "DFlash2 requires --min-draft-tokens 1; bound blocks with "
           "--draft-tokens";
+    return std::nullopt;
+  }
+  if (opt.spec_mode == "target" && opt.speculative_backend != "mtp") {
+    if (error_msg != nullptr)
+      *error_msg = "--spec-mode target requires --speculative mtp";
     return std::nullopt;
   }
 

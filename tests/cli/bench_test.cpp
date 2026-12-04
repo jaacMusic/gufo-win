@@ -86,6 +86,39 @@ void TestFlashMtpSamplingOptions() {
          "Flash MTP benchmark retains every sampling control");
 }
 
+void TestSpecModeTarget() {
+  const std::array<const char*, 6> target_args = {"--speculative", "mtp",
+                                                  "--mtp-model",   "mtp.gguf",
+                                                  "--spec-mode",   "target"};
+  const auto options = gufo::cli::ParseBenchOptions(target_args);
+  Expect(options.has_value(), "spec-mode target parses with MTP");
+  Expect(options && options->spec_mode == "target",
+         "spec-mode target is retained");
+
+  std::string error;
+  const std::array<const char*, 2> without_backend = {"--spec-mode", "target"};
+  Expect(!gufo::cli::ParseBenchOptions(without_backend, &error).has_value() &&
+             error.find("--spec-mode target requires --speculative mtp") !=
+                 std::string::npos,
+         "spec-mode target requires the MTP backend");
+
+  const std::array<const char*, 4> off_conflict = {"--speculative", "off",
+                                                   "--spec-mode", "target"};
+  Expect(!gufo::cli::ParseBenchOptions(off_conflict, &error).has_value(),
+         "spec-mode target conflicts with --speculative off");
+
+  const std::array<const char*, 2> unknown_mode = {"--spec-mode", "draft"};
+  Expect(!gufo::cli::ParseBenchOptions(unknown_mode, &error).has_value() &&
+             error.find("Unknown spec mode") != std::string::npos,
+         "unknown spec modes are rejected");
+
+  const std::array<const char*, 6> off_value = {
+      "--speculative", "mtp", "--mtp-model", "mtp.gguf", "--spec-mode", "off"};
+  const auto off_parsed = gufo::cli::ParseBenchOptions(off_value);
+  Expect(off_parsed.has_value() && off_parsed->spec_mode.empty(),
+         "spec-mode off clears to the default");
+}
+
 void TestDepthOptions() {
   const std::array<const char*, 8> args = {
       "--n-prompt",    "2048",      "--n-gen",
@@ -161,6 +194,7 @@ int main() {
   TestDefaultOptions();
   TestDs4SamplingOptions();
   TestFlashMtpSamplingOptions();
+  TestSpecModeTarget();
   TestDepthOptions();
   TestInvalidDepth();
   TestInvalidWorkload();

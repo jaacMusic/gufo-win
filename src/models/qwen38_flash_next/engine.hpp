@@ -77,6 +77,10 @@ struct ModelOptions {
   /// Sampled single-session drafting stops on a chain-survival estimate
   /// from the draft head's own confidence instead of the length controller.
   bool mtp_survival = false;
+  /// False keeps the session speculative -- the MTP rows stay allocated
+  /// and current through the per-step KV-only catch-up -- but forces purely
+  /// autoregressive decoding. The `--spec-mode target` surface.
+  bool mtp_drafting = true;
   /// Lossy opt-in: under sampling, a draft the exact test would reject is
   /// kept when the target gives it at least this probability (0 = exact).
   /// Greedy, penalty and logit_bias requests stay exact.
