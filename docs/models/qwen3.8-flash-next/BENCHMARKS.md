@@ -57,6 +57,25 @@ tok/s at 8,192/12,288/16,384).
 
 ![Single user, MTP](artifacts/charts/single-mtp.svg)
 
+## Speculative mode `target` (December 4, 2026)
+
+`--spec-mode target` keeps the MTP head loaded and the session speculative —
+its KV rows stay allocated and current through the per-step catch-up — but
+drafts nothing, so decoding is purely autoregressive. Greedy, `-p 256 -n 128`,
+3 repetitions, UD-Q4_K_XL on gfx1151:
+
+| Mode | Drafted / accepted | tg128 (tok/s) | Output |
+| --- | ---: | ---: | --- |
+| `--spec-mode target` | 0 / 0 | 38.65 ± 0.19 | identical |
+| `--speculative mtp` | 113 / 82 | 63.74 ± 0.43 | identical |
+| `--speculative off` | 0 / 0 | 39.21 ± 0.04 | identical |
+
+All three emit `output_sha256=452ca7c1…`, so the mode changes speed only.
+`target` trails pure autoregressive by about 1.5%: the MTP rows still receive
+the KV-only catch-up each step. The built-in prompt ends its turn after 4 of
+128 tokens, so read these as short-generation rates — compare the rows with
+each other, not with the pp2048/tg128 tables above.
+
 ### Chat-prose decode
 
 The mixed column above comes from an external prompt suite that is not in this
