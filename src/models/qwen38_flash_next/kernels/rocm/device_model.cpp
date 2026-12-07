@@ -72,6 +72,11 @@ void RowsToQ8_0(const std::uint8_t* src, std::uint8_t* dst, std::size_t rows,
   }
 }
 
+/// BF16 row in the row-dequantizer signature RowsToQ8_0 takes.
+void WidenBF16Row(const void* src, float* dst, std::size_t cols) {
+  WidenBF16(static_cast<const std::uint16_t*>(src), dst, cols);
+}
+
 struct Uploader {
   hip::WeightUpload& stager;
   std::vector<Conversion>& conversions;
@@ -269,6 +274,9 @@ struct Uploader {
     }
     std::unique_ptr<DeviceLoop> d(new DeviceLoop());
     d->passes = loop.Passes();
+    d->core_start = loop.CoreStart();
+    d->s_hat_rms_match = loop.S_hatRmsMatch() ? 1U : 0U;
+    d->delta_rms_match = loop.DeltaRmsMatch() ? 1U : 0U;
     d->hc_dim = hc_dim;
     d->entry.norm_s = CopyHostTensor(loop.entry.norm_s, 1, hc_dim, "norm_s");
     d->entry.norm_a = CopyHostTensor(loop.entry.norm_a, 1, hc_dim, "norm_a");
@@ -277,10 +285,12 @@ struct Uploader {
     d->entry.gs = CopyHostF32(loop.entry_gs, "entry_gs");
     d->entry.gm = CopyHostF32(loop.entry_gm, "entry_gm");
     for (std::uint32_t i = 0; i < LoopAdapter::kCoreSteps; ++i) {
-      d->mixers[i].norm =
-          CopyHostTensor(loop.mixers[i].norm, 1, hc_dim, "mixer_norm");
-      d->mixers[i].a = CopyHostTensor(loop.mixers[i].a, 128, hc_dim, "mix_a");
-      d->mixers[i].b = CopyHostTensor(loop.mixers[i].b, hc_dim, 128, "mix_b");
+      if (!loop.mixers[i].norm.empty()) {
+        d->mixers[i].norm =
+            CopyHostTensor(loop.mixers[i].norm, 1, hc_dim, "mixer_norm");
+        d->mixers[i].a = CopyHostTensor(loop.mixers[i].a, 128, hc_dim, "mix_a");
+        d->mixers[i].b = CopyHostTensor(loop.mixers[i].b, hc_dim, 128, "mix_b");
+      }
       d->core[i] = CopyLoopLayer(loop.core[i]);
       if (!ok) {
         return nullptr;
@@ -294,17 +304,57 @@ struct Uploader {
     return d;
   }
 
+  /// Uploads the Loop4-HC v3.0 overlay (bridges only; the trunk runs
+  /// stock). Null when inactive.
+  std::unique_ptr<DeviceLoop4> Loop4Overlay(const Loop4Hc& loop,
+                                            std::uint32_t hc_dim,
+                                            std::uint32_t hidden,
+                                            std::uint32_t hc) {
+    if (!ok || !loop.Active()) {
+      return nullptr;
+    }
+    std::unique_ptr<DeviceLoop4> d(new DeviceLoop4());
+    d->prompt_split = loop.PromptSplit() ? 1U : 0U;
+    d->mixer_steps = loop.MixerSteps();
+    const auto bridge = [&](const Loop4Hc::Bridge& src,
+                            DeviceLoop4Bridge* dst) {
+      dst->q_proj = CopyHostTensor(src.q_proj, hc * hidden, 64, "l4_q_proj");
+      dst->k_proj = CopyHostTensor(src.k_proj, hc * hidden, 64, "l4_k_proj");
+      const std::uint32_t cols = src.norm2.empty() ? hc_dim : 2 * hc_dim;
+      dst->a = CopyHostTensor(src.a, 128, cols, "l4_a");
+      dst->b = CopyHostTensor(src.b, hc_dim, 128, "l4_b");
+      dst->norm = CopyHostTensor(src.norm, 1, hc * hidden, "l4_norm");
+      if (!src.norm2.empty()) {
+        dst->norm2 = CopyHostTensor(src.norm2, 1, hc * hidden, "l4_norm2");
+      }
+      dst->q_horizon = CopyHostF32(src.q_horizon, "l4_q_horizon");
+      dst->slot_bias = CopyHostF32(src.slot_bias, "l4_slot_bias");
+      dst->gate1 = CopyHostF32(src.gate1, "l4_gate1");
+      dst->gate2 = CopyHostF32(src.gate2, "l4_gate2");
+    };
+    bridge(loop.entry, &d->entry);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      bridge(loop.mixers[i], &d->mixers[i]);
+    }
+    if (!ok) {
+      return nullptr;
+    }
+    return d;
+  }
+
   /// A Q6_K/Q5_K matrix (the output head or embedding of unsloth UD-IQ4_XS,
   /// or routed expert down matrices) re-encoded as Q8_0 on the host, so it
   /// runs on the tuned Q8_0 dense/routed tier instead of a path the HIP
-  /// kernels do not have.
+  /// kernels do not have. BF16 rows of whole 32-value blocks (HC mixers, see
+  /// Mixer()) take the same path; other BF16 tensors stay as stored.
   DeviceTensor CopyKQuantAsQ8_0(const TensorRef& t, std::size_t src_row,
                                 DequantizeRowFn dequantize) {
     DeviceTensor d;
     if (t.empty() || !ok) {
       return d;
     }
-    if (t.cols % 256 != 0) {
+    const bool bf16 = t.type == core::GgmlType::kBF16;
+    if (t.cols % 32 != 0 || (!bf16 && t.cols % 256 != 0)) {
       Fail(std::string(t.name) + " has an unsupported shape");
       return d;
     }
@@ -481,8 +531,20 @@ struct Uploader {
     return d;
   }
 
+  /// The fast mixer paths read Q8_0 (FusedMixer in decode, the wide W8A8
+  /// route in prefill): llama.cpp's Q8_0 conversion keeps the mixers BF16,
+  /// and the model file's MTP block keeps them Q5_K/Q6_K.
   DeviceMixer Mixer(const HcMixer& m) {
-    return {Copy(m.norm), Copy(m.down), Copy(m.up), CopyF32(m.inject)};
+    const auto dense = [&](const TensorRef& t) {
+      if (t.type == core::GgmlType::kQ5_K)
+        return CopyKQuantAsQ8_0(t, t.cols / 256 * 176, quant::DequantizeQ5_K);
+      if (t.type == core::GgmlType::kQ6_K)
+        return CopyKQuantAsQ8_0(t, t.cols / 256 * 210, quant::DequantizeQ6_K);
+      if (t.type == core::GgmlType::kBF16)
+        return CopyKQuantAsQ8_0(t, t.cols * 2, WidenBF16Row);
+      return Copy(t);
+    };
+    return {Copy(m.norm), dense(m.down), dense(m.up), CopyF32(m.inject)};
   }
 
   DeviceLayer Layer(const LayerWeights& l) {
@@ -607,7 +669,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    const LoopAdapter* loop, std::string* error_msg
+    const LoopAdapter* loop, std::string* error_msg, const Loop4Hc* loop4
 #ifdef GUFO_NPU
     ,
     std::shared_ptr<npu::ServerPrefill> prefill
@@ -793,7 +855,19 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     m->has_mtp_ = true;
     up.shard_base = 0;
   }
-  if (loop != nullptr) {
+  if (loop4 != nullptr) {
+    // Loop4-HC v3.0: DeviceLoop carries the pass geometry the session and
+    // snapshot code share, plus the bridge set the executor reads.
+    m->loop_.reset(new DeviceLoop());
+    m->loop_->passes = loop4->Passes();
+    m->loop_->core_start = loop4->CoreStart();
+    m->loop_->hc_dim = w.config.HcDim();
+    m->loop_->loop4 = up.Loop4Overlay(*loop4, w.config.HcDim(),
+                                      w.config.hidden_size, w.config.hc_count);
+    if (!up.ok) {
+      return nullptr;
+    }
+  } else if (loop != nullptr) {
     m->loop_ = up.LoopOverlay(*loop, w.config.HcDim());
     if (!up.ok) {
       return nullptr;

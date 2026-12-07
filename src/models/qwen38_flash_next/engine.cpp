@@ -240,6 +240,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->tokenizer_) {
     return nullptr;
   }
+  // The token-shape table decodes the vocabulary once: at load, not inside
+  // the first request's prompt lookup.
+  (void)m->TokenShape(0);
   if (c.ple_layer >= 0) {
     const auto& t = m->weights_->ple_table;
     m->ngram_ = NgramTable::Open(
@@ -290,16 +293,25 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   }
 #endif
   std::optional<LoopAdapter> loop;
+  std::optional<Loop4Hc> loop4;
   if (!options.loop_adapter_path.empty()) {
-    loop = LoopAdapter::Load(c, options.loop_adapter_path, options.loop_passes,
-                             error_msg);
-    if (!loop) {
-      return nullptr;
+    if (Loop4Hc::IsSidecar(options.loop_adapter_path)) {
+      loop4 = Loop4Hc::Load(c, options.loop_adapter_path, options.loop_passes,
+                            options.loop_prompt_split, error_msg);
+      if (!loop4) {
+        return nullptr;
+      }
+    } else {
+      loop = LoopAdapter::Load(c, options.loop_adapter_path,
+                               options.loop_passes, error_msg);
+      if (!loop) {
+        return nullptr;
+      }
     }
   }
   m->device_ = rocm::DeviceModel::Upload(
       *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
-      loop ? &*loop : nullptr, error_msg
+      loop ? &*loop : nullptr, error_msg, loop4 ? &*loop4 : nullptr
 #ifdef GUFO_NPU
       ,
       npu_prefill
@@ -392,6 +404,32 @@ std::string Model::Decode(std::span<const std::int32_t> tokens) const {
 
 std::string Model::TokenText(std::int32_t token) const {
   return tokenizer_->DecodeTokenCopy(static_cast<tokenization::TokenId>(token));
+}
+
+std::uint8_t Model::TokenShape(std::int32_t token) const {
+  std::call_once(token_shapes_once_, [&] {
+    token_shapes_.resize(VocabSize());
+    for (std::size_t t = 0; t < token_shapes_.size(); ++t) {
+      const std::string text = TokenText(static_cast<std::int32_t>(t));
+      std::uint8_t shape = 0;
+      if (text.find('\n') != std::string::npos)
+        shape |= 1;
+      if (text.find_first_not_of(" \t") == std::string::npos)
+        shape |= 2;
+      token_shapes_[t] = shape;
+    }
+  });
+  return token >= 0 && static_cast<std::size_t>(token) < token_shapes_.size()
+             ? token_shapes_[static_cast<std::size_t>(token)]
+             : 0;
+}
+
+bool Model::IsLineBreakToken(std::int32_t token) const {
+  return (TokenShape(token) & 1) != 0;
+}
+
+bool Model::IsBlankToken(std::int32_t token) const {
+  return (TokenShape(token) & 2) != 0;
 }
 
 std::int32_t Model::EosToken() const noexcept {
@@ -1358,11 +1396,23 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                                     : room;
   if (available < minimum)
     return false;
+  // Greedy copies of this answer's previous line take the prompt list's next
+  // entry where that line had its own (PromptLookup::Splice).
+  std::vector<std::int32_t> spliced;
+  const bool splice =
+      !pending.sampled &&
+      lookup_.Splice(
+          std::span<const std::int32_t>(tokens_), match.start, room,
+          [&](std::int32_t t) { return model_->IsLineBreakToken(t); },
+          [&](std::int32_t t) { return model_->IsBlankToken(t); }, spliced) &&
+      spliced.size() >= minimum;
+  const std::size_t copy = splice ? spliced.size() : available;
   std::size_t count = 0;
-  for (; count < available; ++count) {
+  for (; count < copy; ++count) {
     const std::size_t at = match.start + count;
     const std::int32_t token =
-        at < history ? tokens_[at] : pending.chain[at - history];
+        splice ? spliced[count]
+               : (at < history ? tokens_[at] : pending.chain[at - history]);
     pending.chain.push_back(token);
     if (pending.sampled) {
       // A point-mass proposal: accepted with the target's p(token), and a

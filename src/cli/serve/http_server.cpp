@@ -603,6 +603,11 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     model["object"] = "model";
     model["created"] = Now();
     model["owned_by"] = "gufo";
+    if (const std::size_t context = backend->max_context(); context > 0) {
+      json::Value meta = json::Value::object();
+      meta["n_ctx"] = context;
+      model["meta"] = std::move(meta);
+    }
     data.push_back(std::move(model));
   }
   if (video_jobs != nullptr && video_jobs->ready()) {

@@ -789,8 +789,13 @@ private:
         nullptr};  ///< [t][2*hc] entry norm input / [t][hc] mixer norm
     float* loop_delta{nullptr};  ///< entry/mixer rank output (b @ y)
     float* loop_y{nullptr};      ///< [t][128] entry/mixer rank space
+    float* loop_scale{nullptr};  ///< [t][hc] s_hat / delta match scales
     float* lora_y{nullptr};      ///< [t][16] LoRA rank space
     float* lora_delta{nullptr};  ///< [t][max lora out] LoRA output rows
+    /// Loop4-HC taps: [4 mixer steps][passes-1 slots][rows][hc]. Uniform
+    /// mode covers max_batch rows (bridges run during prefill); prompt
+    /// split only bridges decode batches, which stay small.
+    float* loop_taps{nullptr};
   };
   mutable Scratch s_{};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
@@ -998,6 +1003,12 @@ private:
   mutable bool prefetch_deferred_{false};  ///< prefetch waits for a yield
   [[nodiscard]] bool RunLayerHook(Session& session,
                                   std::string* error_msg) const;
+  /// Loop4 prompt split: copies the stock core-layer caches into every
+  /// extra pass's slots after a prefill chunk (their pass-p prompt values
+  /// are identical by construction).
+  [[nodiscard]] bool CopyStockLoopCaches(Session& session, std::uint32_t n,
+                                         std::uint32_t start_pos,
+                                         std::string* error_msg) const;
   void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused's counters (zeroed)
 };
 

@@ -13,13 +13,15 @@
 
 namespace gufo::models::qwen38_flash_next {
 
-/// Looped recurrent-depth overlay for a frozen Qwen3.8-Flash-Next trunk
-/// (alesha-pro/Looped-Qwen3.8-Flash-Next, loop_config version 3,
-/// mode "gated_workspace"). All tensors are float32; per-pass gate rows are
-/// folded at load time, and pass 0 always runs the stock weights.
+/// Looped recurrent-depth overlay for a frozen qwen4exp trunk (Qwen3.8-Flash-
+/// Next and Qwen4-35B-A3B; loop_config version 3, mode "gated_workspace").
+/// All tensors are float32; per-pass gate rows are folded at load time, and
+/// pass 0 always runs the stock weights.
 ///
-/// Layout (trunk layer ids): prelude 0..15 stock, core 16..31 looped,
-/// coda LoRAs on 32..39. `passes == 1` reproduces the stock forward exactly.
+/// Layout (trunk layer ids, from the sidecar): prelude 0..core_start-1 stock,
+/// core core_start..core_end-1 looped, coda LoRAs on
+/// core_end..core_end+kCodaLayers-1. `passes == 1` reproduces the stock
+/// forward exactly.
 class LoopAdapter {
 public:
   static constexpr std::uint32_t kMaxPasses = 8;
@@ -83,6 +85,16 @@ public:
       std::uint32_t passes, std::string* error);
 
   [[nodiscard]] std::uint32_t Passes() const noexcept { return passes_; }
+  [[nodiscard]] std::uint32_t CoreStart() const noexcept { return core_start_; }
+  [[nodiscard]] std::uint32_t CoreEnd() const noexcept {
+    return core_start_ + kCoreSteps;
+  }
+  /// `s_hat_mode: "rms_match"`; the default `"mul_ref_rms"` rescales by the
+  /// anchor RMS instead of matching both sides.
+  [[nodiscard]] bool S_hatRmsMatch() const noexcept { return s_hat_rms_match_; }
+  /// `delta_rms_match`: RMS-match each low-rank delta to its input and tanh
+  /// the entry/mixer gates (v4 math; some v3 key layouts set it).
+  [[nodiscard]] bool DeltaRmsMatch() const noexcept { return delta_rms_match_; }
   /// Whether the loop actually changes the forward computation.
   [[nodiscard]] bool Active() const noexcept { return passes_ > 1; }
 
@@ -101,6 +113,9 @@ public:
 
 private:
   std::uint32_t passes_{1};
+  std::uint32_t core_start_{0};
+  bool s_hat_rms_match_{false};
+  bool delta_rms_match_{false};
 };
 
 }  // namespace gufo::models::qwen38_flash_next

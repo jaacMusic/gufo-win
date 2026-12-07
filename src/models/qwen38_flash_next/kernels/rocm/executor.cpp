@@ -702,10 +702,20 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     s.loop_cat = s.gate_e;
     s.loop_delta = s.xn;
     s.loop_y = f32(T * 128);
+    s.loop_scale = f32(T * c.hc_count);
     s.lora_y = f32(T * LoopAdapter::kLoraRank);
     // One row per token, wide enough for the largest LoRA output (q: 2 *
     // AttentionQDim covers q/k/v, in_qkv, in_z and every narrow projection).
     s.lora_delta = f32(T * 2 * c.AttentionQDim());
+    if (model.loop()->loop4 != nullptr) {
+      // Loop4 taps: uniform mode bridges full prefill batches (T rows);
+      // prompt split bridges decode batches only, which stay within the
+      // parked-hook row budget.
+      const std::uint32_t tap_rows =
+          model.loop()->loop4->prompt_split != 0 ? kHookParkedRows : T;
+      s.loop_taps = f32(static_cast<std::size_t>(4) *
+                        (model.loop()->passes - 1) * tap_rows * hc_dim);
+    }
   }
   s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
   s.logits =
@@ -1052,8 +1062,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     for (auto& pass : s->loop_attention_)
       pass.resize(c.num_layers);
     for (std::uint32_t p = 0; p < extra; ++p) {
-      for (std::uint32_t il = LoopAdapter::kCoreSteps;
-           il < 2 * LoopAdapter::kCoreSteps; ++il) {
+      for (std::uint32_t il = loop->core_start;
+           il < loop->core_start + LoopAdapter::kCoreSteps; ++il) {
         if (c.IsLinearLayer(il)) {
           auto& l = s->loop_linear_[p][il];
           l.conv_state =
@@ -1265,9 +1275,11 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       model_->loop() != nullptr && model_->loop()->passes > 1
           ? model_->loop()->passes - 1
           : 0;
+  const std::uint32_t core_start =
+      model_->loop() != nullptr ? model_->loop()->core_start : 0;
   std::size_t core_linear = 0;
-  for (std::uint32_t il = LoopAdapter::kCoreSteps;
-       il < 2 * LoopAdapter::kCoreSteps; ++il) {
+  for (std::uint32_t il = core_start; il < core_start + LoopAdapter::kCoreSteps;
+       ++il) {
     if (c.IsLinearLayer(il))
       ++core_linear;
   }
@@ -1296,8 +1308,8 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
       next += state;
     }
     for (std::uint32_t p = 0; p < extra; ++p) {
-      for (std::uint32_t il = LoopAdapter::kCoreSteps;
-           il < 2 * LoopAdapter::kCoreSteps; ++il) {
+      for (std::uint32_t il = core_start;
+           il < core_start + LoopAdapter::kCoreSteps; ++il) {
         if (!c.IsLinearLayer(il))
           continue;
         auto& l = session.loop_linear_[p][il];
@@ -1540,8 +1552,8 @@ std::size_t Executor::SessionBytes(
       adapter != nullptr && adapter->passes > 1) {
     std::size_t core_linear = 0;
     std::size_t core_attention = 0;
-    for (std::uint32_t il = LoopAdapter::kCoreSteps;
-         il < 2 * LoopAdapter::kCoreSteps; ++il) {
+    for (std::uint32_t il = adapter->core_start;
+         il < adapter->core_start + LoopAdapter::kCoreSteps; ++il) {
       if (c.IsLinearLayer(il)) {
         ++core_linear;
       } else {
@@ -2124,10 +2136,9 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
          n_tokens <= kVecBatch && c.hc_count == 4 &&
          ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
           (c.hidden_size == 2048 && c.hc_low_rank == 256)) &&
-         m.down.type == GgmlType::kQ8_0 &&
-         m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
-         m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
-         m.up.cols == c.hc_low_rank;
+         m.down.type == GgmlType::kQ8_0 && m.down.rows == c.hc_low_rank &&
+         m.down.cols == c.HcDim() && m.up.type == GgmlType::kQ8_0 &&
+         m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
 }
 
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
@@ -4223,6 +4234,61 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   return true;
 }
 
+bool Executor::CopyStockLoopCaches(Session& session, std::uint32_t n,
+                                   std::uint32_t start_pos,
+                                   std::string* error_msg) const {
+  const Config& c = config();
+  const DeviceLoop* loop = model_->loop();
+  const std::uint32_t extra = loop->passes - 1;
+  const std::size_t kv_row = c.AttentionKvDim();
+  const std::size_t conv_elems =
+      static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
+  const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
+                                  c.ssm_head_dim * c.ssm_head_dim;
+  // k/v rows cover the whole prefix so later chunks refresh earlier rows;
+  // rows past `rows` are never read. The indexer ring and blocks are small
+  // enough to copy whole.
+  const std::size_t rows = start_pos + n;
+  const auto copy = [&](void* dst, const void* src, std::size_t bytes,
+                        const char* what) {
+    return Check(
+        hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream_), what,
+        error_msg);
+  };
+  for (std::uint32_t p = 0; p < extra; ++p) {
+    for (std::uint32_t il = loop->core_start;
+         il < loop->core_start + Loop4Hc::kCoreSteps; ++il) {
+      if (c.IsLinearLayer(il)) {
+        if (!copy(session.loop_linear_[p][il].conv_state,
+                  session.linear_[il].conv_state, conv_elems * sizeof(float),
+                  "loop4 GDN conv copy") ||
+            !copy(session.loop_linear_[p][il].state, session.linear_[il].state,
+                  state_elems * sizeof(float), "loop4 GDN state copy")) {
+          return false;
+        }
+      } else if (!copy(session.loop_attention_[p][il].k_cache,
+                       session.attention_[il].k_cache,
+                       rows * kv_row * sizeof(__half), "loop4 KV copy") ||
+                 !copy(session.loop_attention_[p][il].v_cache,
+                       session.attention_[il].v_cache,
+                       rows * kv_row * sizeof(__half), "loop4 KV copy") ||
+                 !copy(session.loop_attention_[p][il].index_k,
+                       session.attention_[il].index_k,
+                       std::size_t{session.index_capacity_} *
+                           c.indexer_head_dim * sizeof(float),
+                       "loop4 indexer copy") ||
+                 !copy(session.loop_attention_[p][il].block_k,
+                       session.attention_[il].block_k,
+                       std::size_t{session.blocks_} * c.indexer_head_dim *
+                           sizeof(__half),
+                       "loop4 block copy")) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -4397,13 +4463,133 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
       }
     }
+  } else if (loop->loop4 != nullptr) {
+    // Loop4-HC v3.0 driver: bridges replace the LoRA machinery. The entry
+    // conditions pass p on the anchor plus the previous core exits (the
+    // last mixer layer's taps); each mixer follows its own layer and blends
+    // that layer's previous passes' outputs. The coda runs stock (v3.0
+    // ships zero LoRA).
+    const DeviceLoop4* l4 = loop->loop4.get();
+    const std::uint32_t core_start = loop->core_start;
+    const std::uint32_t core_end = core_start + Loop4Hc::kCoreSteps;
+    const std::uint32_t extra = loop->passes - 1;
+    const std::uint32_t tap_rows =
+        l4->prompt_split != 0 ? kHookParkedRows : options_.max_batch;
+    const std::size_t slot_stride =
+        static_cast<std::size_t>(tap_rows) * loop->hc_dim;
+    const auto slot = [&](std::uint32_t m, std::uint32_t j) {
+      return s_.loop_taps + static_cast<std::size_t>(m) * extra * slot_stride +
+             static_cast<std::size_t>(j) * slot_stride;
+    };
+    // Prompt split: prefill runs pass 0 only (the per-pass caches get the
+    // stock prompt state by copy), so bridges never see a prefill batch.
+    const bool split_prefill = l4->prompt_split != 0 && prefill_phase;
+    if (!split_prefill && extra > 0 && n > tap_rows) {
+      *error_msg = "loop4 bridge batch exceeds the tap scratch rows";
+      return false;
+    }
+    // Pass 0: prelude + core stock; snapshot the anchor and the pass-0
+    // mixer-layer taps.
+    for (std::uint32_t il = 0; il < core_end; ++il) {
+      if (il == core_start) {
+        LoopCopyRows(s_.res, s_.loop_anchor, n, loop->hc_dim, stream_);
+      }
+      if (!run_layer(il)) {
+        return false;
+      }
+      if (!split_prefill && extra > 0) {
+        for (std::uint32_t m = 0; m < Loop4Hc::kMixers; ++m) {
+          if (core_start + l4->mixer_steps[m] == il) {
+            LoopCopyRows(s_.res, slot(m, 0), n, loop->hc_dim, stream_);
+          }
+        }
+      }
+    }
+    if (split_prefill) {
+      if (!CopyStockLoopCaches(session, n, start_pos, error_msg)) {
+        return false;
+      }
+    } else {
+      for (std::uint32_t p = 1; p < loop->passes; ++p) {
+        loop_pass_ = p;
+        loop_layer_ = nullptr;
+        // Workspace entry: depth attention over the anchor and the exits
+        // of passes 0..p-1 (the last mixer layer's tap slots), then the
+        // packed two-norm low-rank delta, RMS-matched to the anchor.
+        Loop4Bridge(s_.loop_anchor, slot(Loop4Hc::kMixers - 1, 0), s_.loop_cat,
+                    s_.loop_m_prev, 2 * loop->hc_dim, p, slot_stride,
+                    l4->entry.q_proj.f32(), l4->entry.k_proj.f32(),
+                    l4->entry.q_horizon + static_cast<std::size_t>(p - 1) *
+                                              c.hc_count * Loop4Hc::kQueryDim,
+                    l4->entry.slot_bias + static_cast<std::size_t>(p - 1) *
+                                              Loop4Hc::kMaxSlots * c.hc_count,
+                    l4->entry.norm.f32(), l4->entry.norm2.f32(), n,
+                    loop->hc_dim, c.hc_count, c.rms_eps, stream_);
+        if (!Dense(l4->entry.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
+            !Dense(l4->entry.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
+          return false;
+        }
+        LoopRmsMatch(s_.loop_delta, s_.loop_anchor, n, loop->hc_dim, c.hc_count,
+                     c.rms_eps, stream_);
+        Loop4Out(
+            s_.loop_anchor, s_.loop_m_prev, s_.loop_delta,
+            l4->entry.gate1 + static_cast<std::size_t>(p - 1) * loop->hc_dim,
+            l4->entry.gate2 + static_cast<std::size_t>(p - 1) * loop->hc_dim,
+            s_.res, n, loop->hc_dim, c.hc_count, stream_);
+        for (std::uint32_t step = 0; step < Loop4Hc::kCoreSteps; ++step) {
+          loop_layer_ = nullptr;
+          if (!run_layer(core_start + step)) {
+            return false;
+          }
+          for (std::uint32_t m = 0; m < Loop4Hc::kMixers; ++m) {
+            if (l4->mixer_steps[m] != step) {
+              continue;
+            }
+            // Cross-pass mixer after its layer: depth attention over the
+            // layer output and its taps, delta RMS-matched to it.
+            const DeviceLoop4Bridge& b = l4->mixers[m];
+            Loop4Bridge(s_.res, slot(m, 0), s_.loop_cat, s_.loop_m_prev,
+                        loop->hc_dim, p, slot_stride, b.q_proj.f32(),
+                        b.k_proj.f32(),
+                        b.q_horizon + static_cast<std::size_t>(p - 1) *
+                                          c.hc_count * Loop4Hc::kQueryDim,
+                        b.slot_bias + static_cast<std::size_t>(p - 1) *
+                                          Loop4Hc::kMaxSlots * c.hc_count,
+                        b.norm.f32(), nullptr, n, loop->hc_dim, c.hc_count,
+                        c.rms_eps, stream_);
+            if (!Dense(b.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
+                !Dense(b.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
+              return false;
+            }
+            LoopRmsMatch(s_.loop_delta, s_.res, n, loop->hc_dim, c.hc_count,
+                         c.rms_eps, stream_);
+            Loop4Out(s_.res, s_.loop_m_prev, s_.loop_delta,
+                     b.gate1 + static_cast<std::size_t>(p - 1) * loop->hc_dim,
+                     b.gate2 + static_cast<std::size_t>(p - 1) * loop->hc_dim,
+                     s_.res, n, loop->hc_dim, c.hc_count, stream_);
+            if (p < extra) {
+              LoopCopyRows(s_.res, slot(m, p), n, loop->hc_dim, stream_);
+            }
+          }
+        }
+      }
+    }
+    loop_pass_ = 0;
+    for (std::uint32_t il = core_end; il < c.num_layers; ++il) {
+      loop_layer_ = nullptr;
+      if (!run_layer(il)) {
+        return false;
+      }
+    }
   } else {
     // The loop driver runs the whole body; Forward passes a single range.
     assert(first_layer == 0 && end_layer == c.num_layers);
-    // Prelude (0..15) and the core's first pass run with the stock weights;
-    // the anchor snapshot is taken when the core begins.
-    for (std::uint32_t il = 0; il < 2 * LoopAdapter::kCoreSteps; ++il) {
-      if (il == LoopAdapter::kCoreSteps) {
+    // Prelude (0..core_start-1) and the core's first pass run with the stock
+    // weights; the anchor snapshot is taken when the core begins.
+    const std::uint32_t core_start = loop->core_start;
+    const std::uint32_t core_end = core_start + LoopAdapter::kCoreSteps;
+    for (std::uint32_t il = 0; il < core_end; ++il) {
+      if (il == core_start) {
         LoopCopyRows(s_.res, s_.loop_anchor, n, loop->hc_dim, stream_);
       }
       if (!run_layer(il)) {
@@ -4414,41 +4600,54 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     for (std::uint32_t p = 1; p < loop->passes; ++p) {
       loop_pass_ = p;
       loop_layer_ = nullptr;
-      // Entry: res = anchor + gs * (GroupedNorm(m_prev) rescaled to the
-      // anchor's per-stream RMS - anchor) + gm * (cat @ a^T @ b^T).
+      // Entry: res = anchor + gs * (ns * s_hat_scale - anchor) + gm *
+      // (cat @ a^T @ b^T), with the plain normed ns in cat and the
+      // delta_rms_match delta rescaled to the anchor's stream RMS.
       LoopEntryNorm(s_.loop_m_prev, loop->entry.norm_s.f32(), s_.loop_anchor,
-                    loop->entry.norm_a.f32(), s_.loop_cat, n, loop->hc_dim,
-                    c.hc_count, c.rms_eps, stream_);
+                    loop->entry.norm_a.f32(), s_.loop_cat, s_.loop_scale, n,
+                    loop->hc_dim, c.hc_count, c.rms_eps, loop->s_hat_rms_match,
+                    stream_);
       if (!Dense(loop->entry.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
           !Dense(loop->entry.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
         return false;
       }
-      LoopEntryOut(s_.loop_anchor, s_.loop_cat, s_.loop_delta, loop->entry.gs,
-                   loop->entry.gm, s_.res, n, loop->hc_dim, p, stream_);
+      if (loop->delta_rms_match != 0) {
+        LoopRmsMatch(s_.loop_delta, s_.loop_anchor, n, loop->hc_dim, c.hc_count,
+                     c.rms_eps, stream_);
+      }
+      LoopEntryOut(s_.loop_anchor, s_.loop_cat, s_.loop_delta, s_.loop_scale,
+                   loop->entry.gs, loop->entry.gm, s_.res, n, loop->hc_dim,
+                   c.hc_count, p, stream_);
       for (std::uint32_t step = 0; step < LoopAdapter::kCoreSteps; ++step) {
         const DeviceLoopMixer& m = loop->mixers[step];
-        // Mixer: res = res * (1 + dk) + g * (GroupedNorm(m_prev) @ a^T @ b^T).
-        RmsNormRows(s_.loop_m_prev, m.norm.f32(), s_.loop_cat, n, loop->hc_dim,
-                    c.hc_count, c.rms_eps, stream_);
-        if (!Dense(m.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
-            !Dense(m.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
-          return false;
+        // Mixer: res = res * (1 + dk) + g * (GroupedNorm(m_prev) @ a^T @ b^T),
+        // with delta_rms_match rescaling the delta to res's stream RMS.
+        if (!m.norm.empty()) {
+          RmsNormRows(s_.loop_m_prev, m.norm.f32(), s_.loop_cat, n,
+                      loop->hc_dim, c.hc_count, c.rms_eps, stream_);
+          if (!Dense(m.a, s_.loop_cat, s_.loop_y, n, error_msg) ||
+              !Dense(m.b, s_.loop_y, s_.loop_delta, n, error_msg)) {
+            return false;
+          }
+          if (loop->delta_rms_match != 0) {
+            LoopRmsMatch(s_.loop_delta, s_.res, n, loop->hc_dim, c.hc_count,
+                         c.rms_eps, stream_);
+          }
+          LoopMixerOut(s_.res, s_.loop_delta, loop->mixer_g, loop->mixer_dk,
+                       s_.res, n, step, loop->hc_dim, LoopAdapter::kCoreSteps,
+                       p, stream_);
         }
-        LoopMixerOut(s_.res, s_.loop_delta, loop->mixer_g, loop->mixer_dk,
-                     s_.res, n, step, loop->hc_dim, LoopAdapter::kCoreSteps, p,
-                     stream_);
         loop_layer_ = &loop->core[step];
-        if (!run_layer(LoopAdapter::kCoreSteps + step)) {
+        if (!run_layer(core_start + step)) {
           return false;
         }
       }
       LoopCopyRows(s_.res, s_.loop_m_prev, n, loop->hc_dim, stream_);
     }
     loop_pass_ = 0;
-    for (std::uint32_t il = 2 * LoopAdapter::kCoreSteps; il < c.num_layers;
-         ++il) {
-      loop_layer_ = il < 2 * LoopAdapter::kCoreSteps + LoopAdapter::kCodaLayers
-                        ? &loop->coda[il - 2 * LoopAdapter::kCoreSteps]
+    for (std::uint32_t il = core_end; il < c.num_layers; ++il) {
+      loop_layer_ = il < core_end + LoopAdapter::kCodaLayers
+                        ? &loop->coda[il - core_end]
                         : nullptr;
       if (!run_layer(il)) {
         return false;
@@ -4719,7 +4918,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
 }
 
 constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
-                                             'N', 'A', 'P', '5'};
+                                             'N', 'A', 'P', '6'};
 
 /// Fixed header ahead of the section bytes. It carries every geometry
 /// value the section sizes derive from, so a payload of another artifact
@@ -4737,6 +4936,7 @@ struct SnapshotHeader {
   std::uint32_t ple_elems;
   std::uint32_t has_mtp;
   std::uint32_t loop_passes;
+  std::uint32_t loop_core_start;
   std::uint32_t position;
   std::uint32_t blocks;
   std::uint32_t mtp_position;
@@ -4752,7 +4952,7 @@ namespace {
 
 SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
                                   const Session& session,
-                                  std::uint32_t loop_passes) {
+                                  const DeviceLoop* loop) {
   SnapshotHeader h{};
   h.magic = kSnapshotMagic;
   h.num_layers = c.num_layers;
@@ -4765,7 +4965,8 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   h.hc_dim = c.HcDim();
   h.ple_elems = c.ple_layer >= 0 ? c.PleConvHistory() * c.HcDim() : 0;
   h.has_mtp = has_mtp ? 1 : 0;
-  h.loop_passes = loop_passes;
+  h.loop_passes = loop != nullptr ? loop->passes : 1;
+  h.loop_core_start = loop != nullptr ? loop->core_start : 0;
   h.position = session.position();
   h.image_count = std::ranges::count_if(
       session.VisionLayout().images,
@@ -4782,7 +4983,8 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
          h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
-         h.loop_passes == mine.loop_passes;
+         h.loop_passes == mine.loop_passes &&
+         h.loop_core_start == mine.loop_core_start;
 }
 
 }  // namespace
@@ -4823,8 +5025,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   }
   // Extra loop passes keep their own recurrent state on the core layers.
   for (std::uint32_t p = 0; p + 1 < h.loop_passes; ++p) {
-    for (std::uint32_t il = LoopAdapter::kCoreSteps;
-         il < 2 * LoopAdapter::kCoreSteps && il < h.num_layers; ++il) {
+    for (std::uint32_t il = h.loop_core_start;
+         il < h.loop_core_start + LoopAdapter::kCoreSteps && il < h.num_layers;
+         ++il) {
       if (((il + 1) % h.full_attention_interval) != 0) {
         const auto* l = session != nullptr && p < session->loop_linear_.size()
                             ? &session->loop_linear_[p][il]
@@ -4885,8 +5088,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   }
   // Extra loop passes own their QSA K/V, indexer rows and pooled blocks.
   for (std::uint32_t p = 0; p + 1 < h.loop_passes; ++p) {
-    for (std::uint32_t il = LoopAdapter::kCoreSteps;
-         il < 2 * LoopAdapter::kCoreSteps && il < h.num_layers; ++il) {
+    for (std::uint32_t il = h.loop_core_start;
+         il < h.loop_core_start + LoopAdapter::kCoreSteps && il < h.num_layers;
+         ++il) {
       if (((il + 1) % h.full_attention_interval) != 0)
         continue;
       const auto* at = session != nullptr && p < session->loop_attention_.size()
@@ -4959,9 +5163,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
-  SnapshotHeader h = MakeSnapshotHeader(
-      config(), session.mtp_enabled_, session,
-      model_->loop() != nullptr ? model_->loop()->passes : 1);
+  SnapshotHeader h = MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                                        model_->loop());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -4993,9 +5196,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     AssignError(error_msg, "kept trunk rows exceed the position or batch");
     return false;
   }
-  SnapshotHeader h = MakeSnapshotHeader(
-      config(), session.mtp_enabled_, session,
-      model_->loop() != nullptr ? model_->loop()->passes : 1);
+  SnapshotHeader h = MakeSnapshotHeader(config(), session.mtp_enabled_, session,
+                                        model_->loop());
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -5098,9 +5300,8 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
-  const SnapshotHeader mine = MakeSnapshotHeader(
-      config(), session.mtp_enabled_, session,
-      model_->loop() != nullptr ? model_->loop()->passes : 1);
+  const SnapshotHeader mine = MakeSnapshotHeader(config(), session.mtp_enabled_,
+                                                 session, model_->loop());
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;

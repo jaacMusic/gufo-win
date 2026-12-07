@@ -188,7 +188,8 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
                    "Speculative", &opt.loop_adapter_path);
   parser.AddCustomOption(
       "", "--loop-passes", "N",
-      "Loops through the recurrent core (0 = 2 passes)", "Speculative",
+      "Loops through the recurrent core (0 = checkpoint default)",
+      "Speculative",
       [&opt](std::string_view, std::string_view value,
              std::string* error) -> bool {
         std::uint32_t count = 0;
@@ -203,6 +204,11 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
         opt.loop_passes = count;
         return true;
       });
+  parser.AddFlag(
+      "", "--loop-prompt-split",
+      "Loop4-HC: prefill runs the stock path only, looping only on generated "
+      "tokens",
+      "Speculative", &opt.loop_prompt_split);
   parser.AddCustomOption(
       "-d", "--draft-tokens", "N",
       "Maximum speculative draft tokens evaluated per step (default: 7)",
@@ -711,6 +717,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
           .prompt_lookup = opt.prompt_lookup,
           .loop_adapter_path = opt.loop_adapter_path,
           .loop_passes = opt.loop_passes,
+          .loop_prompt_split = opt.loop_prompt_split,
       },
       &error);
   PrintModelLoadTime(load_start, model != nullptr);

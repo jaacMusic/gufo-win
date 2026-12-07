@@ -237,8 +237,7 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
   const std::uint32_t n_kv = start_pos + n_tokens;
   const std::uint32_t max_blocks = (n_kv + kRatio - 1) / kRatio;
   const std::uint32_t mask_words = (max_blocks + 31) / 32;
-  const std::size_t q_count =
-      static_cast<std::size_t>(n_tokens) * heads * kDim;
+  const std::size_t q_count = static_cast<std::size_t>(n_tokens) * heads * kDim;
   const std::size_t kv_count = static_cast<std::size_t>(n_kv) * kKvWidth;
 
   const auto qv = MakeValues(q_count, seed, 4.0F);

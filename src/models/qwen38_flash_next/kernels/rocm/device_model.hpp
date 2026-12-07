@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/qwen38_flash_next/loop4hc.hpp"
 #include "src/models/qwen38_flash_next/loop_adapter.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
@@ -114,8 +115,33 @@ struct DeviceLoopMixer {
   DeviceTensor b;  ///< [hc_dim][128]
 };
 
+/// Loop4-HC v3.0 bridge (loop4hc.hpp): the depth-attention entry/mixer
+/// uploaded as F32, per-pass vectors folded at load and uploaded raw.
+struct DeviceLoop4Bridge {
+  DeviceTensor q_proj;  ///< [hc * hidden][qdim] rows stacked per stream
+  DeviceTensor k_proj;
+  DeviceTensor a;      ///< [128][cols] (entry: 2 * hc_dim; mixer: hc_dim)
+  DeviceTensor b;      ///< [hc_dim][128]
+  DeviceTensor norm;   ///< [1][hc * hidden], (1 + w)
+  DeviceTensor norm2;  ///< [1][hc * hidden], entry only
+  const float* q_horizon{nullptr};  ///< (passes-1) * hc * qdim
+  const float* slot_bias{nullptr};  ///< (passes-1) * kMaxSlots * hc
+  const float* gate1{nullptr};      ///< (passes-1) * hc * hidden
+  const float* gate2{nullptr};
+};
+
+struct DeviceLoop4 {
+  std::uint32_t prompt_split{0};
+  std::array<std::uint32_t, 4> mixer_steps{};
+  DeviceLoop4Bridge entry;
+  std::array<DeviceLoop4Bridge, 4> mixers;
+};
+
 struct DeviceLoop {
   std::uint32_t passes{1};
+  std::uint32_t core_start{0};
+  std::uint32_t s_hat_rms_match{0};
+  std::uint32_t delta_rms_match{0};
   std::uint32_t hc_dim{0};
   DeviceLoopEntry entry;
   std::array<DeviceLoopMixer, LoopAdapter::kCoreSteps> mixers;
@@ -124,6 +150,8 @@ struct DeviceLoop {
   /// (passes - 1) * kCoreSteps * hc_dim per-pass mixer g / delta-kappa.
   const float* mixer_g{nullptr};
   const float* mixer_dk{nullptr};
+  /// Loop4-HC v3.0 sidecar; null for the v3 gated_workspace adapters.
+  std::unique_ptr<DeviceLoop4> loop4;
 };
 
 /// How Upload stores a hyper-connection inject projection read in `disk`
@@ -163,7 +191,8 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      const LoopAdapter* loop = nullptr, std::string* error_msg = nullptr
+      const LoopAdapter* loop = nullptr, std::string* error_msg = nullptr,
+      const Loop4Hc* loop4 = nullptr
 #ifdef GUFO_NPU
       ,
       std::shared_ptr<npu::ServerPrefill> prefill = {}

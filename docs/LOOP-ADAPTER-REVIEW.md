@@ -13,6 +13,12 @@ against the checkpoint and the upstream reference implementations.
   `engine/include/strata/kernels/loop_adapter.hpp`) and
   `vllm_looped_qwen38/modeling_looped_qwen4_exp.py`.
 
+Layout note: this review covers the Qwen3.8 checkpoint (core `16..32`, coda
+`32..39`). The loader now takes `core_start`/`core_end` from the sidecar and
+places coda LoRAs at `core_end`; the Qwen4-35B-A3B checkpoint uses core
+`12..28` and coda `28..35`. Prefix snapshots record `core_start` and the magic
+is now `QFNSNAP6`.
+
 ## Verdict
 
 The loader validation, fold math, layer placement and T=2 configuration match
@@ -34,7 +40,7 @@ fixed:
 |-------|-----------|---------------|--------|
 | `version` | 3 | 3 | ok |
 | `arch` | `qwen4_exp` | `qwen4_exp` | ok |
-| `core_start` / `core_end` | 16 / 32 | 16 / 32 | ok |
+| `core_start` / `core_end` | 16 / 32 | sidecar; `core_end = core_start + 16` | ok |
 | `num_passes` | 4 | `1..max_passes` | ok |
 | `max_passes` | 8 | cap | ok |
 | `mode` | `gated_workspace` | same | ok |
@@ -69,7 +75,8 @@ Both Strata and vLLM agree with gufo on every term:
 - Pass order: prelude 0..15, anchor, core pass 0, then for each extra pass
   entry -> 16 mixers/layers -> save `m_prev`; coda 32..39 once.
 - PLE is injected only on pass 0.
-- LoopCD (`omega = 0`) is the identity and is correctly skipped.
+- LoopCD is accepted but not applied (Qwen3.8 ships `omega = 0`, where it is the
+  identity; Qwen4 ships `0.15`, but the trainer's default forward leaves it off).
 - `dflash_bridges` are draft-only and correctly skipped; MTP drafts from the
   final post-loop residual, matching `loop_tap_pass`.
 

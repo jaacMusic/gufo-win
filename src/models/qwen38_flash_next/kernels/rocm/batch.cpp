@@ -113,6 +113,9 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
     s.loop_y += r * 128;
     s.lora_y += r * LoopAdapter::kLoraRank;
     s.lora_delta += r * (2 * c.AttentionQDim());
+    if (s.loop_taps != nullptr) {
+      s.loop_taps += r * c.HcDim();
+    }
   }
   if (has_mtp()) {
     s.mtp_h += r * c.HcDim();

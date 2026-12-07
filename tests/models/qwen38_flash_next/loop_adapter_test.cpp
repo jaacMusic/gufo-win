@@ -84,7 +84,8 @@ struct Tensor {
 };
 
 /// The full tensor set of a synthetic checkpoint.
-std::vector<Tensor> TensorSet(const qfn::Config& c) {
+std::vector<Tensor> TensorSet(const qfn::Config& c,
+                              std::uint32_t core_start = 16) {
   const std::size_t d = c.HcDim();
   const std::size_t rank = qfn::LoopAdapter::kLoraRank;
   const std::size_t slots = 7;
@@ -126,7 +127,7 @@ std::vector<Tensor> TensorSet(const qfn::Config& c) {
     add(pfx + "mixer.gamma_rem", slots * d);
     add(pfx + "mixer.dkappa_pass", slots * d);
     add(pfx + "mixer.dkappa_rem", slots * d);
-    const bool linear = c.IsLinearLayer(16 + step);
+    const bool linear = c.IsLinearLayer(core_start + step);
     for (const std::string& module : modules) {
       const auto dims = ModuleDims(c, module);
       const bool attention_side = module.rfind("self_attn.", 0) == 0;
@@ -143,7 +144,8 @@ std::vector<Tensor> TensorSet(const qfn::Config& c) {
   }
   for (std::uint32_t j = 0; j < qfn::LoopAdapter::kCodaLayers; ++j) {
     const std::string pfx = "coda." + std::to_string(j) + ".";
-    const bool linear = c.IsLinearLayer(32 + j);
+    const bool linear =
+        c.IsLinearLayer(core_start + qfn::LoopAdapter::kCoreSteps + j);
     for (const std::string& module : modules) {
       const auto dims = ModuleDims(c, module);
       const bool attention_side = module.rfind("self_attn.", 0) == 0;
@@ -165,7 +167,7 @@ std::string SidecarJson(const char* from = nullptr, const char* to = nullptr) {
   "arch": "qwen4_exp",
   "loop_config": {
     "core_start": 16, "core_end": 32, "num_passes": 4,
-    "mode": "gated_workspace",
+    "mode": "gated_workspace", "mixer_source": "core_exit",
     "mixer_rank": 128, "entry_rank": 128, "lora_rank": 16,
     "lora_alpha": 32.0, "lora_targets": "routing_and_out",
     "lora_moe_router": true, "router_lora_rank": 16,
@@ -248,7 +250,7 @@ void CheckLoadAndFold() {
   std::string error;
   const auto by_default = qfn::LoopAdapter::Load(c, file.string(), 0, &error);
   Require(by_default.has_value(), error.c_str());
-  Require(by_default->Passes() == 2, "default pass count not 2");
+  Require(by_default->Passes() == 4, "default pass count not num_passes");
   Require(by_default->Active(), "default passes reported inactive");
 
   const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 4, &error);
@@ -260,6 +262,16 @@ void CheckLoadAndFold() {
   Require(adapter->mixer_g.size() ==
               (passes - 1) * qfn::LoopAdapter::kCoreSteps * d,
           "mixer_g size");
+  // The safetensors store 1-centered norms; the runtime uses them as-is.
+  Require(Near(adapter->entry.norm_s[0],
+               Value("workspace_entry.norm_s.weight", 0)) < 1e-6F,
+          "entry norm_s changed at load");
+  Require(Near(adapter->entry.norm_a[0],
+               Value("workspace_entry.norm_a.weight", 0)) < 1e-6F,
+          "entry norm_a changed at load");
+  Require(Near(adapter->mixers[0].norm[0],
+               Value("core_steps.0.mixer.norm.weight", 0)) < 1e-6F,
+          "mixer norm changed at load");
 
   // Entry fold: gs = tanh(base + pass[p-1] + rem[T-1-p]), gm without tanh.
   for (std::uint32_t p = 1; p < passes; ++p) {
@@ -337,6 +349,89 @@ void CheckLoadAndFold() {
   }
 }
 
+void CheckTMaxClamp() {
+  const qfn::Config c = MiniConfig();
+  const auto tensors = TensorSet(c);
+  const fs::path dir = fs::temp_directory_path() / "gufo_loop_adapter_tmax";
+  const auto file = WriteCheckpoint(
+      dir, tensors,
+      SidecarJson("\"max_passes\": 8", "\"max_passes\": 8, \"t_max\": 2"));
+  std::string error;
+  const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 4, &error);
+  Require(adapter.has_value(), error.c_str());
+  const std::size_t d = c.HcDim();
+  // p=3 above t_max=2: Strata reuses the last trained slot (0) for both rows.
+  const float expect = std::tanh(Value("workspace_entry.g_state_base", 0) +
+                                 Value("workspace_entry.g_state_pass", 0) +
+                                 Value("workspace_entry.g_state_rem", 0));
+  Require(Near(adapter->entry_gs[2 * d], expect) < 1e-6F,
+          "t_max pass slot not clamped");
+  const auto& lora = *adapter->core[0].in_a;
+  const std::string base = "core_steps.0.layer.linear_attn.in_proj_a.";
+  const float gate =
+      1.0F + Value(base + "pass_delta", 0) + Value(base + "rem_delta", 0);
+  Require(Near(lora.gates[2 * 16], gate) < 1e-6F,
+          "t_max LoRA slot not clamped");
+}
+
+/// sliderforthewin v3: mixers only on the four QSA core layers.
+void CheckSparseMixers() {
+  const qfn::Config c = MiniConfig();
+  auto tensors = TensorSet(c, 12);
+  for (std::uint32_t step = 0; step < qfn::LoopAdapter::kCoreSteps; ++step) {
+    if (step % 4 == 3) {
+      continue;
+    }
+    const std::string pfx = "core_steps." + std::to_string(step) + ".mixer.";
+    for (auto it = tensors.begin(); it != tensors.end();) {
+      it = it->name.starts_with(pfx) ? tensors.erase(it) : it + 1;
+    }
+  }
+  // slider v3 ships no router LoRA: absent modules must load as nullopt.
+  for (auto it = tensors.begin(); it != tensors.end();) {
+    it = it->name.starts_with("coda.0.mlp.gate.") ? tensors.erase(it) : it + 1;
+  }
+  const fs::path dir = fs::temp_directory_path() / "gufo_loop_adapter_sparse";
+  std::string sidecar = SidecarJson("\"core_start\": 16, \"core_end\": 32",
+                                    "\"core_start\": 12, \"core_end\": 28");
+  const std::string maxp = "\"max_passes\": 8,";
+  sidecar.replace(sidecar.find(maxp), maxp.size(),
+                  maxp +
+                      " \"max_trained_passes\": 3,"
+                      " \"mixer_layers\": [15, 19, 23, 27],"
+                      " \"s_hat_mode\": \"rms_match\","
+                      " \"delta_rms_match\": true,");
+  const auto file = WriteCheckpoint(dir, tensors, sidecar);
+  std::string error;
+  const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 4, &error);
+  Require(adapter.has_value(), error.c_str());
+  Require(adapter->mixers[0].norm.empty(), "absent mixer was loaded");
+  Require(adapter->mixers[3].norm.size() == c.HcDim(),
+          "QSA mixer was not loaded");
+  Require(adapter->S_hatRmsMatch(), "s_hat_mode rms_match ignored");
+  Require(adapter->DeltaRmsMatch(), "delta_rms_match ignored");
+  Require(!adapter->coda[0].router.has_value(),
+          "absent router LoRA was loaded");
+  // max_trained_passes=3 caps at slot 1; p=3 reads row 1.
+  const std::size_t d = c.HcDim();
+  const float expect = std::tanh(Value("workspace_entry.g_state_base", 0) +
+                                 Value("workspace_entry.g_state_pass", d) +
+                                 Value("workspace_entry.g_state_rem", 0));
+  Require(Near(adapter->entry_gs[2 * d], expect) < 1e-6F,
+          "max_trained_passes slot not clamped");
+  // delta_rms_match tanh-folds gm and the mixer g/dk.
+  const float gm = Value("workspace_entry.g_mix_base", 0) +
+                   Value("workspace_entry.g_mix_pass", d) +
+                   Value("workspace_entry.g_mix_rem", 0);
+  Require(Near(adapter->entry_gm[2 * d], std::tanh(gm)) < 1e-6F,
+          "delta_rms_match did not tanh the entry gm");
+  const std::string pfx = "core_steps.3.mixer.";
+  const float dk = Value(pfx + "delta_kappa", 0) +
+                   Value(pfx + "dkappa_pass", d) + Value(pfx + "dkappa_rem", 0);
+  Require(Near(adapter->mixer_dk[2 * 16 * d + 3 * d], std::tanh(dk)) < 1e-6F,
+          "delta_rms_match did not tanh the mixer dk");
+}
+
 void CheckPassOverrideAndStock() {
   const qfn::Config c = MiniConfig();
   const auto tensors = TensorSet(c);
@@ -363,6 +458,31 @@ std::string Without(const std::string& text, const std::string& part) {
   }
   out.erase(at, part.size());
   return out;
+}
+
+/// Qwen4-35B-A3B: core 12..27, coda LoRAs from core_end (28..35).
+void CheckQwen4Geometry() {
+  const qfn::Config c = MiniConfig();
+  auto tensors = TensorSet(c, 12);
+  // Bridge tensors are consumed without shape checks.
+  tensors.push_back({"dflash_bridges.layer_35.proj_a", 4});
+  const fs::path dir = fs::temp_directory_path() / "gufo_loop_adapter_qwen4";
+  std::string sidecar = SidecarJson("\"core_start\": 16, \"core_end\": 32",
+                                    "\"core_start\": 12, \"core_end\": 28");
+  // Qwen4 enables LoopCD; the loader accepts it and leaves it unapplied.
+  sidecar.replace(sidecar.find("\"loop_cd_omega\": 0.0"),
+                  std::string("\"loop_cd_omega\": 0.0").size(),
+                  "\"loop_cd_omega\": 0.15");
+  const auto file = WriteCheckpoint(dir, tensors, sidecar);
+  std::string error;
+  const auto adapter = qfn::LoopAdapter::Load(c, file.string(), 2, &error);
+  Require(adapter.has_value(), error.c_str());
+  Require(adapter->CoreStart() == 12 && adapter->CoreEnd() == 28,
+          "sidecar core range not applied");
+  Require(adapter->core[0].in_qkv.has_value(), "Qwen4 core module missing");
+  Require(adapter->coda[0].in_qkv.has_value(), "Qwen4 coda module missing");
+  Require(adapter->coda[3].q.has_value(),
+          "Qwen4 coda attention module missing");
 }
 
 void CheckMergedV31Sidecar() {
@@ -392,17 +512,24 @@ void CheckRejections() {
     Require(!error.empty(), "rejection without a reason");
   };
   load(root / "omega", 0,
-       SidecarJson("\"loop_cd_omega\": 0.0", "\"loop_cd_omega\": 0.5"));
+       SidecarJson("\"loop_cd_omega\": 0.0", "\"loop_cd_omega\": \"nope\""));
+  load(root / "s_hat", 0,
+       SidecarJson("\"loop_cd_omega\": 0.0", "\"s_hat_mode\": \"layer_tap\""));
+  load(root / "drms", 0,
+       SidecarJson("\"loop_cd_omega\": 0.0", "\"delta_rms_match\": \"yes\""));
+  load(root / "mixer_source", 0,
+       SidecarJson("\"mixer_source\": \"core_exit\"",
+                   "\"mixer_source\": \"layer_tap\""));
   load(root / "mode", 0,
        SidecarJson("\"gated_workspace\"", "\"recurrent_deltas\""));
   load(root / "rank", 0, SidecarJson("\"lora_rank\": 16", "\"lora_rank\": 32"));
   load(root / "arch", 0, SidecarJson("\"qwen4_exp\"", "\"other_arch\""));
   load(root / "passes", 9, SidecarJson());
   load(root / "zero", 0, SidecarJson("\"num_passes\": 4", "\"num_passes\": 0"));
-  // Explicit 4 passes above a declared t_max of 2 needs Strata's gate clamp.
-  load(root / "t_max", 4,
-       SidecarJson("\"max_passes\": 8", "\"max_passes\": 8, \"t_max\": 2"));
-
+  // core_end must cover exactly kCoreSteps layers from core_start.
+  load(root / "core_range", 0,
+       SidecarJson("\"core_start\": 16", "\"core_start\": 12"));
+  // Explicit 4 passes above a declared t_max of 2 is handled by CheckTMaxClamp.
   // Missing tensor: a checkpoint without one LoRA pair must fail.
   auto missing = tensors;
   for (std::size_t i = 0; i < missing.size(); ++i) {
@@ -430,6 +557,9 @@ void CheckRejections() {
 int main() {
   CheckLoadAndFold();
   CheckPassOverrideAndStock();
+  CheckTMaxClamp();
+  CheckSparseMixers();
+  CheckQwen4Geometry();
   CheckMergedV31Sidecar();
   CheckRejections();
   std::cout << "Loop adapter checks passed.\n";

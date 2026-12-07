@@ -233,9 +233,9 @@ struct TextGenerationScheduler::Request::Impl {
 
 struct TextGenerationScheduler::Impl {
   static void ValidateSchedulerPolicy(const TextSchedulerPolicy& policy) {
-    if (policy.max_pending_requests == 0 ||
-        policy.max_pending_requests_per_client == 0 ||
-        policy.max_pending_requests_per_client > policy.max_pending_requests ||
+    // Zero is a valid pending limit: work is then admitted only for sessions
+    // that are free right now (#1207).
+    if (policy.max_pending_requests_per_client > policy.max_pending_requests ||
         policy.max_output_bytes_per_request == 0 ||
         policy.max_buffered_output_bytes_per_request == 0 ||
         policy.max_buffered_output_bytes_total == 0 ||

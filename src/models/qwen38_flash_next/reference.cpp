@@ -14,18 +14,23 @@ using cpu::Silu;
 
 ReferenceModel::ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
                                std::uint32_t max_context, Storage storage,
-                               const LoopAdapter* loop)
+                               const LoopAdapter* loop, const Loop4Hc* loop4)
     : w_(weights),
       c_(weights.config),
       storage_(storage),
       ngram_(ngram),
       max_context_(max_context),
-      loop_(loop) {
+      loop_(loop),
+      loop4_(loop4) {
   linear_.resize(c_.num_layers);
   attention_.resize(c_.num_layers);
-  if (loop_ != nullptr && loop_->Active()) {
-    loop_linear_.resize(loop_->Passes() - 1);
-    loop_attention_.resize(loop_->Passes() - 1);
+  const std::uint32_t loop_passes =
+      loop_ != nullptr && loop_->Active()
+          ? loop_->Passes()
+          : (loop4_ != nullptr && loop4_->Active() ? loop4_->Passes() : 0);
+  if (loop_passes > 1) {
+    loop_linear_.resize(loop_passes - 1);
+    loop_attention_.resize(loop_passes - 1);
     for (auto& pass : loop_linear_)
       pass.resize(c_.num_layers);
     for (auto& pass : loop_attention_)
@@ -678,25 +683,91 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
     return true;
   };
 
-  if (loop_ == nullptr || !loop_->Active()) {
+  const bool loop4_active = loop4_ != nullptr && loop4_->Active();
+  if ((loop_ == nullptr || !loop_->Active()) && !loop4_active) {
     for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
       if (!run_layer(il, nullptr, 0)) {
         return false;
       }
     }
-  } else {
-    // Prelude (0..15) and pass 0 of the core (16..31) run stock weights.
-    // Later passes enter through the workspace entry, rematerialize the
-    // residual with the cross-pass mixers and re-run the core layers with
-    // per-pass LoRAs; the coda carries its own static LoRAs on 32..39.
-    const std::uint32_t passes = loop_->Passes();
-    for (std::uint32_t il = 0; il < 16; ++il) {
+  } else if (loop4_active) {
+    // Loop4-HC v3.0: pass 0 runs the core stock and records one tap per
+    // mixer layer; later passes enter through the workspace entry, mix each
+    // core layer with its same-layer taps after the layer and append their
+    // own tap. Zero-LoRA: no per-layer adapters anywhere.
+    const std::uint32_t passes = loop4_->Passes();
+    const std::uint32_t core_start = loop4_->CoreStart();
+    const std::uint32_t core_end = loop4_->CoreEnd();
+    for (std::uint32_t il = 0; il < core_start; ++il) {
       if (!run_layer(il, nullptr, 0)) {
         return false;
       }
     }
     const std::vector<float> anchor(res);
-    for (std::uint32_t il = 16; il < 32; ++il) {
+    // taps[m] holds the tap rows (one per recorded pass) of mixer layer m.
+    std::vector<std::vector<std::vector<float>>> taps(Loop4Hc::kMixers);
+    const auto is_mixer_step = [&](std::uint32_t step) {
+      for (std::uint32_t m = 0; m < Loop4Hc::kMixers; ++m) {
+        if (loop4_->MixerSteps()[m] == step) {
+          return static_cast<int>(m);
+        }
+      }
+      return -1;
+    };
+    for (std::uint32_t il = core_start; il < core_end; ++il) {
+      if (!run_layer(il, nullptr, 0)) {
+        return false;
+      }
+      const int m = is_mixer_step(il - core_start);
+      if (m >= 0) {
+        taps[m].push_back(res);
+      }
+    }
+    if (loop4_->PromptSplit() && position_ < prompt_len_) {
+      // Prompt split: prefill tokens keep the stock pass-0 caches; the
+      // extra passes start from a copy of them (identical inputs, zero
+      // LoRA).
+      for (std::uint32_t p = 1; p < passes; ++p) {
+        for (std::uint32_t il = core_start; il < core_end; ++il) {
+          loop_linear_[p - 1][il] = linear_[il];
+          loop_attention_[p - 1][il] = attention_[il];
+        }
+      }
+    } else {
+      for (std::uint32_t p = 1; p < passes; ++p) {
+        Loop4Bridge(loop4_->entry, p, anchor, taps[Loop4Hc::kMixers - 1], res);
+        for (std::uint32_t step = 0; step < Loop4Hc::kCoreSteps; ++step) {
+          if (!run_layer(core_start + step, nullptr, p)) {
+            return false;
+          }
+          const int m = is_mixer_step(step);
+          if (m >= 0) {
+            Loop4Bridge(loop4_->mixers[m], p, res, taps[m], res);
+            taps[m].push_back(res);
+          }
+        }
+      }
+    }
+    for (std::uint32_t il = core_end; il < c_.num_layers; ++il) {
+      if (!run_layer(il, nullptr, 0)) {
+        return false;
+      }
+    }
+  } else {
+    // Prelude (0..core_start-1) and pass 0 of the core run stock weights.
+    // Later passes enter through the workspace entry, rematerialize the
+    // residual with the cross-pass mixers and re-run the core layers with
+    // per-pass LoRAs; the coda carries its own static LoRAs from core_end.
+    const std::uint32_t passes = loop_->Passes();
+    const std::uint32_t core_start = loop_->CoreStart();
+    const std::uint32_t core_end = loop_->CoreEnd();
+    for (std::uint32_t il = 0; il < core_start; ++il) {
+      if (!run_layer(il, nullptr, 0)) {
+        return false;
+      }
+    }
+    const std::vector<float> anchor(res);
+    for (std::uint32_t il = core_start; il < core_end; ++il) {
       if (!run_layer(il, nullptr, 0)) {
         return false;
       }
@@ -706,15 +777,16 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
       LoopEntry(anchor, m_prev, p, res);
       for (std::uint32_t step = 0; step < LoopAdapter::kCoreSteps; ++step) {
         LoopMixer(step, p, res, m_prev);
-        if (!run_layer(16 + step, &loop_->core[step], p)) {
+        if (!run_layer(core_start + step, &loop_->core[step], p)) {
           return false;
         }
       }
       m_prev = res;
     }
-    for (std::uint32_t il = 32; il < c_.num_layers; ++il) {
+    for (std::uint32_t il = core_end; il < c_.num_layers; ++il) {
       const LoopAdapter::LayerLoras* loras =
-          il < 32 + LoopAdapter::kCodaLayers ? &loop_->coda[il - 32] : nullptr;
+          il < core_end + LoopAdapter::kCodaLayers ? &loop_->coda[il - core_end]
+                                                   : nullptr;
       if (!run_layer(il, loras, 0)) {
         return false;
       }
@@ -741,16 +813,29 @@ void ReferenceModel::LoopEntry(std::span<const float> anchor,
   std::vector<float> na(anchor.begin(), anchor.end());
   GroupedNorm(c_, ns, e.norm_s.data());
   GroupedNorm(c_, na, e.norm_a.data());
-  // s_hat: ns rescaled to the per-(token, stream) RMS of the anchor.
+  // The entry delta reads the plain normed ns; the s_hat combine term is ns
+  // rescaled per stream: "mul_ref_rms" multiplies by the anchor RMS,
+  // "rms_match" divides out ns's own RMS first (trainer loop_math.py).
+  std::vector<float> s_hat(ns);
   for (std::uint32_t s = 0; s < c_.hc_count; ++s) {
     const float* stream = anchor.data() + static_cast<std::size_t>(s) * hidden;
-    double sq = 0.0;
+    double asq = 0.0;
     for (std::uint32_t i = 0; i < hidden; ++i) {
-      sq += static_cast<double>(stream[i]) * stream[i];
+      asq += static_cast<double>(stream[i]) * stream[i];
     }
-    const float rms = std::sqrt(static_cast<float>(sq / hidden) + c_.rms_eps);
+    float scale = std::sqrt(static_cast<float>(asq / hidden) + c_.rms_eps);
+    if (loop_->S_hatRmsMatch()) {
+      const float* nstream = ns.data() + static_cast<std::size_t>(s) * hidden;
+      double nsq = 0.0;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        nsq += static_cast<double>(nstream[i]) * nstream[i];
+      }
+      const float n_rms =
+          std::sqrt(static_cast<float>(nsq / hidden) + c_.rms_eps);
+      scale = n_rms > 0.0F ? scale / n_rms : 0.0F;
+    }
     for (std::uint32_t i = 0; i < hidden; ++i) {
-      ns[static_cast<std::size_t>(s) * hidden + i] *= rms;
+      s_hat[static_cast<std::size_t>(s) * hidden + i] *= scale;
     }
   }
   // delta = [ns; na] @ entry_a^T @ entry_b^T, double accumulation.
@@ -765,14 +850,39 @@ void ReferenceModel::LoopEntry(std::span<const float> anchor,
     y[r] = static_cast<float>(acc);
   }
   const std::size_t pi = static_cast<std::size_t>(pass - 1) * hc_dim;
+  std::vector<float> delta(hc_dim);
   for (std::uint32_t i = 0; i < hc_dim; ++i) {
     const float* row = e.b.data() + static_cast<std::size_t>(i) * 128;
     double acc = 0.0;
     for (std::uint32_t r = 0; r < 128; ++r) {
       acc += static_cast<double>(y[r]) * row[r];
     }
-    out[i] = anchor[i] + loop_->entry_gs[pi + i] * (ns[i] - anchor[i]) +
-             loop_->entry_gm[pi + i] * static_cast<float>(acc);
+    delta[i] = static_cast<float>(acc);
+  }
+  if (loop_->DeltaRmsMatch()) {
+    // Per-stream match of the delta's RMS to the anchor's.
+    for (std::uint32_t s = 0; s < c_.hc_count; ++s) {
+      const float* astream = anchor.data() + s * hidden;
+      const float* dstream = delta.data() + s * hidden;
+      double asq = 0.0;
+      double dsq = 0.0;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        asq += static_cast<double>(astream[i]) * astream[i];
+        dsq += static_cast<double>(dstream[i]) * dstream[i];
+      }
+      const float d_rms =
+          std::sqrt(static_cast<float>(dsq / hidden) + c_.rms_eps);
+      const float a_rms =
+          std::sqrt(static_cast<float>(asq / hidden) + c_.rms_eps);
+      const float scale = d_rms > 0.0F ? a_rms / d_rms : 0.0F;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        delta[s * hidden + i] *= scale;
+      }
+    }
+  }
+  for (std::uint32_t i = 0; i < hc_dim; ++i) {
+    out[i] = anchor[i] + loop_->entry_gs[pi + i] * (s_hat[i] - anchor[i]) +
+             loop_->entry_gm[pi + i] * delta[i];
   }
 }
 
@@ -781,6 +891,9 @@ void ReferenceModel::LoopMixer(std::uint32_t step, std::uint32_t pass,
                                std::span<const float> m_prev) {
   const std::uint32_t hc_dim = c_.HcDim();
   const auto& m = loop_->mixers[step];
+  if (m.norm.empty()) {
+    return;
+  }
   std::vector<float> u(m_prev.begin(), m_prev.end());
   GroupedNorm(c_, u, m.norm.data());
   float y[128] = {};
@@ -795,17 +908,195 @@ void ReferenceModel::LoopMixer(std::uint32_t step, std::uint32_t pass,
   const std::size_t off =
       (static_cast<std::size_t>(pass - 1) * LoopAdapter::kCoreSteps + step) *
       hc_dim;
+  std::vector<float> delta(hc_dim);
   for (std::uint32_t i = 0; i < hc_dim; ++i) {
     const float* row = m.b.data() + static_cast<std::size_t>(i) * 128;
     double acc = 0.0;
     for (std::uint32_t r = 0; r < 128; ++r) {
       acc += static_cast<double>(y[r]) * row[r];
     }
+    delta[i] = static_cast<float>(acc);
+  }
+  if (loop_->DeltaRmsMatch()) {
+    // Per-stream match of the delta's RMS to x's.
+    const std::uint32_t hidden = c_.hidden_size;
+    for (std::uint32_t s = 0; s < c_.hc_count; ++s) {
+      const float* xstream = x.data() + s * hidden;
+      const float* dstream = delta.data() + s * hidden;
+      double xsq = 0.0;
+      double dsq = 0.0;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        xsq += static_cast<double>(xstream[i]) * xstream[i];
+        dsq += static_cast<double>(dstream[i]) * dstream[i];
+      }
+      const float d_rms =
+          std::sqrt(static_cast<float>(dsq / hidden) + c_.rms_eps);
+      const float x_rms =
+          std::sqrt(static_cast<float>(xsq / hidden) + c_.rms_eps);
+      const float scale = d_rms > 0.0F ? x_rms / d_rms : 0.0F;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        delta[s * hidden + i] *= scale;
+      }
+    }
+  }
+  for (std::uint32_t i = 0; i < hc_dim; ++i) {
     x[i] = x[i] * (1.0F + loop_->mixer_dk[off + i]) +
-           loop_->mixer_g[off + i] * static_cast<float>(acc);
+           loop_->mixer_g[off + i] * delta[i];
   }
 }
 
+void ReferenceModel::Loop4Bridge(const Loop4Hc::Bridge& b, std::uint32_t pass,
+                                 std::span<const float> x,
+                                 const std::vector<std::vector<float>>& prev,
+                                 std::span<float> out) {
+  // Loop4-HC v3.0 workspace entry / cross-pass mixer (pre-folded tensors).
+  // Zero candidates are guarded the way the training code does: an all-zero
+  // stream normalizes to zero, not to NaN.
+  const std::uint32_t hidden = c_.hidden_size, streams = c_.hc_count;
+  const std::uint32_t hc_dim = c_.HcDim();
+  const std::size_t k = prev.size() + 1;
+  const std::size_t p0 = static_cast<std::size_t>(pass - 1);
+  const std::size_t cols =
+      b.norm2.empty() ? hc_dim : 2 * static_cast<std::size_t>(hc_dim);
+  const float* q_hor = b.q_horizon.data() + p0 * streams * Loop4Hc::kQueryDim;
+  const float* slot = b.slot_bias.data() + p0 * Loop4Hc::kMaxSlots * streams;
+  const float* g1 = b.gate1.data() + p0 * hc_dim;
+  const float* g2 = b.gate2.data() + p0 * hc_dim;
+  const float scale_q =
+      1.0F / std::sqrt(static_cast<float>(Loop4Hc::kQueryDim));
+  std::vector<float> tilde(hc_dim), delta(hc_dim), cat(cols);
+  for (std::uint32_t s = 0; s < streams; ++s) {
+    const float* xs = x.data() + static_cast<std::size_t>(s) * hidden;
+    // Candidates: x plus the taps, RMS-matched to x per stream.
+    std::array<const float*, Loop4Hc::kMaxSlots + 1> cand{};
+    cand[0] = xs;
+    std::vector<std::vector<float>> matched(k - 1);
+    double xsq = 0;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      xsq += static_cast<double>(xs[i]) * xs[i];
+    }
+    const float x_rms =
+        std::sqrt(static_cast<float>(xsq / hidden) + c_.rms_eps);
+    for (std::size_t l = 1; l < k; ++l) {
+      const float* ts =
+          prev[l - 1].data() + static_cast<std::size_t>(s) * hidden;
+      double tsq = 0;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        tsq += static_cast<double>(ts[i]) * ts[i];
+      }
+      const float t_rms =
+          std::sqrt(static_cast<float>(tsq / hidden) + c_.rms_eps);
+      const float match = t_rms > 0.0F ? x_rms / t_rms : 0.0F;
+      matched[l - 1].resize(hidden);
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        matched[l - 1][i] = ts[i] * match;
+      }
+      cand[l] = matched[l - 1].data();
+    }
+    // Depth attention over the candidates.
+    const float* q_w = b.q_proj.data() + static_cast<std::size_t>(s) * hidden *
+                                             Loop4Hc::kQueryDim;
+    const float* k_w = b.k_proj.data() + static_cast<std::size_t>(s) * hidden *
+                                             Loop4Hc::kQueryDim;
+    std::array<float, Loop4Hc::kMaxSlots + 1> logits{};
+    for (std::size_t l = 0; l < k; ++l) {
+      double dot = 0;
+      for (std::uint32_t j = 0; j < Loop4Hc::kQueryDim; ++j) {
+        double qj = 0, kj = 0;
+        for (std::uint32_t i = 0; i < hidden; ++i) {
+          qj += static_cast<double>(xs[i]) * q_w[i * Loop4Hc::kQueryDim + j];
+          kj +=
+              static_cast<double>(cand[l][i]) * k_w[i * Loop4Hc::kQueryDim + j];
+        }
+        dot += (qj / x_rms + q_hor[s * Loop4Hc::kQueryDim + j]) * (kj / x_rms);
+      }
+      logits[l] = static_cast<float>(dot) * scale_q + slot[l * streams + s];
+    }
+    // Softmax over the k candidates.
+    float peak = logits[0];
+    for (std::size_t l = 1; l < k; ++l) {
+      peak = std::max(peak, logits[l]);
+    }
+    float denom = 0;
+    std::array<float, Loop4Hc::kMaxSlots + 1> alpha{};
+    for (std::size_t l = 0; l < k; ++l) {
+      alpha[l] = std::exp(logits[l] - peak);
+      denom += alpha[l];
+    }
+    for (std::size_t l = 0; l < k; ++l) {
+      alpha[l] /= denom;
+    }
+    float* ts = tilde.data() + static_cast<std::size_t>(s) * hidden;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      float v = alpha[0] * cand[0][i];
+      for (std::size_t l = 1; l < k; ++l) {
+        v += alpha[l] * cand[l][i];
+      }
+      ts[i] = v;
+    }
+    // Normalized tilde (and anchor for the entry) feed the low-rank delta.
+    double ssq = 0;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      ssq += static_cast<double>(ts[i]) * ts[i];
+    }
+    const float t_rms =
+        std::sqrt(static_cast<float>(ssq / hidden) + c_.rms_eps);
+    const float* norm_w = b.norm.data() + static_cast<std::size_t>(s) * hidden;
+    float* us = cat.data() + static_cast<std::size_t>(s) * hidden;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      us[i] = t_rms > 0.0F ? ts[i] / t_rms * norm_w[i] : 0.0F;
+    }
+    if (!b.norm2.empty()) {
+      const float* norm2_w =
+          b.norm2.data() + static_cast<std::size_t>(s) * hidden;
+      float* u2s = cat.data() + hc_dim + static_cast<std::size_t>(s) * hidden;
+      for (std::uint32_t i = 0; i < hidden; ++i) {
+        u2s[i] = x_rms > 0.0F ? xs[i] / x_rms * norm2_w[i] : 0.0F;
+      }
+    }
+  }
+  // Low-rank delta: cat [cols] -> y [rank] -> delta [hc_dim].
+  std::array<double, Loop4Hc::kRank> y{};
+  for (std::uint32_t r = 0; r < Loop4Hc::kRank; ++r) {
+    const float* a_row = b.a.data() + static_cast<std::size_t>(r) * cols;
+    double sum = 0;
+    for (std::size_t j = 0; j < cols; ++j) {
+      sum += static_cast<double>(a_row[j]) * cat[j];
+    }
+    y[r] = sum;
+  }
+  for (std::uint32_t s = 0; s < streams; ++s) {
+    float* ds = delta.data() + static_cast<std::size_t>(s) * hidden;
+    const float* xs = x.data() + static_cast<std::size_t>(s) * hidden;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      const float* b_row =
+          b.b.data() +
+          (static_cast<std::size_t>(s) * hidden + i) * Loop4Hc::kRank;
+      double sum = 0;
+      for (std::uint32_t r = 0; r < Loop4Hc::kRank; ++r) {
+        sum += static_cast<double>(b_row[r]) * y[r];
+      }
+      ds[i] = static_cast<float>(sum);
+    }
+    // RMS-match the delta to x per stream.
+    double dsq = 0, xsq = 0;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      dsq += static_cast<double>(ds[i]) * ds[i];
+      xsq += static_cast<double>(xs[i]) * xs[i];
+    }
+    const float d_rms =
+        std::sqrt(static_cast<float>(dsq / hidden) + c_.rms_eps);
+    const float x_rms =
+        std::sqrt(static_cast<float>(xsq / hidden) + c_.rms_eps);
+    const float scale = d_rms > 0.0F ? x_rms / d_rms : 0.0F;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      ds[i] *= scale;
+    }
+  }
+  for (std::uint32_t i = 0; i < hc_dim; ++i) {
+    out[i] = x[i] + g1[i] * (tilde[i] - x[i]) + g2[i] * delta[i];
+  }
+}
 bool ReferenceModel::MtpStep(const MtpWeights& mtp, std::int32_t token,
                              std::span<const float> hidden,
                              std::span<float> logits, MtpTrace* trace,

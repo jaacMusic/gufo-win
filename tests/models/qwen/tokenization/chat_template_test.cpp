@@ -360,6 +360,37 @@ void TestHuggingFaceRenderedGoldens() {
             {.enabled = false, .effort = gufo::ReasoningEffort::kLow}),
         "chat");
 
+  // Qwen4 dialect: the template accepts low/high/xhigh only, defaulting to
+  // high, and its generation prompt has no trailing newlines.
+  using gufo::tokenization::QwenChatDialect;
+  const auto q4 = [&](gufo::ReasoningEffort effort,
+                      QwenReasoningEffort expected) {
+    const auto resolved = ResolveQwenChatOptions({.effort = effort}, false,
+                                                 QwenChatDialect::kQwen4);
+    Expect(resolved.reasoning_effort == expected, "Qwen4 effort mapping");
+  };
+  q4(gufo::ReasoningEffort::kLow, QwenReasoningEffort::kLow);
+  q4(gufo::ReasoningEffort::kMedium, QwenReasoningEffort::kHigh);
+  q4(gufo::ReasoningEffort::kHigh, QwenReasoningEffort::kHigh);
+  q4(gufo::ReasoningEffort::kXHigh, QwenReasoningEffort::kXHigh);
+  Expect(ResolveQwenChatOptions({}, false, QwenChatDialect::kQwen4)
+                 .reasoning_effort == QwenReasoningEffort::kHigh,
+         "Qwen4 default effort is high");
+  Expect(gufo::tokenization::GenerationPrompt(true, QwenChatDialect::kQwen4) ==
+             "<|im_start|>assistant\n<think>",
+         "Qwen4 thinking generation prompt opens a think block");
+  Expect(gufo::tokenization::GenerationPrompt(false, QwenChatDialect::kQwen4) ==
+             "<|im_start|>assistant\n<think></think>",
+         "Qwen4 thinking-off generation prompt closes the think block");
+
+  std::vector<gufo::tokenization::ContentSpan> spans;
+  const auto rendered_with_spans = QwenChatTemplate::Render(
+      base, {}, ResolveQwenChatOptions({}), nullptr, nullptr, nullptr, &spans);
+  Expect(rendered_with_spans.has_value() && spans.size() == 1 &&
+             rendered_with_spans->compare(spans[0].offset, spans[0].size,
+                                          base.front().content) == 0,
+         "Content spans cover the user message content");
+
   options.reasoning_effort = QwenReasoningEffort::kMedium;
   options.preserve_thinking = false;
   check(history, options, "history_drop");

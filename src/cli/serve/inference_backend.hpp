@@ -95,7 +95,7 @@ public:
             const TextDiskCacheConfig& disk_cache_config = {},
             const std::string& vision_model_path = {},
             const std::string& loop_adapter_path = {},
-            std::uint32_t loop_passes = 0);
+            std::uint32_t loop_passes = 0, bool loop_prompt_split = false);
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.

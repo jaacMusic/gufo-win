@@ -82,6 +82,23 @@ weights do not fit twice in unified memory. `serve` enables MTP whenever
 The GGUF advertises a 1,048,576-token context. The verified launch used
 262,144; longer contexts were not tested.
 
+Looped recurrent depth is available with the
+[`xupremix/Looped-Qwen4-35B-A3B`](https://huggingface.co/xupremix/Looped-Qwen4-35B-A3B)
+adapter: add `--loop-adapter ckpt_final.safetensors --loop-passes 2`. It loops
+trunk layers `12..27` and applies coda LoRAs to `28..35`; see
+[LOOP-ADAPTER.md](../../LOOP-ADAPTER.md). The upstream model card reports weak
+generation at T=2/T=4 (all reasoning tokens, no answer), so treat this as an
+experimental path.
+
+The zero-LoRA
+[`0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B`](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B)
+sidecar uses the same `--loop-adapter` flag (`gufo` dispatches on the JSON
+`version`); all trunk weights stay stock and only a 66 MiB bridge overlay is
+added. `--loop-passes 0` is its trained T=3, and `--loop-prompt-split` keeps
+prefill on the stock single pass — prefill then measures stock-class while
+decode runs the core three times (~2x slower than stock at depth). Measured
+numbers, split semantics and verification: [LOOP4-HC.md](../../LOOP4-HC.md).
+
 ## Geometry
 
 | Field | Value |

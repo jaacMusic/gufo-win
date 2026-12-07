@@ -759,12 +759,15 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
 
 /// Loop-adapter helpers (loop_adapter.hpp). All graph-safe elementwise ops.
 /// Entry norm into the packed GEMM input [t][2*hc]: cat[t][0:hc] =
-/// GroupedNorm(m_prev) rescaled by the anchor's per-stream RMS,
-/// cat[t][hc:2hc] = GroupedNorm(anchor).
+/// GroupedNorm(m_prev) (the delta GEMM reads it plain),
+/// cat[t][hc:2hc] = GroupedNorm(anchor); scale[t][s] rescales the normed
+/// m_prev half into the s_hat combine term (mul_ref_rms anchor RMS, or
+/// rms_match divided by its own RMS).
 void LoopEntryNorm(const float* m_prev, const float* norm_s,
                    const float* anchor, const float* norm_a, float* cat,
-                   std::uint32_t n, std::uint32_t hc_dim, std::uint32_t streams,
-                   float eps, hipStream_t stream);
+                   float* scale, std::uint32_t n, std::uint32_t hc_dim,
+                   std::uint32_t streams, float eps,
+                   std::uint32_t s_hat_rms_match, hipStream_t stream);
 /// y[t][r] *= gate[r] * (alpha / rank) for loop pass `pass`; null gates use
 /// the static scale (coda pairs).
 void LoopRankGate(float* y, const float* gates, std::uint32_t pass,
@@ -774,11 +777,19 @@ void LoopRankGate(float* y, const float* gates, std::uint32_t pass,
 void LoopAddInto(float* dst, const float* src, std::uint32_t n,
                  std::uint32_t rows, std::uint32_t dst_row_stride,
                  hipStream_t stream);
-/// Loop entry: out = anchor + gs * (ns - anchor) + gm * delta with the
-/// rms-rescaled ns from LoopEntryNorm; gs/gm indexed [(pass - 1) * hc_dim + i].
+/// Loop entry: out = anchor + gs * (ns * scale - anchor) + gm * delta, with
+/// the plain normed ns from LoopEntryNorm and the per-(token, stream)
+/// s_hat scale; gs/gm indexed [(pass - 1) * hc_dim + i].
 void LoopEntryOut(const float* anchor, const float* ns, const float* delta,
-                  const float* gs, const float* gm, float* out, std::uint32_t n,
-                  std::uint32_t hc_dim, std::uint32_t pass, hipStream_t stream);
+                  const float* scale, const float* gs, const float* gm,
+                  float* out, std::uint32_t n, std::uint32_t hc_dim,
+                  std::uint32_t streams, std::uint32_t pass,
+                  hipStream_t stream);
+/// RMS-matches each (token, stream) row of dst to ref in place
+/// (delta_rms_match entry/mixer deltas).
+void LoopRmsMatch(float* dst, const float* ref, std::uint32_t n,
+                  std::uint32_t hc_dim, std::uint32_t streams, float eps,
+                  hipStream_t stream);
 /// Loop mixer: out = x * (1 + dk) + g * delta, g/dk indexed
 /// [(pass - 1) * kCoreSteps * hc_dim + step * hc_dim + i]. In-place safe.
 void LoopMixerOut(const float* x, const float* delta, const float* g,
@@ -789,6 +800,30 @@ void LoopMixerOut(const float* x, const float* delta, const float* g,
 /// Copies n rows of hc_dim floats (anchor / m_prev snapshots).
 void LoopCopyRows(const float* src, float* dst, std::uint32_t n,
                   std::uint32_t hc_dim, hipStream_t stream);
+
+/// Loop4-HC v3.0 bridges (loop4hc.hpp). Depth attention over the candidate
+/// set (x plus `num_prev` previous-pass rows `slot_stride` floats apart):
+/// per (token, stream), q and k come from the unweighted RMS-normed rows
+/// projected by q_proj/k_proj [stream][dim][64], logits add `slot_bias`
+/// rows (kMaxSlots per pass, host-offset), the softmax blends the
+/// RMS-matched candidates into `tilde` (row stride hc_dim), and the
+/// low-rank GEMM input `cat` (row stride `cat_stride`) receives
+/// norm(s_tilde) * norm; a non-null `norm2` also appends norm(x) * norm2
+/// at column offset hc_dim (the entry's packed two-norm input). All
+/// graph-safe.
+void Loop4Bridge(const float* x, const float* taps, float* cat, float* tilde,
+                 std::uint32_t cat_stride, std::uint32_t num_prev,
+                 std::uint32_t slot_stride, const float* q_proj,
+                 const float* k_proj, const float* q_horizon,
+                 const float* slot_bias, const float* norm, const float* norm2,
+                 std::uint32_t n, std::uint32_t hc_dim, std::uint32_t streams,
+                 float eps, hipStream_t stream);
+/// Loop4 entry/mixer output: out = x + g1 * (tilde - x) + g2 * delta, with
+/// g1/g2 rows [streams][dim] (g_open/g_state and g_mix/gamma, host-offset
+/// per pass). In-place safe in x. Graph-safe.
+void Loop4Out(const float* x, const float* tilde, const float* delta,
+              const float* g1, const float* g2, float* out, std::uint32_t n,
+              std::uint32_t hc_dim, std::uint32_t streams, hipStream_t stream);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
 

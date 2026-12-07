@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "src/models/qwen/vision/prompt.hpp"
+#include "src/models/qwen38_flash_next/loop4hc.hpp"
 #include "src/models/qwen38_flash_next/loop_adapter.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
@@ -29,7 +30,12 @@ public:
   /// the stock forward bit-for-bit.
   ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
                  std::uint32_t max_context, Storage storage = Storage::kFloat32,
-                 const LoopAdapter* loop = nullptr);
+                 const LoopAdapter* loop = nullptr,
+                 const Loop4Hc* loop4 = nullptr);
+
+  /// Loop4 prompt split: tokens stepping below `length` are prefill (stock
+  /// pass 0 only, caches copied into the per-pass slots).
+  void SetPromptLength(std::uint32_t length) noexcept { prompt_len_ = length; }
 
   /// Runs one token at the next position; `logits` (vocab floats) receives
   /// the output distribution when non-empty. `hc_out` (hc_dim floats) receives
@@ -97,12 +103,22 @@ private:
   void LoopMixer(std::uint32_t step, std::uint32_t pass, std::span<float> x,
                  std::span<const float> m_prev);
 
+  /// Loop4-HC v3.0 bridge (entry or mixer) of `pass`: depth attention over
+  /// x plus the RMS-matched `prev` rows, the low-rank delta RMS-matched to
+  /// x, then out = x + g1 * (tilde - x) + g2 * delta. `out` may alias x.
+  void Loop4Bridge(const Loop4Hc::Bridge& b, std::uint32_t pass,
+                   std::span<const float> x,
+                   const std::vector<std::vector<float>>& prev,
+                   std::span<float> out);
+
   const ModelWeights& w_;
   const Config& c_;
   Storage storage_;
   NgramTable* ngram_;
   std::uint32_t max_context_;
   const LoopAdapter* loop_{nullptr};
+  const Loop4Hc* loop4_{nullptr};
+  std::uint32_t prompt_len_{0};
   std::uint32_t position_{0};
   std::vector<LinearState> linear_;
   std::vector<AttentionState> attention_;

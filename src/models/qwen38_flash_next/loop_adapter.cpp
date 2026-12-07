@@ -1,5 +1,6 @@
 #include "src/models/qwen38_flash_next/loop_adapter.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +20,12 @@ namespace {
 // lora_alpha 32 over lora_rank 16, both validated against the checkpoint.
 constexpr float kLoraScale = 2.0F;
 constexpr std::uint32_t kSlotRows = 7;  ///< pass/rem delta rows per module.
+
+/// Strata's gate-row clamp: reuse the last trained slot instead of reading past
+/// it when T exceeds the checkpoint's t_max (or the 7 stored rows).
+std::size_t SlotRow(std::uint32_t index, std::uint32_t cap) {
+  return index < cap ? index : cap;
+}
 
 std::optional<json::Value> ParseJsonFile(const std::string& path,
                                          std::string* error) {
@@ -66,6 +73,21 @@ bool RequireBool(const json::Value& object, const std::string& key,
     *error = std::string("unsupported ") + what + " " + key;
     return false;
   }
+  return true;
+}
+
+bool ReadUnsigned(const json::Value& object, const std::string& key,
+                  std::uint32_t* out) {
+  const json::Value* value = object.find(key);
+  if (value == nullptr || !value->is_number()) {
+    return false;
+  }
+  const std::size_t number = value->as_size();
+  if (number > 0xFFFFFFFFu ||
+      static_cast<double>(number) != value->as_double()) {
+    return false;
+  }
+  *out = static_cast<std::uint32_t>(number);
   return true;
 }
 
@@ -127,8 +149,9 @@ public:
 
   [[nodiscard]] bool Ok() const noexcept { return ok_; }
 
-  /// Marks `name` consumed so the completeness check can skip it.
-  void Skip(const std::string& name) { seen_.insert(name); }
+  [[nodiscard]] bool Has(const std::string& name) const {
+    return tensors_.find(name) != tensors_.end();
+  }
 
   [[nodiscard]] std::vector<float> Read(const std::string& name,
                                         std::size_t count, std::string* error) {
@@ -159,7 +182,9 @@ public:
   [[nodiscard]] bool AllConsumed(std::string* error) const {
     for (const auto& [name, offsets] : tensors_) {
       (void)offsets;
-      if (seen_.count(name) == 0) {
+      // Draft-alignment bridges are unused: gufo drafts from the post-loop
+      // hidden state via the MTP sidecar.
+      if (seen_.count(name) == 0 && !name.starts_with("dflash_bridges.")) {
         *error = "unknown loop adapter tensor " + name;
         return false;
       }
@@ -244,11 +269,16 @@ constexpr ModuleSpec kModules[] = {
 bool LoadModule(const Config& config, TensorFile& file,
                 const std::string& prefix, const ModuleSpec& spec,
                 LoopAdapter::LayerLoras& target, std::uint32_t passes,
-                bool per_pass, std::string* error) {
+                std::uint32_t slot_cap, bool per_pass, std::string* error) {
   const auto dims = ExpectedDims(config, spec.name);
   if (!dims) {
     *error = "unknown loop adapter module " + std::string(spec.name);
     return false;
+  }
+  // Modules the checkpoint never trained are stored absent (slider v3 ships
+  // no router/attention LoRAs); a lone lora_b still fails AllConsumed.
+  if (!file.Has(prefix + ".lora_a")) {
+    return true;
   }
   LoopAdapter::LoopLora lora;
   lora.in = dims->in;
@@ -279,12 +309,13 @@ bool LoadModule(const Config& config, TensorFile& file,
     lora.gates.resize(static_cast<std::size_t>(passes - 1) *
                       LoopAdapter::kLoraRank);
     for (std::uint32_t p = 1; p < passes; ++p) {
-      const std::size_t row =
+      const std::size_t dst =
           static_cast<std::size_t>(p - 1) * LoopAdapter::kLoraRank;
+      const std::size_t row = SlotRow(p - 1, slot_cap) * LoopAdapter::kLoraRank;
       const std::size_t rem =
-          static_cast<std::size_t>(passes - 1 - p) * LoopAdapter::kLoraRank;
+          SlotRow(passes - 1 - p, slot_cap) * LoopAdapter::kLoraRank;
       for (std::uint32_t r = 0; r < LoopAdapter::kLoraRank; ++r) {
-        lora.gates[row + r] = 1.0F + pass_delta[row + r] + rem_delta[rem + r];
+        lora.gates[dst + r] = 1.0F + pass_delta[row + r] + rem_delta[rem + r];
       }
     }
   }
@@ -329,9 +360,15 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
   }
   const fs::path file(path);
 
-  // The sidecar JSON pins the semantics this loader implements.
-  const auto sidecar =
-      ParseJsonFile((file.parent_path() / "ckpt_final.json").string(), error);
+  // The sidecar JSON pins the semantics this loader implements. It shares the
+  // checkpoint's base name; `ckpt_final.json` is kept as a fallback for
+  // checkpoints distributed under that name.
+  fs::path sidecar_path = file;
+  sidecar_path.replace_extension(".json");
+  if (!fs::exists(sidecar_path)) {
+    sidecar_path = file.parent_path() / "ckpt_final.json";
+  }
+  const auto sidecar = ParseJsonFile(sidecar_path.string(), error);
   if (!sidecar) {
     return std::nullopt;
   }
@@ -356,26 +393,96 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
     return std::nullopt;
   }
   if (passes == 0) {
-    // HF README / VLLM_LOOPED_NUM_PASSES: T=2 is the verified default.
-    const auto trained = static_cast<std::uint32_t>(num_passes->as_size());
-    passes = trained < 2 ? trained : 2;
+    // Checkpoint's trained horizon: its scorecard is the default T to use
+    // (slider v3 num_passes=3 is its winning arm; T=2 gains ~nothing).
+    passes = static_cast<std::uint32_t>(num_passes->as_size());
   }
   if (passes < 1 || passes > kMaxPasses ||
       passes > static_cast<std::uint32_t>(max_passes->as_size())) {
     *error = "loop pass count out of range";
     return std::nullopt;
   }
-  // Strata clamps p_idx/rem_idx to [0, min(slots - 1, t_max - 2)]; without the
-  // clamp a pass above t_max reads a different gate slot than the reference.
-  if (const json::Value* t_max = loop->find("t_max");
-      t_max != nullptr && t_max->is_number() &&
-      passes > static_cast<std::uint32_t>(t_max->as_size())) {
-    *error = "loop pass count exceeds the checkpoint's t_max";
+  // Strata clamps p_idx/rem_idx to [0, min(slots - 1, t_max - 2)], so a pass
+  // above the trained count reuses the last slot instead of reading past it.
+  // The v3 trainer names the same limit `max_trained_passes`.
+  std::uint32_t slot_cap = kSlotRows - 1;
+  std::uint32_t trained = 0;
+  if (const json::Value* value = loop->find("max_trained_passes");
+      value != nullptr && value->is_number()) {
+    trained = static_cast<std::uint32_t>(value->as_size());
+  } else if (const json::Value* value = loop->find("t_max");
+             value != nullptr && value->is_number()) {
+    trained = static_cast<std::uint32_t>(value->as_size());
+  }
+  if (trained >= 2) {
+    slot_cap = std::min(slot_cap, trained - 2);
+  }
+  std::uint32_t core_start = 0;
+  std::uint32_t core_end = 0;
+  if (!ReadUnsigned(*loop, "core_start", &core_start) ||
+      !ReadUnsigned(*loop, "core_end", &core_end) ||
+      core_end != core_start + kCoreSteps) {
+    *error = "unsupported loop config core range";
     return std::nullopt;
   }
-  if (!RequireNumber(*loop, "core_start", 16, "loop config", error) ||
-      !RequireNumber(*loop, "core_end", 32, "loop config", error) ||
-      !RequireNumber(*loop, "lora_rank", kLoraRank, "loop config", error) ||
+  // The v3 trainer's default is a mixer on every core layer; newer sidecars
+  // list only the QSA boundaries (Qwen4: 15, 19, 23, 27).
+  std::array<bool, kCoreSteps> has_mixer{};
+  if (const json::Value* layers = loop->find("mixer_layers");
+      layers != nullptr) {
+    if (!layers->is_array()) {
+      *error = "unsupported loop config mixer_layers";
+      return std::nullopt;
+    }
+    for (const json::Value& item : layers->items()) {
+      if (!item.is_number()) {
+        *error = "unsupported loop config mixer_layers";
+        return std::nullopt;
+      }
+      const std::size_t layer = item.as_size();
+      if (layer < core_start || layer >= core_end) {
+        *error = "loop mixer layer outside the core";
+        return std::nullopt;
+      }
+      has_mixer[layer - core_start] = true;
+    }
+  } else {
+    has_mixer.fill(true);
+  }
+  // Only the v3 default is implemented: each mixer reads the previous pass's
+  // core exit. A layer_tap source would silently compute different math.
+  if (const json::Value* source = loop->find("mixer_source");
+      source != nullptr &&
+      (!source->is_string() || source->str() != "core_exit")) {
+    *error = "unsupported loop config mixer_source";
+    return std::nullopt;
+  }
+  // LoopCD is inference-time only and off in the trainer's default forward;
+  // accept the field but do not apply it.
+  if (const json::Value* omega = loop->find("loop_cd_omega");
+      omega != nullptr && (!omega->is_number() || omega->as_double() < 0.0)) {
+    *error = "unsupported loop config loop_cd_omega";
+    return std::nullopt;
+  }
+  bool s_hat_rms_match = false;
+  if (const json::Value* value = loop->find("s_hat_mode"); value != nullptr) {
+    if (!value->is_string() ||
+        (value->str() != "rms_match" && value->str() != "mul_ref_rms")) {
+      *error = "unsupported loop config s_hat_mode";
+      return std::nullopt;
+    }
+    s_hat_rms_match = value->str() == "rms_match";
+  }
+  bool delta_rms_match = false;
+  if (const json::Value* value = loop->find("delta_rms_match");
+      value != nullptr) {
+    if (!value->is_bool()) {
+      *error = "unsupported loop config delta_rms_match";
+      return std::nullopt;
+    }
+    delta_rms_match = value->as_bool();
+  }
+  if (!RequireNumber(*loop, "lora_rank", kLoraRank, "loop config", error) ||
       !RequireNumber(*loop, "lora_alpha", 32.0, "loop config", error) ||
       !RequireNumber(*loop, "router_lora_rank", kLoraRank, "loop config",
                      error) ||
@@ -385,7 +492,6 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
                      error) ||
       !RequireNumber(*loop, "mixer_rank", 128, "loop config", error) ||
       !RequireNumber(*loop, "entry_rank", 128, "loop config", error) ||
-      !RequireNumber(*loop, "loop_cd_omega", 0.0, "loop config", error) ||
       !RequireBool(*loop, "per_pass_conditioning", true, "loop config",
                    error) ||
       (loop->find("fp32_lora_eval") != nullptr &&
@@ -394,7 +500,7 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
     return std::nullopt;
   }
   // The trunk must carry the prelude, the looped core and the coda range.
-  if (config.num_layers < 32 + kCodaLayers) {
+  if (config.num_layers < core_end + kCodaLayers) {
     *error = "trunk has no room for the looped core and coda";
     return std::nullopt;
   }
@@ -406,6 +512,9 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
 
   LoopAdapter adapter;
   adapter.passes_ = passes;
+  adapter.core_start_ = core_start;
+  adapter.s_hat_rms_match_ = s_hat_rms_match;
+  adapter.delta_rms_match_ = delta_rms_match;
   const std::uint32_t hc_dim = config.HcDim();
   const std::size_t per_pass = static_cast<std::size_t>(passes - 1);
 
@@ -438,13 +547,13 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
   adapter.entry_gm.resize(per_pass * hc_dim);
   for (std::uint32_t p = 1; p < passes; ++p) {
     const std::size_t dst = static_cast<std::size_t>(p - 1) * hc_dim;
-    const std::size_t pi = static_cast<std::size_t>(p - 1) * hc_dim;
-    const std::size_t ri = static_cast<std::size_t>(passes - 1 - p) * hc_dim;
+    const std::size_t pi = SlotRow(p - 1, slot_cap) * hc_dim;
+    const std::size_t ri = SlotRow(passes - 1 - p, slot_cap) * hc_dim;
     for (std::uint32_t i = 0; i < hc_dim; ++i) {
       adapter.entry_gs[dst + i] = std::tanh(
           g_state_base[i] + g_state_pass[pi + i] + g_state_rem[ri + i]);
-      adapter.entry_gm[dst + i] =
-          g_mix_base[i] + g_mix_pass[pi + i] + g_mix_rem[ri + i];
+      const float gm = g_mix_base[i] + g_mix_pass[pi + i] + g_mix_rem[ri + i];
+      adapter.entry_gm[dst + i] = delta_rms_match ? std::tanh(gm) : gm;
     }
   }
 
@@ -453,38 +562,40 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
   adapter.mixer_dk.resize(per_pass * kCoreSteps * hc_dim);
   for (std::uint32_t step = 0; step < kCoreSteps; ++step) {
     const std::string pfx = "core_steps." + std::to_string(step) + ".";
-    const std::uint32_t layer = 16 + step;
+    const std::uint32_t layer = core_start + step;
     Mixer& mixer = adapter.mixers[step];
-    mixer.norm = tensors.Read(pfx + "mixer.norm.weight", hc_dim, error);
-    mixer.a = tensors.Read(pfx + "mixer.mix_a",
-                           static_cast<std::size_t>(hc_dim) * 128, error);
-    mixer.b = tensors.Read(pfx + "mixer.mix_b",
-                           static_cast<std::size_t>(hc_dim) * 128, error);
-    const std::vector<float> gamma =
-        tensors.Read(pfx + "mixer.gamma", hc_dim, error);
-    const std::vector<float> kappa =
-        tensors.Read(pfx + "mixer.delta_kappa", hc_dim, error);
-    const std::vector<float> gamma_pass =
-        tensors.Read(pfx + "mixer.gamma_pass", kSlotRows * hc_dim, error);
-    const std::vector<float> gamma_rem =
-        tensors.Read(pfx + "mixer.gamma_rem", kSlotRows * hc_dim, error);
-    const std::vector<float> dkappa_pass =
-        tensors.Read(pfx + "mixer.dkappa_pass", kSlotRows * hc_dim, error);
-    const std::vector<float> dkappa_rem =
-        tensors.Read(pfx + "mixer.dkappa_rem", kSlotRows * hc_dim, error);
-    if (!error->empty()) {
-      return std::nullopt;
-    }
-    for (std::uint32_t p = 1; p < passes; ++p) {
-      const std::size_t dst =
-          (static_cast<std::size_t>(p - 1) * kCoreSteps + step) * hc_dim;
-      const std::size_t pi = static_cast<std::size_t>(p - 1) * hc_dim;
-      const std::size_t ri = static_cast<std::size_t>(passes - 1 - p) * hc_dim;
-      for (std::uint32_t i = 0; i < hc_dim; ++i) {
-        adapter.mixer_g[dst + i] =
-            gamma[i] + gamma_pass[pi + i] + gamma_rem[ri + i];
-        adapter.mixer_dk[dst + i] =
-            kappa[i] + dkappa_pass[pi + i] + dkappa_rem[ri + i];
+    if (has_mixer[step]) {
+      mixer.norm = tensors.Read(pfx + "mixer.norm.weight", hc_dim, error);
+      mixer.a = tensors.Read(pfx + "mixer.mix_a",
+                             static_cast<std::size_t>(hc_dim) * 128, error);
+      mixer.b = tensors.Read(pfx + "mixer.mix_b",
+                             static_cast<std::size_t>(hc_dim) * 128, error);
+      const std::vector<float> gamma =
+          tensors.Read(pfx + "mixer.gamma", hc_dim, error);
+      const std::vector<float> kappa =
+          tensors.Read(pfx + "mixer.delta_kappa", hc_dim, error);
+      const std::vector<float> gamma_pass =
+          tensors.Read(pfx + "mixer.gamma_pass", kSlotRows * hc_dim, error);
+      const std::vector<float> gamma_rem =
+          tensors.Read(pfx + "mixer.gamma_rem", kSlotRows * hc_dim, error);
+      const std::vector<float> dkappa_pass =
+          tensors.Read(pfx + "mixer.dkappa_pass", kSlotRows * hc_dim, error);
+      const std::vector<float> dkappa_rem =
+          tensors.Read(pfx + "mixer.dkappa_rem", kSlotRows * hc_dim, error);
+      if (!error->empty()) {
+        return std::nullopt;
+      }
+      for (std::uint32_t p = 1; p < passes; ++p) {
+        const std::size_t dst =
+            (static_cast<std::size_t>(p - 1) * kCoreSteps + step) * hc_dim;
+        const std::size_t pi = SlotRow(p - 1, slot_cap) * hc_dim;
+        const std::size_t ri = SlotRow(passes - 1 - p, slot_cap) * hc_dim;
+        for (std::uint32_t i = 0; i < hc_dim; ++i) {
+          const float g = gamma[i] + gamma_pass[pi + i] + gamma_rem[ri + i];
+          const float dk = kappa[i] + dkappa_pass[pi + i] + dkappa_rem[ri + i];
+          adapter.mixer_g[dst + i] = delta_rms_match ? std::tanh(g) : g;
+          adapter.mixer_dk[dst + i] = delta_rms_match ? std::tanh(dk) : dk;
+        }
       }
     }
     const bool linear = config.IsLinearLayer(layer);
@@ -493,35 +604,30 @@ std::optional<LoopAdapter> LoopAdapter::Load(const Config& config,
         continue;
       }
       if (!LoadModule(config, tensors, pfx + "layer." + std::string(spec.name),
-                      spec, adapter.core[step], passes, true, error)) {
+                      spec, adapter.core[step], passes, slot_cap, true,
+                      error)) {
         return std::nullopt;
       }
     }
   }
 
-  // Coda LoRAs: static, no per-pass rows.
+  // Coda LoRAs: static, no per-pass rows. The v3 exporter numbers coda.N for
+  // trunk layer core_end + N, so the coda begins where the core ends.
   for (std::uint32_t j = 0; j < kCodaLayers; ++j) {
     const std::string pfx = "coda." + std::to_string(j) + ".";
-    const bool linear = config.IsLinearLayer(32 + j);
+    const bool linear = config.IsLinearLayer(core_end + j);
     for (const ModuleSpec& spec : kModules) {
       if ((linear && spec.attention_only) || (!linear && spec.linear_only)) {
         continue;
       }
       if (!LoadModule(config, tensors, pfx + std::string(spec.name), spec,
-                      adapter.coda[j], 1, false, error)) {
+                      adapter.coda[j], 1, slot_cap, false, error)) {
         return std::nullopt;
       }
     }
   }
 
-  // Draft-alignment bridges are unused: gufo drafts from the post-loop
-  // hidden state via the MTP sidecar.
-  for (std::uint32_t layer : {25, 35, 45}) {
-    for (const std::string suffix : {"proj_a", "proj_b", "norm.weight"}) {
-      tensors.Skip("dflash_bridges.layer_" + std::to_string(layer) + "." +
-                   suffix);
-    }
-  }
+  // Draft-alignment bridges are skipped by AllConsumed.
   if (!tensors.AllConsumed(error)) {
     return std::nullopt;
   }

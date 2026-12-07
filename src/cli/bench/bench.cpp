@@ -243,8 +243,12 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
                    "(ckpt_final.safetensors)",
                    "Speculative", &opt.loop_adapter_path);
   parser.AddOption("", "--loop-passes", "N",
-                   "Loops through the recurrent core (0 = 2 passes)",
+                   "Loops through the recurrent core (0 = checkpoint default)",
                    "Speculative", &opt.loop_passes);
+  parser.AddFlag("", "--loop-prompt-split",
+                 "Loop4-HC: prefill runs the stock path only, looping only on "
+                 "generated tokens",
+                 "Speculative", &opt.loop_prompt_split);
   parser.AddCustomOption(
       "", "--draft-tokens", "N",
       "Maximum speculative draft tokens per verification step (default: 7)",
@@ -1108,6 +1112,7 @@ int RunQwen38FlashNextBenchmark(
           .mtp_drafting = options.spec_mode != "target",
           .loop_adapter_path = options.loop_adapter_path,
           .loop_passes = options.loop_passes,
+          .loop_prompt_split = options.loop_prompt_split,
       },
       &error);
   if (model == nullptr) {

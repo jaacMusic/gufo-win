@@ -32,7 +32,14 @@ param(
   [string]$CacheDiskDir = "",
   # Scripted runs: full path of one GGUF. It becomes the only menu entry, so
   # `-Keys 1E` starts it whatever its position in the full list.
-  [string]$Model = ""
+  [string]$Model = "",
+  # Looped recurrent-depth adapter (gufo --loop-adapter): ckpt_final.safetensors
+  # with its JSON sidecar beside it. 0 passes = the checkpoint's num_passes.
+  [string]$LoopAdapter = "",
+  [ValidateRange(0, 8)] [int]$LoopPasses = 0,
+  # Loop4-HC prompt split (gufo --loop-prompt-split): stock pass-0 prefill,
+  # loop only on generated tokens.
+  [switch]$LoopPromptSplit
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "inventory.ps1")
@@ -311,6 +318,18 @@ function New-Plan($o, $f) {
     if ($f.Lookup -and $family -eq "27b") { $labels += "lookup" }
   } else { $labels += "no speculation" }
   if ($f.Vision) { $llm += @("--mmproj", $o.Vision.Path); $labels += "vision" }
+  if ($LoopAdapter) {
+    if (-not (Test-Path -LiteralPath $LoopAdapter)) { throw "loop adapter not found: $LoopAdapter" }
+    if ($exeHelp -notmatch '--loop-adapter') { throw "this gufo.exe has no --loop-adapter (use the gufo-win build)" }
+    $llm += @("--loop-adapter", $LoopAdapter)
+    if ($LoopPasses -gt 0) { $llm += @("--loop-passes", "$LoopPasses") }
+    if ($LoopPromptSplit) {
+      if ($exeHelp -notmatch '--loop-prompt-split') { throw "this gufo.exe has no --loop-prompt-split (rebuild gufo-win)" }
+      $llm += "--loop-prompt-split"
+      $labels += "loop-split"
+    }
+    $labels += "loop"
+  }
   if ($f.Lan) {
     $key = Read-Host "  API key clients must send (Enter = none: anyone on the network can use the server)"
     if ($key) { $server += @("--api-key", $key) }

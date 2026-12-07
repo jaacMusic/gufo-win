@@ -27,27 +27,45 @@ std::size_t RenderedPromptBoundBytes(std::uint32_t context_tokens) noexcept {
 }
 
 ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
-                                           bool add_vision_id) {
+                                           bool add_vision_id,
+                                           QwenChatDialect dialect) {
   ChatTemplateOptions options;
+  options.dialect = dialect;
   options.add_vision_id = add_vision_id;
   options.enable_thinking = reasoning.enabled.value_or(options.enable_thinking);
   options.preserve_thinking =
       reasoning.preserve_thinking.value_or(options.preserve_thinking);
-  switch (reasoning.effort.value_or(ReasoningEffort::kXHigh)) {
+  const bool qwen4 = dialect == QwenChatDialect::kQwen4;
+  const ReasoningEffort effort = reasoning.effort.value_or(
+      qwen4 ? ReasoningEffort::kHigh : ReasoningEffort::kXHigh);
+  switch (effort) {
     case ReasoningEffort::kMinimal:
     case ReasoningEffort::kLow:
       options.reasoning_effort = QwenReasoningEffort::kLow;
       break;
     case ReasoningEffort::kMedium:
-      options.reasoning_effort = QwenReasoningEffort::kMedium;
+      // Qwen4 efforts are low/high/xhigh only: medium rounds up to high.
+      options.reasoning_effort =
+          qwen4 ? QwenReasoningEffort::kHigh : QwenReasoningEffort::kMedium;
       break;
     case ReasoningEffort::kHigh:
+      options.reasoning_effort =
+          qwen4 ? QwenReasoningEffort::kHigh : QwenReasoningEffort::kXHigh;
+      break;
     case ReasoningEffort::kXHigh:
     case ReasoningEffort::kMax:
       options.reasoning_effort = QwenReasoningEffort::kXHigh;
       break;
   }
   return options;
+}
+
+// Objects compiled before the dialect overload was declared still reference
+// the two-argument symbol; keep it as a forwarding overload.
+ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
+                                           bool add_vision_id) {
+  return ResolveQwenChatOptions(reasoning, add_vision_id,
+                                QwenChatDialect::kQwen38);
 }
 
 namespace {
@@ -75,6 +93,12 @@ bool IsQwen38ReasoningTemplate(std::string_view value) {
   const std::string hash = TemplateSha256(value);
   return hash == QwenChatTemplate::OfficialTemplateSha256() ||
          hash == QwenChatTemplate::UnslothArtifactTemplateSha256();
+}
+
+bool IsQwen4Template(std::string_view value) {
+  const std::string hash = TemplateSha256(value);
+  return hash == QwenChatTemplate::OfficialQwen4TemplateSha256() ||
+         hash == QwenChatTemplate::UnslothQwen4TemplateSha256();
 }
 
 bool IsQwen38Artifact(const core::GgufReader& reader) {
@@ -149,6 +173,9 @@ void AppendReasoningInstruction(std::string& output,
       output.append(kLowReasoningInstruction);
       return;
     case QwenReasoningEffort::kMedium:
+      return;
+    case QwenReasoningEffort::kHigh:
+      // Qwen3.8 has no native high; Qwen4's compiled encoding is not wired.
       return;
     case QwenReasoningEffort::kXHigh:
       output.append(kXHighReasoningInstruction);
@@ -303,6 +330,16 @@ bool QwenChatTemplate::ValidateGgufTemplate(const core::GgufReader& reader,
   return CreateFromGguf(reader, error_msg) != nullptr;
 }
 
+QwenChatDialect QwenChatTemplate::DialectOf(
+    const core::GgufReader& reader) noexcept {
+  const auto template_str = reader.GetMetadataString("tokenizer.chat_template");
+  if (!template_str.has_value() || template_str->empty()) {
+    return QwenChatDialect::kQwen38;
+  }
+  return IsQwen4Template(*template_str) ? QwenChatDialect::kQwen4
+                                        : QwenChatDialect::kQwen38;
+}
+
 std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
     std::string_view raw_template) {
   if (raw_template.empty()) {
@@ -322,6 +359,8 @@ std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
       return "qwen-chatml-compiled-v1";
     case Profile::kQwen38Reasoning:
       return "qwen38-reasoning-compiled-v3";
+    case Profile::kQwen4Encoding:
+      return "qwen4-encoding-compiled-v1";
   }
   return "qwen-chatml-compiled-v1";
 }
@@ -335,9 +374,12 @@ std::optional<std::string> QwenChatTemplate::Render(
 std::optional<std::string> QwenChatTemplate::Render(
     std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
     const ChatTemplateOptions& options, std::string* error_msg,
-    std::vector<std::size_t>* image_offsets, std::size_t* stable_prefix_bytes) {
+    std::vector<std::size_t>* image_offsets, std::size_t* stable_prefix_bytes,
+    std::vector<ContentSpan>* content_spans) {
   if (image_offsets != nullptr)
     image_offsets->clear();
+  if (content_spans != nullptr)
+    content_spans->clear();
   if (messages.empty()) {
     if (error_msg != nullptr) {
       *error_msg = "No messages provided";
@@ -392,6 +434,15 @@ std::optional<std::string> QwenChatTemplate::Render(
 
   output.reserve(estimated_len);
 
+  // Qwen4 tokenizes these spans as plain text so client content can
+  // never spell a control token.
+  const auto record_span = [content_spans](std::size_t offset,
+                                           std::size_t size) {
+    if (content_spans != nullptr && size > 0) {
+      content_spans->push_back(ContentSpan{offset, size});
+    }
+  };
+
   std::size_t message_index = 0;
   std::string system_content;
   while (message_index < messages.size() &&
@@ -416,6 +467,7 @@ std::optional<std::string> QwenChatTemplate::Render(
   if (!system_prefix.empty()) {
     output.append("<|im_start|>system\n");
     output.append(system_prefix);
+    record_span(output.size() - system_content.size(), system_content.size());
     output.append("<|im_end|>\n");
   }
 
@@ -453,6 +505,7 @@ std::optional<std::string> QwenChatTemplate::Render(
              messages[message_index].role == ChatRole::kTool) {
         const auto& tool_message = messages[message_index];
         output.append("<tool_response>\n");
+        record_span(output.size(), Trim(tool_message.content).size());
         output.append(Trim(tool_message.content));
         output.append("\n</tool_response>");
         ++message_index;
@@ -514,6 +567,7 @@ std::optional<std::string> QwenChatTemplate::Render(
       for (const auto offset : local_image_offsets)
         image_offsets->push_back(output.size() + offset - removed);
     }
+    record_span(output.size(), content.size());
     output.append(content);
     if (msg.role == ChatRole::kAssistant && !msg.tool_calls.empty()) {
       if (!content.empty()) {
@@ -535,7 +589,7 @@ std::optional<std::string> QwenChatTemplate::Render(
   if (stable_prefix_bytes != nullptr)
     *stable_prefix_bytes = mutable_reasoning.value_or(output.size());
   if (options.add_generation_prompt)
-    output.append(GenerationPrompt(options.enable_thinking));
+    output.append(GenerationPrompt(options.enable_thinking, options.dialect));
 
   if (output.size() > options.max_output_bytes) {
     if (error_msg != nullptr) {
@@ -547,7 +601,14 @@ std::optional<std::string> QwenChatTemplate::Render(
   return output;
 }
 
-std::string_view GenerationPrompt(bool enable_thinking) {
+std::string_view GenerationPrompt(bool enable_thinking,
+                                  QwenChatDialect dialect) {
+  // Qwen4 opens a think block unconditionally and closes it only when
+  // thinking is off, without the Qwen3.8 trailing newlines.
+  if (dialect == QwenChatDialect::kQwen4) {
+    return enable_thinking ? "<|im_start|>assistant\n<think>"
+                           : "<|im_start|>assistant\n<think></think>";
+  }
   return enable_thinking ? "<|im_start|>assistant\n<think>\n"
                          : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
 }

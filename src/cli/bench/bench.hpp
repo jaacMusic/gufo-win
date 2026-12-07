@@ -37,6 +37,7 @@ struct BenchOptions {
   // Looped recurrent-depth adapter overlay (Looped-Qwen3.8-Flash-Next).
   std::string loop_adapter_path;
   std::uint32_t loop_passes{0};
+  bool loop_prompt_split{false};
   sampling::SamplingConfig sampling{.seed = 0};
   bool verbose{false};
 };

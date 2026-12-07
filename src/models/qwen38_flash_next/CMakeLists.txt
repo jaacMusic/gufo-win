@@ -3,6 +3,7 @@
 add_library(gufo_qwen38_flash_next STATIC
   config.cpp
   loop_adapter.cpp
+  loop4hc.cpp
   ngram.cpp
   weights.cpp)
 

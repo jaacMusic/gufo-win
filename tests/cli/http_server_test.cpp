@@ -46,6 +46,7 @@ public:
   }
   std::string model_id() const override { return "test"; }
   bool ready() const override { return true; }
+  std::uint32_t max_context() const override { return 4096; }
   gufo::ReasoningOptions reasoning_defaults() const override {
     return reasoning;
   }
@@ -269,6 +270,14 @@ void TestAuthorization() {
                             std::to_string(body.size()) + "\r\n\r\n" + body),
                200);
   assert(secured.backend->calls == 1);
+}
+
+void TestModelsReportContext() {
+  RunningServer server;
+  const auto response = server.Send("GET /v1/models HTTP/1.1\r\n\r\n");
+  ExpectStatus(response, 200);
+  assert(response.find("\"n_ctx\"") != std::string::npos);
+  assert(response.find("4096") != std::string::npos);
 }
 
 void TestRequestLogging() {
@@ -816,6 +825,7 @@ int main() {
   TestInvalidBindSettings();
   TestQueryParameters();
   TestAuthorization();
+  TestModelsReportContext();
   TestFramingAndMetrics();
   TestExpectContinue();
   TestCompatibilityRequests();
