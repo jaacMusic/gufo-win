@@ -214,7 +214,14 @@ bool ReferenceModel::Ple(const LayerWeights& l, std::int32_t token,
   const std::uint32_t hist = c_.PleConvHistory();
   const std::uint32_t kern = c_.ple_conv_kernel;
   const std::uint32_t dil = c_.ple_ngram_size;
-  const auto* conv_w = static_cast<const float*>(l.ple_conv1d.data);
+  std::vector<float> conv_f32;
+  const float* conv_w = static_cast<const float*>(l.ple_conv1d.data);
+  if (l.ple_conv1d.type == core::GgmlType::kF16) {
+    conv_f32.resize(l.ple_conv1d.ElementCount());
+    WidenF16(static_cast<const std::uint16_t*>(l.ple_conv1d.data),
+             conv_f32.data(), conv_f32.size());
+    conv_w = conv_f32.data();
+  }
   std::vector<float> conv_out(hc_dim, 0.0F);
   for (std::uint32_t k = 0; k < kern; ++k) {
     const std::uint32_t back = (kern - 1 - k) * dil;

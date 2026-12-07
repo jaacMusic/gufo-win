@@ -162,8 +162,9 @@ struct Uploader {
     return d;
   }
 
-  /// A BF16 tensor widened to F32 rows on the host, exactly (WidenBF16), so
-  /// the fused F32 inject kernels keep their pass-width-independent sums.
+  /// An F16 or BF16 tensor widened to F32 rows on the host, exactly, so the
+  /// fused F32 inject kernels keep their pass-width-independent sums and
+  /// PleConv sees the stored values.
   DeviceTensor UploadWidened(const TensorRef& t) {
     DeviceTensor d;
     const std::size_t count = t.cols * t.rows * t.experts;
@@ -175,7 +176,11 @@ struct Uploader {
     allocations.push_back(f32);
     bytes += count * sizeof(float) + kTailMargin;
     std::vector<float> host(count);
-    WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    if (t.type == core::GgmlType::kF16) {
+      WidenF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    } else {
+      WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    }
     if (hipMemcpy(f32, host.data(), count * sizeof(float),
                   hipMemcpyHostToDevice) != hipSuccess) {
       Fail("upload failed for " + std::string(t.name));
@@ -529,7 +534,10 @@ struct Uploader {
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
+    // PleConv reads f32(); Qwen4 GGUFs store this tensor as F16.
+    d.ple_conv1d = l.ple_conv1d.type == core::GgmlType::kF16
+                       ? UploadWidened(l.ple_conv1d)
+                       : Copy(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp});
     if (!defer_experts) {
       Experts(l, d);

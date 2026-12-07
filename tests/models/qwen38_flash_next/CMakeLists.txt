@@ -16,6 +16,7 @@ add_qwen38_flash_next_test(config gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(loop_adapter gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(ngram gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(prompt_lookup gufo_qwen38_flash_next "cpu")
+add_qwen38_flash_next_test(weights_f16 gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(mtp_sampling gufo_core "cpu")
 add_qwen38_flash_next_test(draft_vocab gufo_core "cpu")
 

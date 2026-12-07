@@ -4,6 +4,8 @@
 #include <string>
 #include <utility>
 
+#include "src/core/quant/ggml_dequant.hpp"
+
 namespace gufo::models::qwen38_flash_next {
 namespace {
 
@@ -291,6 +293,13 @@ std::size_t RowBytes(GgmlType type, std::uint64_t cols) noexcept {
 
 std::size_t TensorRef::RowBytes() const noexcept {
   return gufo::models::qwen38_flash_next::RowBytes(type, cols);
+}
+
+void WidenF16(const std::uint16_t* src, float* dst,
+              std::size_t count) noexcept {
+  for (std::size_t i = 0; i < count; ++i) {
+    dst[i] = quant::Fp16ToFloat(src[i]);
+  }
 }
 
 std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,

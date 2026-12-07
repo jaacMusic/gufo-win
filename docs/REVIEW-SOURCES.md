@@ -20,6 +20,7 @@ commit or date reviewed; the dated review doc keeps the findings.
 | `kaelow/qwenllama.cpp` | <https://github.com/kaelow/qwenllama.cpp> | llama.cpp fork, tracked | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-08-31 |
 | `oRKLLM/llama.cpp-rockchip` | <https://github.com/oRKLLM/llama.cpp-rockchip> | llama.cpp fork, tracked | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-10-26 |
 | `ikawrakow/ik_llama.cpp` | <https://github.com/ikawrakow/ik_llama.cpp> | llama.cpp fork, surveyed 2026-10-25 | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md) | `bb53c60e` (2026-12-06) |
+| `dardeaw/MBufo` | <https://github.com/dardeaw/MBufo> | Same-hardware engine (`gfx1151`), gufo-lineage fork; windowed port review 2026-11-29..12-06 | [REVIEW-20261206b.md](REVIEW-20261206b.md) | `90eada9a` (2026-12-06) |
 
 ## Referenced in the notes
 

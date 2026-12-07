@@ -105,10 +105,11 @@ model may need to re-encode a format that no production kernel reads.
 | HC mixers | Q8_0, Q5_K, BF16, F16, F32 | read directly |
 | PLE table | IQ4_NL, Q8_0, BF16 | read directly from the PLE shard |
 | `ssm_conv1d` | F32 | read directly |
-| `ple_conv1d` | F32, F16 | read directly |
+| `ple_conv1d` | F32, F16 | F16 widens to F32 at load (`PleConv` reads F32) |
 
 Qwen4-35B-A3B exercises the new rows: Q5_K token embedding, Q5_K dense/HC
-tensors, Q6_K routed down experts, and F16 `ple_conv1d`. The re-encoding adds
+tensors, Q6_K routed down experts, and F16 `ple_conv1d` (widened exactly to F32
+on the host for both the HIP load and the CPU reference). The re-encoding adds
 about 0.7 GiB of device memory and introduces Q8_0 rounding in those tensors;
 it is not bit-identical to a hypothetical Q6_K/Q5_K kernel.
 

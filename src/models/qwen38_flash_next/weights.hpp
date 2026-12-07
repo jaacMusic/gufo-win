@@ -39,6 +39,10 @@ struct MtpTrace {
 [[nodiscard]] std::size_t RowBytes(core::GgmlType type,
                                    std::uint64_t cols) noexcept;
 
+/// Widens `count` F16 values to F32 exactly. PleConv reads `.f32()`, while the
+/// converter may store its weights as F16.
+void WidenF16(const std::uint16_t* src, float* dst, std::size_t count) noexcept;
+
 /// Non-owning view of one GGUF tensor. `rows` x `cols` follows the GGUF
 /// convention: cols (ne[0]) is the contiguous reduction dimension, rows
 /// (ne[1]) the output dimension, and `experts` (ne[2]) stacks whole matrices.
