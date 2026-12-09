@@ -8,19 +8,20 @@ commit or date reviewed; the dated review doc keeps the findings.
 
 | Repo | URL | Role | Record | Last reviewed |
 | --- | --- | --- | --- | --- |
-| `gufo-org/gufo` | <https://github.com/gufo-org/gufo> | Upstream parent; sweep target | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [PORT-CANDIDATES-202611.md](PORT-CANDIDATES-202611.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `9594b1cc` (2026-12-06) |
-| `niko1221/strata` | <https://github.com/niko1221/strata> | Strata engine; spec and port review | [STRATA-SPEC-REVIEW.md](STRATA-SPEC-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `209be8e6` (2026-12-06) |
-| `sangharshadhyeta/Strata-HotRod` | <https://github.com/sangharshadhyeta/Strata-HotRod> | SSD-streaming fork of Strata | [HOTROD-REVIEW.md](HOTROD-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `15a34673` (2026-12-06) |
-| `mrsirg97-rgb/libosmos` | <https://github.com/mrsirg97-rgb/libosmos> | Same-hardware engine (`gfx1151`) | [LIBOSMOS-REVIEW.md](LIBOSMOS-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `a748f392` (2026-12-06) |
+| `gufo-org/gufo` | <https://github.com/gufo-org/gufo> | Upstream parent; sweep target | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [PORT-CANDIDATES-202611.md](PORT-CANDIDATES-202611.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261207.md](REVIEW-20261207.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `4b577b51` (2026-12-08) |
+| `niko1221/strata` | <https://github.com/niko1221/strata> | Strata engine; spec and port review | [STRATA-SPEC-REVIEW.md](STRATA-SPEC-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261207.md](REVIEW-20261207.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `3c18849d` (2026-12-08) |
+| `sangharshadhyeta/Strata-HotRod` | <https://github.com/sangharshadhyeta/Strata-HotRod> | SSD-streaming fork of Strata | [HOTROD-REVIEW.md](HOTROD-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `15a34673` (2026-12-08) |
+| `mrsirg97-rgb/libosmos` | <https://github.com/mrsirg97-rgb/libosmos> | Same-hardware engine (`gfx1151`) | [LIBOSMOS-REVIEW.md](LIBOSMOS-REVIEW.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `81f22876` (2026-12-08) |
 | `HazyResearch/ncm` | <https://github.com/HazyResearch/ncm> | Next-Concept Modeling reference | [NCM-REVIEW.md](NCM-REVIEW.md) | 2026-11-12 |
-| `jesdga95/basalt` | <https://github.com/jesdga95/basalt> | CUDA sm_120 reference; head screen, batched windows | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `d1e70565` (2026-12-06) |
-| `haloforge-labs/bubo` | <https://github.com/haloforge-labs/bubo> | Same-hardware engine; serving-cache comparison | [AGENT-SESSION.md](AGENT-SESSION.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `f15d03dc` (2026-12-06) |
-| `wallawalla47/infernix` | <https://github.com/wallawalla47/infernix> | CUDA reference (RTX 5090) | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `b190eabe` (2026-12-06) |
-| `halo-box/strix-llama.cpp` | <https://github.com/halo-box/strix-llama.cpp> | Active Strix Halo llama.cpp fork; Qwen4 port + HIP QSA | [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `1bbb0aa4` (2026-12-05; unchanged) |
+| `jesdga95/basalt` | <https://github.com/jesdga95/basalt> | CUDA sm_120 reference; head screen, batched windows | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261207.md](REVIEW-20261207.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `037047cb` (2026-12-08) |
+| `haloforge-labs/bubo` | <https://github.com/haloforge-labs/bubo> | Same-hardware engine; serving-cache comparison | [AGENT-SESSION.md](AGENT-SESSION.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `f15d03dc` (2026-12-08) |
+| `wallawalla47/infernix` | <https://github.com/wallawalla47/infernix> | CUDA reference (RTX 5090) | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261207.md](REVIEW-20261207.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `8b87d315` (2026-12-08) |
+| `halo-box/strix-llama.cpp` | <https://github.com/halo-box/strix-llama.cpp> | Active Strix Halo llama.cpp fork; Qwen4 port + HIP QSA | [REVIEW-20261204b.md](REVIEW-20261204b.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261207.md](REVIEW-20261207.md), [REVIEW-20261208.md](REVIEW-20261208.md) | `972903ed` (2026-12-08) |
 | `kaelow/qwenllama.cpp` | <https://github.com/kaelow/qwenllama.cpp> | llama.cpp fork, tracked | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-08-31 |
 | `oRKLLM/llama.cpp-rockchip` | <https://github.com/oRKLLM/llama.cpp-rockchip> | llama.cpp fork, tracked | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md) | 2026-10-26 |
-| `ikawrakow/ik_llama.cpp` | <https://github.com/ikawrakow/ik_llama.cpp> | llama.cpp fork, surveyed 2026-10-25 | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `d4d74c52` (2026-12-06) |
-| `dardeaw/MBufo` | <https://github.com/dardeaw/MBufo> | Same-hardware engine (`gfx1151`), gufo-lineage fork; windowed port review 2026-11-29..12-06 | [REVIEW-20261206b.md](REVIEW-20261206b.md), [REVIEW-20261206c.md](REVIEW-20261206c.md) | `90eada9a` (2026-12-06; unchanged) |
+| `ikawrakow/ik_llama.cpp` | <https://github.com/ikawrakow/ik_llama.cpp> | llama.cpp fork, surveyed 2026-10-25 | [LINUX-PERF-PORT.md](LINUX-PERF-PORT.md), [REVIEW-20261204.md](REVIEW-20261204.md), [REVIEW-20261206.md](REVIEW-20261206.md), [REVIEW-20261207.md](REVIEW-20261207.md) | `acb18b1d` (2026-12-07) |
+| `dardeaw/MBufo` | <https://github.com/dardeaw/MBufo> | Same-hardware engine (`gfx1151`), gufo-lineage fork; windowed port review 2026-11-29..12-06 | [REVIEW-20261206b.md](REVIEW-20261206b.md), [REVIEW-20261207.md](REVIEW-20261207.md) | `2c0afb7a` (2026-12-07) |
+| `StillDeadcode/radiance` (`libhalo`) | <https://codeberg.org/StillDeadcode/radiance> | gfx1151 HIP kernel library; PR #851 tunes Qwen4-35B-A3B and Flash-Next kernels on this GPU | [REVIEW-20261208.md](REVIEW-20261208.md) | PR #851 @ 2026-12-05 (2026-12-08) |
 
 ## Referenced in the notes
 
@@ -48,6 +49,10 @@ commit or date reviewed; the dated review doc keeps the findings.
 | `mw00/project-maya` | <https://github.com/mw00/project-maya> | DeepSeek engine base on HotRod's DSV4 branch |
 | `robertkarl/UnbiasedStrata` | <https://github.com/robertkarl/UnbiasedStrata> | Inkling2mini fork |
 | `scorbo2/ai-playground` | <https://github.com/scorbo2/ai-playground> | Independent HotRod benchmark |
+| `asf0/libstrix` | <https://github.com/asf0/libstrix> | gfx1151 vLLM plugin: tuned HIP kernels + XDNA2 input projections |
+| `jaedync/crucible-strix-halo` | <https://github.com/jaedync/crucible-strix-halo> | gfx1151 Rust engine with per-family plugins; constrained sampling |
+| `warpfront/hipfire` | <https://github.com/warpfront/hipfire> | gfx1151 HIP kernels (Q4_K / HFQ4 MMQ) |
+| `Yamz-Labs/kyojin` | <https://github.com/Yamz-Labs/kyojin> | gfx1151 GGUF MoE HIP engine; PR #218 prefill glue |
 
 Which local doc mentions each URL:
 
@@ -62,4 +67,5 @@ Which local doc mentions each URL:
 - `openai-python`: [SERVER.md](SERVER.md)
 - `pixmaate/gufo`: [WINDOWS.md](WINDOWS.md)
 - `gufo-win`: [README](../README.md), [RELEASING.md](RELEASING.md)
+- `radiance` (`libhalo`), `libstrix`, `crucible-strix-halo`, `hipfire`, `kyojin`: [REVIEW-20261208.md](REVIEW-20261208.md)
 - The HotRod-related forks and benchmark: [HOTROD-REVIEW.md](HOTROD-REVIEW.md)
