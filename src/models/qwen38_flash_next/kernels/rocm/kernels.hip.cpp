@@ -629,13 +629,14 @@ __global__ void HcCombineKernel(float* res, const float* block_out,
 __device__ __forceinline__ void HcInjectPart(
     const float4 (&xh)[4], const float* inject_w, float* inject,
     float (*shared)[8], std::uint32_t t, std::uint32_t part,
-    std::uint32_t parts, std::uint32_t hidden) {
+    std::uint32_t parts, std::uint32_t hidden, std::uint32_t tx = threadIdx.x,
+    bool store = true) {
   constexpr std::uint32_t kStreams = 4;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
-  const std::uint32_t i = (part * kThreads + threadIdx.x) * 4;
+  const std::uint32_t i = (part * kThreads + tx) * 4;
   const bool live = i < hidden;
-  const std::uint32_t lane = threadIdx.x & 31u;
-  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t lane = tx & 31u;
+  const std::uint32_t wave = tx >> 5u;
   float dots[kStreams];
 #pragma unroll
   for (std::uint32_t o = 0; o < kStreams; ++o) {
@@ -669,13 +670,13 @@ __device__ __forceinline__ void HcInjectPart(
       shared[o][wave] = dots[o];
   }
   __syncthreads();
-  if (threadIdx.x < kStreams) {
+  if (store && tx < kStreams) {
     float total = 0.0F;
     for (std::uint32_t q = 0; q < kThreads / 32; ++q) {
-      total = __fadd_rn(total, shared[threadIdx.x][q]);
+      total = __fadd_rn(total, shared[tx][q]);
     }
-    inject[(static_cast<std::size_t>(t) * kStreams + threadIdx.x) * parts +
-           part] = total;
+    inject[(static_cast<std::size_t>(t) * kStreams + tx) * parts + part] =
+        total;
   }
 }
 
@@ -686,18 +687,29 @@ __device__ __forceinline__ void HcInjectPart(
 /// reduction, and quantizes each 32-wide block over its eight lanes with a
 /// four-code store. Rows of four streams up to 2,560 wide.
 template<typename XnT, bool kDefer = false, bool kInject = false,
-         std::uint32_t kMaxChunks = 10>
+         std::uint32_t kMaxChunks = 10, std::uint32_t kHalves = 1>
 __global__ void HcCombineVec4Kernel(
     float* res, const float* block_out, const float* inject,
     std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
     std::uint32_t hidden, float eps, float* defer_w,
-    const float* inject_w = nullptr, float* inject_out = nullptr) {
+    const float* inject_w, float* inject_out, std::uint32_t n_tokens) {
   constexpr std::uint32_t kStreams = 4;
-  __shared__ float shared[kStreams][kThreads / 32];
+  // kHalves tokens per block, one per 256-thread part, as in
+  // HcCombineMoeF16Kernel: the parts share the gamma and inject reads.
+  __shared__ float shared_parts[kHalves][kStreams][kThreads / 32];
   // The F16 norm row, regathered for the next mixer's inject partials.
-  __shared__ __half2 s_xn[kInject ? kMaxChunks * kThreads * 2 : 1];
-  const std::uint32_t t = blockIdx.x;
+  __shared__ __half2
+      s_xn_parts[kHalves][kInject ? kMaxChunks * kThreads * 2 : 1];
+  const std::uint32_t tx = threadIdx.x % kThreads;
+  const std::uint32_t half = threadIdx.x / kThreads;
+  auto& shared = shared_parts[half];
+  auto& s_xn = s_xn_parts[half];
+  const std::uint32_t t_raw = blockIdx.x * kHalves + half;
+  const bool tok_live = t_raw < n_tokens;
+  // A part past the last token reads that token and stores nothing.
+  const std::uint32_t t = tok_live ? t_raw : n_tokens - 1;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
+  const std::size_t limit = tok_live ? hc_dim : 0;
   float w[kStreams];
 #pragma unroll
   for (std::uint32_t s = 0; s < kStreams; ++s) {
@@ -716,9 +728,8 @@ __global__ void HcCombineVec4Kernel(
   // A deferred update leaves the residual as it was and keeps the stream
   // weights; the next combine reapplies it (HcCombineMoeF16Kernel).
   if constexpr (kDefer) {
-    if (threadIdx.x < kStreams) {
-      defer_w[static_cast<std::size_t>(t) * kStreams + threadIdx.x] =
-          w[threadIdx.x];
+    if (tok_live && tx < kStreams) {
+      defer_w[static_cast<std::size_t>(t) * kStreams + tx] = w[tx];
     }
   }
   float* dst = res + static_cast<std::size_t>(t) * hc_dim;
@@ -728,9 +739,9 @@ __global__ void HcCombineVec4Kernel(
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-    const std::uint32_t e = (c * kThreads + threadIdx.x) * 4;
+    const std::uint32_t e = (c * kThreads + tx) * 4;
     v[c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
-    if (e < hc_dim) {
+    if (e < limit) {
       const std::uint32_t s = e / hidden;
       const std::uint32_t i = e - (s * hidden);
       const float ws = w[s];
@@ -752,8 +763,8 @@ __global__ void HcCombineVec4Kernel(
   if (gamma == nullptr) {
     return;
   }
-  const std::uint32_t lane = threadIdx.x & 31u;
-  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t lane = tx & 31u;
+  const std::uint32_t wave = tx >> 5u;
 #pragma unroll
   for (std::uint32_t k = 0; k < kStreams; ++k) {
     ss[k] = WaveSum(ss[k]);
@@ -774,11 +785,11 @@ __global__ void HcCombineVec4Kernel(
   const std::size_t num_blocks = hc_dim / 32;
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-    const std::uint32_t e = (c * kThreads + threadIdx.x) * 4;
+    const std::uint32_t e = (c * kThreads + tx) * 4;
     // Every lane of the wave takes part in the block reductions below, so
     // lanes past the row carry zeros instead of leaving.
     float4 n{0.0F, 0.0F, 0.0F, 0.0F};
-    if (e < hc_dim) {
+    if (e < limit) {
       const std::uint32_t s = e / hidden;
       const float sc = scale[s];
       const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
@@ -808,7 +819,7 @@ __global__ void HcCombineVec4Kernel(
     for (int off = 4; off > 0; off >>= 1) {
       max_abs = fmaxf(max_abs, XorLane(max_abs, off));
     }
-    if (e < hc_dim) {
+    if (e < limit) {
       const float d = max_abs / 127.0F;
       const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
       const auto q0 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
@@ -837,7 +848,7 @@ __global__ void HcCombineVec4Kernel(
     const std::uint32_t parts = (hidden + kThreads * 4 - 1) / (kThreads * 4);
     __syncthreads();
     for (std::uint32_t c = 0; c < parts; ++c) {
-      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+      const std::uint32_t i = (c * kThreads + tx) * 4;
       float4 part[kStreams];
 #pragma unroll
       for (std::uint32_t s = 0; s < kStreams; ++s) {
@@ -850,7 +861,8 @@ __global__ void HcCombineVec4Kernel(
                            __high2float(hi)};
         }
       }
-      HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden);
+      HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden, tx,
+                   tok_live);
     }
   }
 }
@@ -861,17 +873,27 @@ __global__ void HcCombineVec4Kernel(
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
-         std::uint32_t kMaxChunks = 3>
+         std::uint32_t kMaxChunks = 3, std::uint32_t kHalves = 1>
 __global__ void HcCombineMoeF16Kernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
-    const float* inject_w, float* inject_out) {
+    const float* inject_w, float* inject_out, std::uint32_t n_tokens) {
   constexpr std::uint32_t kStreams = 4;
-  __shared__ float shared[kStreams][kThreads / 32];
-  const std::uint32_t t = blockIdx.x;
+  // kHalves tokens per block, one per 256-thread part: the parts read the
+  // same gamma and inject weights at the same time, so all but the first
+  // read hit the CU's caches. Each part runs the one-token code.
+  __shared__ float shared_parts[kHalves][kStreams][kThreads / 32];
+  const std::uint32_t tx = threadIdx.x % kThreads;
+  const std::uint32_t half = threadIdx.x / kThreads;
+  auto& shared = shared_parts[half];
+  const std::uint32_t t_raw = blockIdx.x * kHalves + half;
+  const bool tok_live = t_raw < n_tokens;
+  // A part past the last token reads that token and stores nothing.
+  const std::uint32_t t = tok_live ? t_raw : n_tokens - 1;
+  const std::uint32_t limit = tok_live ? hidden : 0;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
   float w[kStreams];
 #pragma unroll
@@ -897,15 +919,15 @@ __global__ void HcCombineMoeF16Kernel(
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-    const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+    const std::uint32_t i = (c * kThreads + tx) * 4;
     float4 prior{0.0F, 0.0F, 0.0F, 0.0F};
     if constexpr (kPrior) {
-      if (i < hidden)
+      if (i < limit)
         prior = *reinterpret_cast<const float4*>(
             prior_out + static_cast<std::size_t>(t) * hidden + i);
     }
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
-    if (i < hidden) {
+    if (i < limit) {
       for (std::uint32_t k = 0; k < used; ++k) {
         const float wk = weights[t * used + k];
         const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
@@ -924,7 +946,7 @@ __global__ void HcCombineMoeF16Kernel(
 #pragma unroll
     for (std::uint32_t s = 0; s < kStreams; ++s) {
       v[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
-      if (i < hidden) {
+      if (i < limit) {
         const std::size_t e = (static_cast<std::size_t>(s) * hidden) + i;
         float4 r = *reinterpret_cast<const float4*>(dst + e);
         if constexpr (kPrior) {
@@ -967,8 +989,8 @@ __global__ void HcCombineMoeF16Kernel(
   }
   if constexpr (!kNormalize)
     return;
-  const std::uint32_t lane = threadIdx.x & 31u;
-  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t lane = tx & 31u;
+  const std::uint32_t wave = tx >> 5u;
 #pragma unroll
   for (std::uint32_t k = 0; k < kStreams; ++k) {
     ss[k] = WaveSum(ss[k]);
@@ -991,7 +1013,7 @@ __global__ void HcCombineMoeF16Kernel(
   const std::uint32_t parts = (hidden + kThreads * 4 - 1) / (kThreads * 4);
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-    const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+    const std::uint32_t i = (c * kThreads + tx) * 4;
     // The next mixer's inject partials (HcMixEpilogueF16Kernel<false>): its
     // part c gives thread x the four streams of the elements this thread
     // holds, so the F16 norm is read back from registers. Each chunk is
@@ -1004,7 +1026,7 @@ __global__ void HcCombineMoeF16Kernel(
       // Every lane of the wave takes part in the block reductions below,
       // so lanes past the row carry zeros instead of leaving.
       float4 n{0.0F, 0.0F, 0.0F, 0.0F};
-      if (i < hidden) {
+      if (i < limit) {
         const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
         if constexpr (kPrior) {
           const float4 g =
@@ -1033,7 +1055,7 @@ __global__ void HcCombineMoeF16Kernel(
       for (int off = 4; off > 0; off >>= 1) {
         max_abs = fmaxf(max_abs, XorLane(max_abs, off));
       }
-      if (i < hidden) {
+      if (i < limit) {
         const float d = max_abs / 127.0F;
         const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
         const auto q0 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
@@ -1059,7 +1081,8 @@ __global__ void HcCombineMoeF16Kernel(
     }
     if constexpr (kInject) {
       if (c < parts) {
-        HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden);
+        HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden,
+                     tx, tok_live);
       }
     }
   }
@@ -6064,8 +6087,7 @@ __launch_bounds__(kThreads) __global__
     float* dst = a.res + base;
     const float* src = a.block_out + static_cast<std::size_t>(t) * hidden;
     const float* g = a.gamma + static_cast<std::size_t>(s) * hidden;
-    // Elements per thread: 8 at hidden 2,048, 10 at 2,560.
-    constexpr std::uint32_t kHeld = (kFusedHidden + kThreads - 1) / kThreads;
+    constexpr std::uint32_t kHeld = 10;
     const InjectParts inject_sum(parts, a.inject_parts);
     float r[kHeld];
     float b[kHeld];
@@ -6175,29 +6197,23 @@ __launch_bounds__(kThreads) __global__
     // first lanes also take the row's remaining blocks.
     const int kb0 = lane / 4;
     const int kqs = (lane % 4) * 2;
-    // Rank 320 needs a second Q8 block per lane; rank 256 does not, and the
-    // whole second set of loads is dead code there.
-    constexpr bool kSecondBlock = kFusedRankBlocks > 8;
-    const bool second =
-        kSecondBlock && lane < static_cast<int>(kFusedRankBlocks - 8) * 4;
+    const bool second = lane < static_cast<int>(kFusedRankBlocks - 8) * 4;
     const int kb1 = second ? kb0 + 8 : kb0;
     const unsigned s = wave / 2;
     const unsigned e0 = (wave % 2) * 16;
     const Q8_0Block* rows =
         up +
         (std::size_t{s} * kFusedHidden + unit * 32 + e0) * kFusedRankBlocks;
-    int v0[kAhead][2], v1[kSecondBlock ? kAhead : 1][2];
-    __half w0[kAhead], w1[kSecondBlock ? kAhead : 1];
+    int v0[kAhead][2], v1[kAhead][2];
+    __half w0[kAhead], w1[kAhead];
     const auto load = [&](int r0) {
 #pragma unroll
       for (int r = 0; r < kAhead; ++r) {
         const Q8_0Block* wr = rows + (r0 + r) * kFusedRankBlocks;
         FusedCodes(wr[kb0].qs, kqs, v0[r]);
+        FusedCodes(wr[kb1].qs, kqs, v1[r]);
         w0[r] = wr[kb0].d;
-        if constexpr (kSecondBlock) {
-          FusedCodes(wr[kb1].qs, kqs, v1[r]);
-          w1[r] = wr[kb1].d;
-        }
+        w1[r] = wr[kb1].d;
       }
     };
     FusedWait(&st->done[0], kRows);
@@ -6240,18 +6256,16 @@ __launch_bounds__(kThreads) __global__
       __syncthreads();
       lo_ready = true;
     }
-    int u0[kTokens][2], u1[kSecondBlock ? kTokens : 1][2];
-    float d10[kTokens], d11[kSecondBlock ? kTokens : 1];
+    int u0[kTokens][2], u1[kTokens][2];
+    float d10[kTokens], d11[kTokens];
 #pragma unroll
     for (int t = 0; t < kTokens; ++t) {
       const Q8_1Block& x0 = lo_s[t * kFusedRankBlocks + kb0];
+      const Q8_1Block& x1 = lo_s[t * kFusedRankBlocks + kb1];
       FusedCodes(x0.qs, kqs, u0[t]);
+      FusedCodes(x1.qs, kqs, u1[t]);
       d10[t] = __low2float(x0.ds);
-      if constexpr (kSecondBlock) {
-        const Q8_1Block& x1 = lo_s[t * kFusedRankBlocks + kb1];
-        FusedCodes(x1.qs, kqs, u1[t]);
-        d11[t] = __low2float(x1.ds);
-      }
+      d11[t] = __low2float(x1.ds);
     }
     const float zero = Materialize(0.0f);
 #pragma unroll
@@ -6271,16 +6285,14 @@ __launch_bounds__(kThreads) __global__
           sum[t] =
               __fmaf_rn(__fmul_rn(__half2float(w0[r]), static_cast<float>(dot)),
                         d10[t], zero);
-          if constexpr (kSecondBlock) {
-            if (second) {
-              dot = __builtin_amdgcn_sudot4(true, v1[r][0], true, u1[t][0], 0,
-                                            false);
-              dot = __builtin_amdgcn_sudot4(true, v1[r][1], true, u1[t][1], dot,
-                                            false);
-              sum[t] = __fmaf_rn(
-                  __fmul_rn(__half2float(w1[r]), static_cast<float>(dot)),
-                  d11[t], sum[t]);
-            }
+          if (second) {
+            dot = __builtin_amdgcn_sudot4(true, v1[r][0], true, u1[t][0], 0,
+                                          false);
+            dot = __builtin_amdgcn_sudot4(true, v1[r][1], true, u1[t][1], dot,
+                                          false);
+            sum[t] = __fmaf_rn(
+                __fmul_rn(__half2float(w1[r]), static_cast<float>(dot)), d11[t],
+                sum[t]);
           }
         }
         if constexpr (kTokens == 1) {
@@ -6609,7 +6621,8 @@ void HcCombine(float* res, const float* block_out, const float* inject,
       hidden <= 2560) {
     hipLaunchKernelGGL(HcCombineVec4Kernel<float>, dim3(n_tokens),
                        dim3(kThreads), 0, stream, res, block_out, inject,
-                       inject_parts, gamma, xn, nullptr, hidden, eps, nullptr);
+                       inject_parts, gamma, xn, nullptr, hidden, eps, nullptr,
+                       nullptr, nullptr, ~0U);
     return;
   }
   hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
@@ -6686,19 +6699,25 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
     return false;
   }
+  constexpr std::uint32_t kHalves = 2;
   const auto launch = [&]<std::uint32_t kMaxChunks>() {
     const auto combine =
         inject_w != nullptr
-            ? HcCombineMoeF16Kernel<true, true, true, kMaxChunks>
+            ? HcCombineMoeF16Kernel<true, true, true, kMaxChunks, kHalves>
         : prior_out != nullptr
-            ? (gamma ? HcCombineMoeF16Kernel<true, true, false, kMaxChunks>
-                     : HcCombineMoeF16Kernel<false, true, false, kMaxChunks>)
-            : (gamma ? HcCombineMoeF16Kernel<true, false, false, kMaxChunks>
-                     : HcCombineMoeF16Kernel<false, false, false, kMaxChunks>);
-    hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
-                       expert_out, weights, shared_out, gate, gate_stride, used,
-                       inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
-                       prior_out, prior_w, inject_w, inject_out);
+            ? (gamma
+                   ? HcCombineMoeF16Kernel<true, true, false, kMaxChunks, kHalves>
+                   : HcCombineMoeF16Kernel<false, true, false, kMaxChunks,
+                                           kHalves>)
+            : (gamma
+                   ? HcCombineMoeF16Kernel<true, false, false, kMaxChunks, kHalves>
+                   : HcCombineMoeF16Kernel<false, false, false, kMaxChunks,
+                                           kHalves>);
+    hipLaunchKernelGGL(combine, dim3((n_tokens + kHalves - 1) / kHalves),
+                       dim3(kThreads * kHalves), 0, stream, res, expert_out,
+                       weights, shared_out, gate, gate_stride, used, inject,
+                       inject_parts, gamma, xn, xn_q8, hidden, eps, prior_out,
+                       prior_w, inject_w, inject_out, n_tokens);
   };
   if (hidden <= 2 * 4 * kThreads) {
     launch.template operator()<2>();
@@ -6743,15 +6762,18 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   float* defer_w, float* inject_out, const float* inject_w) {
   // F16 prefill keeps the same reduction even for a one-token tail.
   if (streams == 4 && hidden % 128 == 0 && hidden <= 2560) {
+    // Inject-writing combines take token pairs (HcCombineVec4Kernel): the
+    // parts share gamma and inject reads.
+    constexpr std::uint32_t kPairs = 2;
     const auto launch = [&]<std::uint32_t kMaxChunks>() {
       if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr) {
         // The inject partials may replace the logits this combine reads;
         // every thread reads them before its first barrier.
         hipLaunchKernelGGL(
-            (HcCombineVec4Kernel<__half, true, true, kMaxChunks>),
-            dim3(n_tokens), dim3(kThreads), 0, stream, res, block_out, inject,
-            inject_parts, gamma, xn, xn_q8, hidden, eps, defer_w, inject_w,
-            inject_out);
+            (HcCombineVec4Kernel<__half, true, true, kMaxChunks, kPairs>),
+            dim3((n_tokens + kPairs - 1) / kPairs), dim3(kThreads * kPairs), 0,
+            stream, res, block_out, inject, inject_parts, gamma, xn, xn_q8,
+            hidden, eps, defer_w, inject_w, inject_out, n_tokens);
         return true;
       }
       const auto combine =
@@ -6760,7 +6782,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
               : HcCombineVec4Kernel<__half, false, false, kMaxChunks>;
       hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
                          res, block_out, inject, inject_parts, gamma, xn, xn_q8,
-                         hidden, eps, defer_w, nullptr, nullptr);
+                         hidden, eps, defer_w, nullptr, nullptr, ~0U);
       return defer_w != nullptr;
     };
     if (hidden <= 2 * 4 * kThreads) {
