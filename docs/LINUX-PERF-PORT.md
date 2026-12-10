@@ -12,6 +12,12 @@ TheRock ROCm 10.0.0 / clang 23 toolchain used for the Windows build.
 
 ## Port strategy
 
+The main goal when porting ideas from other repos is improving prefill,
+decode, and TTFT speed, and fixes (user directive, 2026-12-10). Rank every
+candidate by its measured or argued effect on those three; features, docs,
+CI, and other-hardware work are out of scope unless they unblock one of
+them.
+
 This engine is a fork that cherry-picks changes instead of tracking upstream
 (or any other repo) commit-for-commit. Only changes that give this engine a
 concrete benefit are ported: a measured performance win, or a fix for a bug
