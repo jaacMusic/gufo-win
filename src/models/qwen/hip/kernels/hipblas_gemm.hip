@@ -1,5 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <cstddef>
+#include <stdexcept>
 
 #include "src/core/hip/hip_utils.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -45,6 +46,10 @@ void LaunchHipblasGEMMBF16(hipblasHandle_t handle, const void* A_bf16,
                            hipStream_t stream) {
   if (batch_size == 0 || M == 0 || K == 0) {
     return;
+  }
+  if (A_bf16 == nullptr || d_x_bf16 == nullptr || Y == nullptr) {
+    // Zeroed dims are a no-op, but a null operand would dispatch garbage.
+    throw std::runtime_error("hipblasGemmEx bf16 called with a null operand");
   }
 
   if (stream != nullptr) {

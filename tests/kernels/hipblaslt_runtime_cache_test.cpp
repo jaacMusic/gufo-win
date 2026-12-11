@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/core/hip/detail/hipblaslt_plan_database.hpp"
@@ -174,6 +176,70 @@ int main() {
   HIP_CHECK(hipMemcpy(host_y.data(), device_y, host_y.size() * sizeof(float),
                       hipMemcpyDeviceToHost));
   Verify(host_y, 3.0F * static_cast<float>(k));
+
+  // Concurrency regression (#1865 plan cache, #1899 enqueue): one shared
+  // instance, eight threads, each on its own cold shape. Before the fix this
+  // aborts inside the allocator or hands out a half-built plan.
+  {
+    constexpr std::size_t thread_count = 8;
+    constexpr int rounds = 12;
+    gufo::hip::HipblasLtGemm shared({
+        .plan_database_path = {},
+        .tuning_workspace_bytes = 0,
+        .ignore_environment = true,
+    });
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(thread_count);
+    for (std::size_t t = 0; t < thread_count; ++t) {
+      workers.emplace_back([&shared, &failures, t] {
+        const std::size_t thread_m = 32 * (t + 1);
+        void* thread_a = nullptr;
+        void* thread_x = nullptr;
+        float* thread_y = nullptr;
+        if (hipMalloc(&thread_a, thread_m * k * sizeof(std::uint16_t)) !=
+                hipSuccess ||
+            hipMalloc(&thread_x, batch_size * k * sizeof(std::uint16_t)) !=
+                hipSuccess ||
+            hipMalloc(&thread_y, batch_size * thread_m * sizeof(float)) !=
+                hipSuccess) {
+          failures.fetch_add(1);
+          return;
+        }
+        // Zeroed operands keep the check independent of quantization noise.
+        if (hipMemset(thread_a, 0, thread_m * k * sizeof(std::uint16_t)) !=
+                hipSuccess ||
+            hipMemset(thread_x, 0, batch_size * k * sizeof(std::uint16_t)) !=
+                hipSuccess ||
+            hipMemset(thread_y, 0, batch_size * thread_m * sizeof(float)) !=
+                hipSuccess) {
+          failures.fetch_add(1);
+          return;
+        }
+        for (int round = 0; round < rounds; ++round) {
+          if (!shared.RunBf16(thread_a, thread_x, thread_y, batch_size,
+                              thread_m, k)) {
+            failures.fetch_add(1);
+          }
+        }
+        std::vector<float> host_out(batch_size * thread_m, 1.0F);
+        if (hipMemcpy(host_out.data(), thread_y,
+                      batch_size * thread_m * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess ||
+            !std::all_of(host_out.begin(), host_out.end(),
+                         [](float value) { return value == 0.0F; })) {
+          failures.fetch_add(1);
+        }
+        (void)hipFree(thread_y);
+        (void)hipFree(thread_x);
+        (void)hipFree(thread_a);
+      });
+    }
+    for (auto& worker : workers) {
+      worker.join();
+    }
+    Expect(failures.load() == 0, "concurrent hipBLASLt plans and enqueues");
+  }
 
   HIP_CHECK(hipFree(device_y));
   HIP_CHECK(hipFree(device_x));

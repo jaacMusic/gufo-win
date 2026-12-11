@@ -6,6 +6,15 @@ Read this first when resuming the task; update the checkboxes as items land.
 When the user says "review to see if there are new items we can port", it means:
 fetch <https://github.com/gufo-org/gufo> main, diff against the last sweep point
 below, and triage only fixes and performance work applicable to this fork.
+Boundaries for every tracked repo live in [REVIEW-SOURCES.md](REVIEW-SOURCES.md);
+read the **Closed — do not re-review** table in
+[REVIEW-20261210c.md](REVIEW-20261210c.md) first so no verdict is derived twice.
+
+Open ports from the 2026-12-10 (c) sweep, highest first: prefill
+shortest-remaining-first with aging (#1861, TTFT 67.0 -> 48.2 s mean on 3x64K),
+#1876 (take with #1814), #1894, #1872 (Qwen4 non-English draft groups), #1855
+(new runner capability, not a port). Already taken: hipBLASLt plan/enqueue
+races (#1865 + #1899) - see the port entry at the end of this file.
 
 No plan-mode restrictions apply now. Measure every kernel change with the same
 TheRock ROCm 10.0.0 / clang 23 toolchain used for the Windows build.
@@ -3597,5 +3606,54 @@ Still open, ranked by what it buys:
 Conditional, unchanged: `#1207` `--max-pending 0` fail-fast, `#1181` resume
 captured prefills, `#1176` multipart request heads, and the open-PR watch
 (`#893` int8 KV rows, `#1116` DSpine, `#944` live frontiers).
+
+## Port 2026-12-10: hipBLASLt plan/enqueue locks (#1865 + #1899)
+
+Two races inside one `HipblasLtGemm` instance, both aborting the process rather
+than returning an error:
+
+- `GetPlan` mutated `std::vector<std::unique_ptr<HipblasLtPlan>>` with no lock
+  while another thread resolved the same shape - a reallocating `push_back`
+  under a live reader.
+- `hipblasLtMatmul` enqueued through the shared per-handle scratch/plans state
+  with no guard; concurrent cold shapes produced
+  `free(): unaligned chunk detected in tcache 2` and
+  `exit_status=75 device_lost_shutdown`.
+
+Touched `src/models/qwen/hip/kernels/hipblaslt_gemm.hip` and
+`.../hipblas_gemm.hip` only:
+
+1. Process-wide `g_resolve_mutex` (Tensile solution selection) then
+   `g_plans_mutex` (plan vector); a per-instance `matmul_mutex` sits inside
+   both. Order is resolve -> plans -> matmul, never inverted.
+2. Plans are `std::shared_ptr`, the vector holds `shared_ptr`, and a lookup
+   keeps its own reference so a concurrent insert cannot free a plan mid-use.
+3. `GetPlan` scans under `g_plans_mutex`, resolves **outside** it, then
+   re-scans and drops the loser of a resolve race.
+4. `RunBf16` refuses (returns false) on a null operand, a null workspace, or a
+   workspace the plan cannot fit, instead of enqueueing garbage; only the
+   `hipblasLtMatmul` call itself is inside `matmul_mutex`.
+5. `TuneBf16` holds `g_resolve_mutex` for the whole tune, wraps each timed and
+   warm-up enqueue in `matmul_mutex`, synchronizes outside the lock, and
+   installs the tuned plan under `g_plans_mutex` (replacing, not appending, when
+   the shape already exists).
+6. `SavePlans` snapshots the vector under `g_plans_mutex`;
+   `LaunchHipblasGEMMBF16` throws on a null operand (the non-BF16 launch keeps
+   its old behaviour).
+
+Deliberately not ported: upstream's `g_plan_resolutions`/`g_plan_cache_hits`
+counters, the `HipblasGemmRefusal` enum + refusal logging, `options.instance`,
+`ResetHipblasLtPlanCounters`, and its three new test files. None of it affects
+crash safety; it is telemetry with header churn.
+
+Verification: `cmake --build --preset release` links clean;
+`tests/kernels/hipblaslt_runtime_cache_test.cpp` gained a concurrency block
+(one shared instance, 8 threads, each with its own cold `m = 32*(t+1)`, k=64,
+batch 32, 12 rounds, zeroed operands, output must stay zero) and
+`ninja -C build\gpu-test hipblaslt_runtime_cache_test` runs it to
+`PASS: hipBLASLt persisted runtime plan`. No negative control was run locally
+(the pre-fix tree was not rebuilt); upstream measured 13/16 aborted runs with
+this repro shape. No perf or numerics change: the lock is held only around the
+enqueue, the tuner only during its own measurements.
 
 

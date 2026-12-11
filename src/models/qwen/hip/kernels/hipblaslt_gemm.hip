@@ -10,6 +10,7 @@
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -326,9 +327,18 @@ struct HipblasLtPlan {
 
 }  // namespace
 
+namespace {
+// Lock order: resolve, then plans, then matmul; nothing takes them backwards.
+// Resolution drives process-wide Tensile solution selection, and the plan
+// objects reference that shared library state, so both locks are process-wide.
+// Enqueueing a matmul is per-instance state, so that one lives in Impl.
+std::mutex g_resolve_mutex;
+std::mutex g_plans_mutex;
+}  // namespace
+
 struct HipblasLtGemm::Impl {
   struct PlanLookup {
-    HipblasLtPlan* plan{nullptr};
+    std::shared_ptr<HipblasLtPlan> plan;
     bool cache_hit{false};
   };
 
@@ -340,7 +350,8 @@ struct HipblasLtGemm::Impl {
   bool database_loaded{false};
   bool solution_library_ready{false};
   std::string database_status{"disabled"};
-  std::vector<std::unique_ptr<HipblasLtPlan>> plans;
+  std::vector<std::shared_ptr<HipblasLtPlan>> plans;
+  std::mutex matmul_mutex;
 
   explicit Impl(const HipblasLtGemmOptions& options) {
     if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
@@ -390,21 +401,36 @@ struct HipblasLtGemm::Impl {
 
   [[nodiscard]] PlanLookup GetPlan(std::size_t batch_size, std::size_t m,
                                    std::size_t k) {
-    const auto existing = std::ranges::find_if(plans, [&](const auto& plan) {
-      return plan->batch_size == batch_size && plan->m == m && plan->k == k;
-    });
-    if (existing != plans.end()) {
-      return {.plan = existing->get(), .cache_hit = true};
+    {
+      std::lock_guard<std::mutex> lock(g_plans_mutex);
+      const auto existing = std::ranges::find_if(plans, [&](const auto& plan) {
+        return plan->batch_size == batch_size && plan->m == m && plan->k == k;
+      });
+      if (existing != plans.end()) {
+        return {.plan = *existing, .cache_hit = true};
+      }
     }
-    auto plan = CreateHipblasLtPlan(
-        handle, batch_size, m, k, database_loaded ? &database : nullptr,
-        database_status, workspace_capacity, &solution_library_ready);
-    if (plan == nullptr) {
+    // Resolution is slow and holds no plan lock: a second thread resolving the
+    // same shape just resolves twice and the loser is dropped below.
+    std::shared_ptr<HipblasLtPlan> resolved;
+    {
+      std::lock_guard<std::mutex> lock(g_resolve_mutex);
+      resolved = CreateHipblasLtPlan(
+          handle, batch_size, m, k, database_loaded ? &database : nullptr,
+          database_status, workspace_capacity, &solution_library_ready);
+    }
+    if (resolved == nullptr) {
       return {};
     }
-    auto* result = plan.get();
-    plans.push_back(std::move(plan));
-    return {.plan = result, .cache_hit = false};
+    std::lock_guard<std::mutex> lock(g_plans_mutex);
+    const auto raced = std::ranges::find_if(plans, [&](const auto& plan) {
+      return plan->batch_size == batch_size && plan->m == m && plan->k == k;
+    });
+    if (raced != plans.end()) {
+      return {.plan = *raced, .cache_hit = true};
+    }
+    plans.push_back(resolved);
+    return {.plan = std::move(resolved), .cache_hit = false};
   }
 };
 
@@ -422,23 +448,36 @@ bool HipblasLtGemm::RunBf16(const void* a_bf16, const void* x_bf16, float* y,
                             std::size_t k, hipStream_t stream,
                             HipblasLtDispatchInfo* dispatch_info) {
   if (impl_ == nullptr || impl_->handle == nullptr || batch_size == 0 ||
-      m == 0 || k == 0) {
+      m == 0 || k == 0 || a_bf16 == nullptr || x_bf16 == nullptr ||
+      y == nullptr) {
     return false;
   }
   const auto lookup = impl_->GetPlan(batch_size, m, k);
   if (lookup.plan == nullptr) {
     return false;
   }
+  // Dispatching with a workspace the plan cannot use corrupts the queue
+  // instead of failing, so refuse before the enqueue.
+  if (impl_->workspace_capacity < lookup.plan->workspace_bytes ||
+      (lookup.plan->workspace_bytes > 0 && impl_->workspace == nullptr)) {
+    return false;
+  }
 
   const float alpha = 1.0F;
   const float beta = 0.0F;
-  const bool succeeded =
-      hipblasLtMatmul(impl_->handle, lookup.plan->operation, &alpha, a_bf16,
-                      lookup.plan->a_layout, x_bf16, lookup.plan->x_layout,
-                      &beta, y, lookup.plan->y_layout, y, lookup.plan->y_layout,
-                      &lookup.plan->algorithm, impl_->workspace,
-                      lookup.plan->workspace_bytes,
-                      stream) == HIPBLAS_STATUS_SUCCESS;
+  bool succeeded = false;
+  {
+    // hipblasLtMatmul enqueues through shared per-handle scratch state; two
+    // threads here abort inside the allocator (tcache) rather than erroring.
+    std::lock_guard<std::mutex> lock(impl_->matmul_mutex);
+    succeeded =
+        hipblasLtMatmul(impl_->handle, lookup.plan->operation, &alpha, a_bf16,
+                        lookup.plan->a_layout, x_bf16, lookup.plan->x_layout,
+                        &beta, y, lookup.plan->y_layout, y, lookup.plan->y_layout,
+                        &lookup.plan->algorithm, impl_->workspace,
+                        lookup.plan->workspace_bytes,
+                        stream) == HIPBLAS_STATUS_SUCCESS;
+  }
   if (!succeeded) {
     return false;
   }
@@ -479,6 +518,10 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
     return false;
   }
 
+  // Held for the whole tune: it creates and installs plans that a concurrent
+  // GetPlan would otherwise resolve against at the same time.
+  std::lock_guard<std::mutex> resolve_lock(g_resolve_mutex);
+
   auto plan = CreateHipblasLtDescriptorPlan(batch_size, m, k);
   if (plan == nullptr) {
     return false;
@@ -507,14 +550,21 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
   const auto measure_once =
       [&](hipblasLtMatmulAlgo_t& algorithm,
           std::size_t workspace_bytes) -> std::optional<double> {
-    if (hipEventRecord(start_event, stream) != hipSuccess ||
-        hipblasLtMatmul(impl_->handle, plan->operation, &alpha, a_bf16,
-                        plan->a_layout, x_bf16, plan->x_layout, &beta, y,
-                        plan->y_layout, y, plan->y_layout, &algorithm,
-                        impl_->workspace, workspace_bytes,
-                        stream) != HIPBLAS_STATUS_SUCCESS ||
-        hipEventRecord(stop_event, stream) != hipSuccess ||
-        hipEventSynchronize(stop_event) != hipSuccess) {
+    {
+      // Only the enqueue is serialized; the event wait below runs unlocked so a
+      // tuner cannot stall a decode that shares this instance.
+      std::lock_guard<std::mutex> lock(impl_->matmul_mutex);
+      if (hipEventRecord(start_event, stream) != hipSuccess ||
+          hipblasLtMatmul(impl_->handle, plan->operation, &alpha, a_bf16,
+                          plan->a_layout, x_bf16, plan->x_layout, &beta, y,
+                          plan->y_layout, y, plan->y_layout, &algorithm,
+                          impl_->workspace, workspace_bytes,
+                          stream) != HIPBLAS_STATUS_SUCCESS ||
+          hipEventRecord(stop_event, stream) != hipSuccess) {
+        return std::nullopt;
+      }
+    }
+    if (hipEventSynchronize(stop_event) != hipSuccess) {
       return std::nullopt;
     }
     float elapsed_ms = 0.0F;
@@ -527,6 +577,7 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
   const auto warm_up = [&](hipblasLtMatmulAlgo_t& algorithm,
                            std::size_t workspace_bytes, std::uint32_t warmups) {
     for (std::uint32_t warmup = 0; warmup < warmups; ++warmup) {
+      std::lock_guard<std::mutex> lock(impl_->matmul_mutex);
       if (hipblasLtMatmul(impl_->handle, plan->operation, &alpha, a_bf16,
                           plan->a_layout, x_bf16, plan->x_layout, &beta, y,
                           plan->y_layout, y, plan->y_layout, &algorithm,
@@ -676,17 +727,20 @@ bool HipblasLtGemm::TuneBf16(const void* a_bf16, const void* x_bf16, float* y,
   plan->source = "tuned";
   plan->persistent_cache_status = "tuned";
 
-  const auto existing =
-      std::ranges::find_if(impl_->plans, [&](const auto& candidate) {
-        return candidate->batch_size == batch_size && candidate->m == m &&
-               candidate->k == k;
-      });
-  HipblasLtPlan* installed = plan.get();
-  if (existing == impl_->plans.end()) {
-    impl_->plans.push_back(std::move(plan));
-  } else {
-    *existing = std::move(plan);
-    installed = existing->get();
+  std::shared_ptr<HipblasLtPlan> installed;
+  {
+    std::lock_guard<std::mutex> lock(g_plans_mutex);
+    const auto existing =
+        std::ranges::find_if(impl_->plans, [&](const auto& candidate) {
+          return candidate->batch_size == batch_size && candidate->m == m &&
+                 candidate->k == k;
+        });
+    installed = std::move(plan);
+    if (existing == impl_->plans.end()) {
+      impl_->plans.push_back(installed);
+    } else {
+      *existing = installed;
+    }
   }
 
   if (result != nullptr) {
@@ -717,6 +771,8 @@ bool HipblasLtGemm::SavePlans(const std::string& path,
     }
     return false;
   }
+
+  std::lock_guard<std::mutex> lock(g_plans_mutex);
 
   detail::HipblasLtPlanDatabase database{
       .key = impl_->database_key,
