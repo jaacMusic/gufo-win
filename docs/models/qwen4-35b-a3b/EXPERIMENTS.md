@@ -54,6 +54,23 @@ MTP tg128 +8%, AR tg128 within noise, load 22 s -> 11 s, and the re-encode's
 ~0.5 GiB of device memory and rounding are gone; native logits are the exact
 Q6_K weights. See [benchmarks](BENCHMARKS.md).
 
+## Wide-prefill WMMA block scoring
+
+**Tried:** keep the scalar FP32 indexer scorer for wide prefill. **Chosen
+2026-12-16:** port upstream `858548287` — an 8-wave 2x2 F16
+`SelectScoreWmmaKernel` (FP32 accumulation) for prefill batches of 16+
+tokens, 128-aligned select chunks and an 8M-float score scratch.
+
+Upstream measured a bit-exact FP32 LDS-tiled rewrite of the same scorer as a
+regression, so the scalar kernel is compute-bound and F16 queries are the
+win; decode never reaches the WMMA gate. Local same-session A/B, one engine
+at a time: pp32768 +1.3%, pp131072 +2.5%, pp2048@d32768 +0.9%; pp2048@d0 and
+decode within noise. `--validate-prefill 512` is identical to the base arm
+(rmse 0.5386, cosine 0.9909) and a greedy prompt is unchanged. The
+131072-token prefill completes on this tree, giving the long-context TODO its
+first numbers; upstream's larger wins (pp131072 +5.1%) sit on their faster
+prefill base. See [benchmarks](BENCHMARKS.md).
+
 ## Qwen4 fast paths
 
 **Tried:** keep the generic kernels for the first working port.
