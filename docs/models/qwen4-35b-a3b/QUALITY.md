@@ -78,3 +78,11 @@ fallback was removed.
 4. Exercise 8K, 32K and 262K contexts before claiming the advertised long
    context.
 5. Only then record retained benchmark and quality tables.
+
+## RouterFused qualification
+
+`qwen38_flash_next_moe_ids_ops_test` compares `RouterFused` bit-for-bit against
+`SmallGemm`+`RouterTopK` across F32/F16/BF16, 1–8 rows, aligned and misaligned
+inputs, output guards and replay; uncovered types/shapes return false and
+launch nothing. The full-model benchmark used greedy `temperature 0`; no
+logits or golden tolerance changed.

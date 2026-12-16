@@ -85,3 +85,17 @@ request was `Reply with exactly: OK` with `max_tokens=32`.
 3. Compare against llama.cpp with identical sampling and context.
 4. Re-run Qwen3.8-Flash-Next on the same binary to confirm the shared-engine
    changes did not regress its established numbers.
+
+## Router fusion (`RouterFused`)
+
+Local Qwen4-35B-A3B UD-Q4_K_XL, `gufo bench -p 2048 -n 128 -r 5 --temperature 0`:
+
+| Arm | pp2048 (AR) | tg128 (AR) | tg128 (MTP) |
+| --- | --- | --- | --- |
+| Before | 2951.3 ± 16.4 | 62.89 ± 0.25 | 78.52 ± 1.06 |
+| After | 2935.4 ± 13.1 | 63.18 ± 0.18 | 78.99 ± 0.98 |
+
+Decode improves +0.46% AR and +0.60% MTP; prefill is unchanged. A 3-repetition
+depth sweep at 8192 and 32768 stayed within noise (tg 57.96→58.12 and
+54.23→53.83 tok/s; pp neutral). The change fuses the router projection and
+top-k launch for 1–8 token rows with bit-identical arithmetic.

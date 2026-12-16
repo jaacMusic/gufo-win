@@ -645,6 +645,15 @@ void MoeSkipTail(std::int32_t* ids, float* weights, const std::uint32_t* counts,
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, hipStream_t stream);
+/// Bytes of the zeroed device state RouterFused's `state` points to.
+std::size_t RouterFusedStateBytes();
+/// One to eight rows of the router projection and its top-k in one launch;
+/// logits are [tokens][m] with the first n_experts columns softmaxed.
+/// False (nothing launched) when the shape or weight type is not covered.
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                 std::int32_t* ids, float* weights, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream);
 
 /// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
 ///           + sigmoid(gate[t * gate_stride]) * shared[t][i].

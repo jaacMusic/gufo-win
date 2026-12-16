@@ -3656,4 +3656,16 @@ batch 32, 12 rounds, zeroed operands, output must stay zero) and
 this repro shape. No perf or numerics change: the lock is held only around the
 enqueue, the tuner only during its own measurements.
 
+## Port 2026-12-16: router projection + top-k fusion (mikealanni 3a23ee62)
 
+`RouterFused` runs a decode pass's router projection and top-k selection (1–8
+token rows) as one launch instead of two, saving one launch per layer. It
+reuses the fork's `SmallGemm` and `RouterTopK` bodies, so logits, ids and
+weights stay bit-identical; tests cover F32/F16/BF16, aligned and scalar
+paths, guards, replay and uncovered-shape rejection. Local Qwen4 UD-Q4_K_XL
+`-p 2048 -n 128 -r 5`: AR tg128 62.89→63.18 tok/s (+0.46%), MTP tg128
+78.52→78.99 (+0.60%); prefill unchanged, depth 8192/32768 within noise.
+
+Rejected the same sweep's cooperative 4 KB LDS `SmallGemm` (#1937 `bfcd8e8c`):
+the fork's tokens-specialized `kWhole` vector path was faster at every runtime
+shape and full-model AR/MTP regressed about 2%; the route was deleted.

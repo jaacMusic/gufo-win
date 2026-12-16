@@ -576,6 +576,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.hc_defer_w = f32(T * c.hc_count);
   e->hc_fused_state_ =
       Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
+  e->router_fused_state_ =
+      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
   const std::uint32_t max_blocks =
       (c.context_length + c.compress_ratio - 1) / c.compress_ratio;
   e->mask_words_ = (max_blocks + 31) / 32;
@@ -3220,16 +3222,26 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   // Router logits and the shared-expert gate come out of one GEMM.
-  if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
-    return false;
+  const bool fused_router =
+      !MatrixRows(n_tokens) && n_tokens <= 8 &&
+      (loop_layer_ == nullptr || loop_layer_->router.a.empty()) &&
+      (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
+       l.router.type == GgmlType::kBF16) &&
+      RouterFused(l.router.data, SmallType(l.router.type), x, s_.router,
+                  n_tokens, l.router.rows, l.router.cols, s_.ids, s_.weights,
+                  c.num_experts, used, router_fused_state_, stream_);
+  if (!fused_router) {
+    if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+      return false;
+    }
+    if (loop_layer_ != nullptr && !loop_layer_->router.a.empty() &&
+        !LoraAdd(loop_layer_->router, x, s_.router, n_tokens, c.num_experts + 1,
+                 error_msg)) {
+      return false;
+    }
+    RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
+               c.num_experts, used, stream_);
   }
-  if (loop_layer_ != nullptr && !loop_layer_->router.a.empty() &&
-      !LoraAdd(loop_layer_->router, x, s_.router, n_tokens, c.num_experts + 1,
-               error_msg)) {
-    return false;
-  }
-  RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-             c.num_experts, used, stream_);
   MarkPhase(Timeline::kPhMoeRouter, n_tokens);
   if (ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,

@@ -117,3 +117,20 @@ from the target would be a separate feature, not a Qwen4 requirement.
 No old profile value, tensor name fallback or Qwen35 tokenizer branch was
 removed. The config test still covers the old profile. A full Qwen3.8 run is a
 release check, not a reason to duplicate code paths during the port.
+
+## Router projection and top-k fusion
+
+**Tried:** port mikealanni `3a23ee62` (`RouterFused`): for 1–8 decode rows the
+router projection and its top-k selection run in one launch, saving one launch
+per layer (40 per token). **Chosen:** retain. The projection and softmax/top-k
+bodies are shared with the existing `SmallGemm`/`RouterTopK` kernels, so logits,
+ids and weights are bit-identical; tests cover F32/F16/BF16, widths 1–8,
+aligned and scalar paths, guards, replay and uncovered-shape rejection. Local
+UD-Q4_K_XL `-p 2048 -n 128`: AR tg128 62.89→63.18 tok/s (+0.46%, 5 reps), MTP
+tg128 78.52→78.99 (+0.60%, 5 reps); depth 8192/32768 within noise; prefill
+unchanged.
+
+**Rejected:** cooperative 4 KB LDS F16/BF16 `SmallGemm` (upstream #1937
+`bfcd8e8c`). The fork's tokens-specialized `kWhole` vector path was faster at
+every runtime shape (e.g. BF16 8192×2048 n=1 42.2 µs vs 49.7 µs), and full-model
+AR/MTP regressed about 2%, so the route was deleted.
