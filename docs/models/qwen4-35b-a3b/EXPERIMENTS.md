@@ -71,8 +71,12 @@ one; that is not a Qwen4-specific gap.
 
 ## Reviewed and not taken
 
-- **Native Q6_K output head** (+3% upstream): the UD-Q4_K_M output head is
-  Q8_0, so the path would never run.
+- **Native Q6_K output head** (#1696/#2018): tried on local UD-Q4_K_XL
+  with dp4a (5-rep AR tg128 62.60 -> 61.12, MTP 77.07 -> 68.46 tok/s) and
+  upstream int8 WMMA (AR 61.77 -> 60.42, MTP 76.78 -> 66.70); rejected both
+  and kept Q8_0 re-encode. Prefill stayed within noise and copies fell
+  0.92 -> 0.62 GiB, but decode regressed at every width. Native logits are the
+  exact Q6_K weights instead of the lossy Q8_0 copy; code was removed.
 - **F16 SSM output-projection route** (+0.6-0.9% upstream): needs an
   `input_stride` dense variant this executor never calls.
 - **Built-in MTP from `blk.40`** (upstream: +8%, saves the 2 GiB sidecar): the
