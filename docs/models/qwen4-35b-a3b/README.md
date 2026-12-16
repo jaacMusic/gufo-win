@@ -150,9 +150,12 @@ separate tensor names, profile and fast paths are unchanged; see
   [the engine guide](../qwen4exp-engine.md#chat-template).
 - **Fast paths.** The WMMA attention, fused attention/SSM/HC prefill GEMMs,
   one-launch HC decode mixer and Q5_K routed down now accept both profiles;
-  see [experiments](EXPERIMENTS.md). IQ4_XS gate/up experts still use the
-  generic routed path, and the NPU lanes are gated to the old geometry and stay
-  on the GPU for Qwen4.
+  see [experiments](EXPERIMENTS.md). The Q4_K_XL pair (UD and the identical
+  Swift mirror) stores no IQ4_XS experts: gate/up are Q4_K/Q5_K and routed
+  down Q5_K/Q6_K, all inside the WMMA allowlist (GGUF headers, 2026-12-16);
+  a quant that stores IQ4_XS gate/up experts still uses the generic routed
+  path. The NPU lanes are gated to the old geometry and stay on the GPU for
+  Qwen4.
 - **Context.** No long-context or 1M-token stress test.
 - **Quality.** No independent logit comparison, perplexity or task suite.
 - **Vision.** Text and images work with `mmproj-BF16.gguf` beside the model
