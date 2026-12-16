@@ -33,21 +33,23 @@ quality.
 
 ## Numerical notes
 
-Two load-time conversions are used because the production HIP paths do not read
-the source formats:
+One load-time conversion remains because the production HIP paths do not read
+the source format:
 
 - Q5_K `token_embd.weight` becomes Q8_0 (the embedding path's `SmallType`
-  supports BF16/F16/Q8_0/F32).
-- Q6_K `ffn_down_exps.weight` in eight layers becomes Q8_0.
+  supports BF16/F16/Q8_0/F32). It adds rounding and about 0.2 GiB of device
+  memory, deterministic per load.
 
-Both add rounding and about 0.7 GiB of device memory. They are deterministic,
-but neither is bit-identical to a native Q5_K/Q6_K kernel. Fused tensor views
-(`Rows`) do not copy or requantize data, so the HC, QKV/gate and beta/alpha
-splits are exact sub-ranges.
+The eight Q6_K `ffn_down_exps.weight` tensors upload as stored: the routed
+WMMA, MMQ and vector kernels decode Q6_K natively (2026-12-16), so those
+layers keep the exact model weights instead of a lossy Q8_0 copy, and the
+re-encode's ~0.5 GiB and rounding are gone. Fused tensor views (`Rows`) do not
+copy or requantize data, so the HC, QKV/gate and beta/alpha splits are exact
+sub-ranges.
 
-No reference kernel check was added for the new Qwen4 geometry. The existing
-operator suites still cover the generic paths, but they were not rerun against
-Qwen4 tensors in this session.
+The routed ops test covers the native path: the vector tier is pinned to F64
+dots over q8_1-quantized activations (NMSE < 1e-7), and the 64-row and 48-row
+WMMA tiles are bit-identical at the model shape (2048x512).
 
 ## Qwen3.8-Flash-Next compatibility
 

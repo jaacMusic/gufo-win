@@ -2041,6 +2041,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
       case GgmlType::kQ8_0:
         rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
+      case GgmlType::kQ6_K:
+        rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+        break;
       case GgmlType::kIQ3_S:
         rc = qfn_mmq_iq3_s_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
@@ -3488,8 +3491,10 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
           l.ffn_down_exps.type == GgmlType::kQ8_0 ||
-          l.ffn_down_exps.type == GgmlType::kQ5_K) &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
+          l.ffn_down_exps.type == GgmlType::kQ5_K ||
+          l.ffn_down_exps.type == GgmlType::kQ6_K) &&
+         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0 &&
+         (l.ffn_down_exps.type != GgmlType::kQ6_K || c.expert_ff % 256 == 0);
 }
 
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
@@ -3561,6 +3566,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     }
     const WeightType down_type =
         l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ5_1;
     // Prefill takes the 64-token down tiles: they decode each expert's

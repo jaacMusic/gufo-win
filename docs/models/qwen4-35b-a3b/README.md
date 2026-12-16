@@ -135,8 +135,9 @@ memory. These are single smoke runs, not retained benchmarks.
 | HTTP tokens | prompt 57, completion 18, 72.11 tok/s |
 | HTTP timing | TTFT 243.37 ms; prefill 241.82 ms; decode 249.62 ms; 16 drafted, 8 accepted |
 
-The load path re-encodes the Q5_K token embedding and eight Q6_K routed-down
-expert tensors to Q8_0, adding about 0.7 GiB and small rounding. Qwen3.8's
+The load path re-encodes the Q5_K token embedding to Q8_0, adding about
+0.2 GiB and small rounding. The eight Q6_K routed-down expert tensors upload
+as stored and the expert kernels decode them natively (2026-12-16). Qwen3.8's
 separate tensor names, profile and fast paths are unchanged; see
 [quality notes](QUALITY.md).
 

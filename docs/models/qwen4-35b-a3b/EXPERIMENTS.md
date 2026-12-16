@@ -37,15 +37,22 @@ Adding Q5_K there would touch every embedding consumer for one tensor. The
 conversion costs about 0.2 GiB and a small amount of rounding. A native Q5_K
 embedding path remains future work if the memory or accuracy becomes material.
 
-## Q6_K routed-down experts to Q8_0
+## Native Q6_K routed-down experts
 
-**Tried:** leave Q6_K for the generic routed kernel. **Chosen:** re-encode the
-eight Q6_K `ffn_down_exps` tensors to Q8_0.
+**Tried first:** re-encode the eight Q6_K `ffn_down_exps` tensors to Q8_0 at
+load, because no production routed kernel read Q6_K (the first smoke test
+failed at `blk.32.ffn_down_exps.weight`). **Chosen 2026-12-16:** decode Q6_K
+natively in the routed kernels and drop the re-encode.
 
-No production routed kernel reads Q6_K; the first smoke test failed at
-`blk.32.ffn_down_exps.weight`. Conversion reuses the existing Q6_K row
-dequantizer with expert-major addressing. Q8_0 is accepted by `WmmaExperts` and
-the generic path. Cost is about 0.5 GiB plus rounding, deterministic per load.
+The general routed WMMA kernel grew a Q6_K branch (two code planes per block,
+packed `d` halves, 64-row tiles) plus the MMQ and vector tiers, mirroring the
+Q4_K/Q5_K plumbing; upstream's separate 128-row down kernel was not needed
+because the 64-row and 48-row tiles stay bit-identical at the model shape
+(2048x512). The routed ops test pins the vector tier to F64 dots over the
+q8_1 activations and the tile widths to each other. Same-day A/B: pp2048 +4%,
+MTP tg128 +8%, AR tg128 within noise, load 22 s -> 11 s, and the re-encode's
+~0.5 GiB of device memory and rounding are gone; native logits are the exact
+Q6_K weights. See [benchmarks](BENCHMARKS.md).
 
 ## Qwen4 fast paths
 

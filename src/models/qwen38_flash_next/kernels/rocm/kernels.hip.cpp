@@ -5179,11 +5179,40 @@ constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 /// block_q5_K: the Q4_K header, 32 high-bit bytes (bit s of byte j is the
 /// fifth bit of element j of K block s), then the Q4_K nibble layout.
 constexpr std::size_t kQ5KBlockBytes = 176;
+/// block_q6_K: ql[128], qh[64], scales[16], d (half).
+constexpr std::size_t kQ6KBlockBytes = 210;
+
+/// Q6_K K block `b` (0..7) of a superblock, 16-element half `part`:
+/// codes 0..63 packed four per word.
+__device__ __forceinline__ void Q6KCodes(const std::uint8_t* sb, int b,
+                                         int part, std::uint32_t (&codes)[4]) {
+  const int n = b / 4;
+  const int q = b % 4;
+  std::uint32_t ql[4];
+  std::uint32_t qh[4];
+  __builtin_memcpy(ql, sb + 64 * n + 32 * (q % 2) + 16 * part, 16);
+  __builtin_memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
+  const unsigned lo_shift = 4U * static_cast<unsigned>(q / 2);
+  const unsigned hi_shift = 2U * static_cast<unsigned>(q);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    codes[i] = ((ql[i] >> lo_shift) & 0x0F0F0F0FU) |
+               (((qh[i] >> hi_shift) & 0x03030303U) << 4U);
+  }
+}
+
+__device__ __forceinline__ float Q6KScale(const std::uint8_t* sb, int g) {
+  const auto sc = static_cast<std::int8_t>(sb[192 + g]);
+  std::uint16_t d;
+  __builtin_memcpy(&d, sb + 208, 2);
+  return __half2float(__ushort_as_half(d)) * static_cast<float>(sc);
+}
 
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kQ6_K ? (k / 256) * kQ6KBlockBytes
          : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
                                       : (k / 32) * sizeof(Q8_0Block);
 }
@@ -5236,11 +5265,12 @@ __launch_bounds__(256) __global__
   constexpr int kWaveRowTiles = BM / 128;  // 16-row tiles per wave
   constexpr bool kQ5 = kType == WeightType::kQ5_1;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
+  constexpr bool kQ6K = kType == WeightType::kQ6_K;
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
   constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
-  // two nibble blocks are two, Q8_0's two byte blocks are four.
-  constexpr int kChunks = kQ8 ? 2 * BK : BK;
+  // two nibble blocks are two, Q8_0's or Q6_K's two blocks per K32 are four.
+  constexpr int kChunks = (kQ8 || kQ6K) ? 2 * BK : BK;
 
   // LDS plan (bytes): the code plane holds BM rows x kChunks 16-byte chunks
   // with the chunks of nearby rows permuted so a fragment read (one row per
@@ -5249,7 +5279,7 @@ __launch_bounds__(256) __global__
   // contiguous bytes; the epilogue reuses it all.
   constexpr int kCodeBytes = BM * kChunks * 16;
   constexpr int kHighBytes = (kQ5 || kQ5K) ? BK * BM * 4 : 0;
-  constexpr int kScaleBytes = BK * BM * 4;
+  constexpr int kScaleBytes = (kQ6K ? 2 * BK : BK) * BM * 4;
   // One slot of padding per activation quarter plane: the eight chunks of
   // a token then land on eight bank groups when they are written.
   constexpr int kActStride = BN + 1;
@@ -5370,6 +5400,22 @@ __launch_bounds__(256) __global__
         f_dm[u] = *reinterpret_cast<const std::uint16_t*>(blk);
         __builtin_memcpy(&f_codes[u], blk + 2, 16);
         __builtin_memcpy(&f_codes_hi[u], blk + 18, 16);
+      } else if constexpr (kQ6K) {
+        const int b0 = kb0 % 8;
+        const auto* sb =
+            f_ptr[u] + static_cast<std::size_t>(kb0 / 8) * kQ6KBlockBytes;
+        std::uint32_t c0[4];
+        std::uint32_t c1[4];
+        Q6KCodes(sb, b0, f_c, c0);
+        Q6KCodes(sb, b0 + 1, f_c, c1);
+        f_codes[u] = make_uint4(c0[0], c0[1], c0[2], c0[3]);
+        f_codes_hi[u] = make_uint4(c1[0], c1[1], c1[2], c1[3]);
+        const int b1 = b0 + 1;
+        const float s0 =
+            f_live[u] ? Q6KScale(sb, 8 * (b0 / 4) + 2 * (b0 % 4) + f_c) : 0.0F;
+        const float s1 =
+            f_live[u] ? Q6KScale(sb, 8 * (b1 / 4) + 2 * (b1 % 4) + f_c) : 0.0F;
+        f_dm[u] = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(s0, s1));
       } else {
         constexpr int kBlockChunks = kQ5K ? 11 : 9;
         constexpr int kCodeChunk = kQ5K ? 3 : 1;
@@ -5444,6 +5490,9 @@ __launch_bounds__(256) __global__
         s_codes[swizzle(row, 2 * f_c)] = f_codes[u];
         s_codes[swizzle(row, (2 * f_c) + 1)] = f_codes_hi[u];
         scale_bias = f_live[u] ? f_dm[u] : 0U;  // half2 (d, 0)
+      } else if constexpr (kQ6K) {
+        s_codes[swizzle(row, f_c)] = f_codes[u];
+        s_codes[swizzle(row, 2 + f_c)] = f_codes_hi[u];
       } else {
         s_codes[swizzle(row, f_c)] = f_codes[u];
       }
@@ -5451,6 +5500,14 @@ __launch_bounds__(256) __global__
         s_high[(f_c * BM) + row] = f_high[u];
       }
       if constexpr (kQ8) {
+      } else if constexpr (kQ6K) {
+        const __half2 dm = __builtin_bit_cast(__half2, f_dm[u]);
+        const float d0 = f_live[u] ? __low2float(dm) : 0.0F;
+        const float d1 = f_live[u] ? __high2float(dm) : 0.0F;
+        s_scale[(f_c * BM) + row] =
+            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(d0, 0.0F));
+        s_scale[((2 + f_c) * BM) + row] =
+            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(d1, 0.0F));
       } else if constexpr (kQ5) {
         s_high[(f_c * BM) + row] = f_high[u];
         const __half2 dm = __builtin_bit_cast(__half2, f_dm[u]);
@@ -5479,7 +5536,9 @@ __launch_bounds__(256) __global__
         scale_bias = __builtin_bit_cast(std::uint32_t,
                                         __floats2half2_rn(scale, -offset));
       }
-      s_scale[(f_c * BM) + row] = scale_bias;
+      if constexpr (!kQ6K) {
+        s_scale[(f_c * BM) + row] = scale_bias;
+      }
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
@@ -5498,11 +5557,11 @@ __launch_bounds__(256) __global__
     }
   }
 
-  const __half2 magic =
-      __floats2half2_rn(kQ8 ? -1152.0F : -1024.0F, kQ8 ? -1152.0F : -1024.0F);
+  constexpr float kCodeMagic = kQ8 ? -1152.0F : kQ6K ? -1056.0F : -1024.0F;
+  const __half2 magic = __floats2half2_rn(kCodeMagic, kCodeMagic);
   const auto compute_stage = [&]() {
     uint4 raw[kWaveRowTiles][BK];
-    if constexpr (!kQ8) {
+    if constexpr (!kQ8 && !kQ6K) {
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
@@ -5519,8 +5578,9 @@ __launch_bounds__(256) __global__
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
+        const int scale_slot = kQ6K ? (2 * kb) : kb;
         const __half2 sb =
-            __builtin_bit_cast(__half2, s_scale[(kb * BM) + row]);
+            __builtin_bit_cast(__half2, s_scale[(scale_slot * BM) + row]);
         const __half2 scale2 = __low2half2(sb);
         const __half2 bias2 = __high2half2(sb);
         std::uint32_t nib[8];
@@ -5550,6 +5610,17 @@ __launch_bounds__(256) __global__
             nib[4 + i] = ((words[i] >> 4U) & 0x0F0F0F0FU) |
                          SpreadHighBits((high >> (16 + 4 * i)) & 0xFU);
           }
+        } else if constexpr (kQ6K) {
+          // Q6_K: the two 16-byte part chunks of K block kb hold the 0..63
+          // codes for elements 0-15 and 16-31.
+          const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
+          const uint4 c1 = s_codes[swizzle(row, (2 * kb) + 1)];
+          const std::uint32_t words[8] = {c0.x, c0.y, c0.z, c0.w,
+                                          c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            nib[i] = words[i];
+          }
         } else {
           // Q4_K / Q5_K: elements 0-15 of K block kb0 + kb are the low
           // (kb = 0) or high (kb = 1) nibbles of chunk 0, elements 16-31
@@ -5568,9 +5639,25 @@ __launch_bounds__(256) __global__
           }
         }
         __half2 h[16];
+        if constexpr (kQ6K) {
+          const __half2 sb_hi =
+              __builtin_bit_cast(__half2, s_scale[((2 * kb + 1) * BM) + row]);
+          const __half2 scale2_hi = __low2half2(sb_hi);
+          const __half2 bias2_hi = __high2half2(sb_hi);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          for (int i = 0; i < 4; ++i) {
+            CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          }
+#pragma unroll
+          for (int i = 4; i < 8; ++i) {
+            CodesToHalves(nib[i], magic, scale2_hi, bias2_hi, h[2 * i],
+                          h[2 * i + 1]);
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+          }
         }
         __builtin_memcpy(&a_lo[u], &h[0], 32);
         __builtin_memcpy(&a_hi[u], &h[8], 32);
@@ -7052,6 +7139,12 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
                          out_half, m, k, nullptr);
       return true;
+    case WeightType::kQ6_K:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ6_K, kBM, BN, kBK>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr);
+      return true;
     default:
       return false;
   }
@@ -7064,7 +7157,10 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   const std::size_t block_elems =
-      (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
+       type == WeightType::kQ6_K)
+          ? 256
+          : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
