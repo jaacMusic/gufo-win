@@ -3669,3 +3669,9 @@ paths, guards, replay and uncovered-shape rejection. Local Qwen4 UD-Q4_K_XL
 Rejected the same sweep's cooperative 4 KB LDS `SmallGemm` (#1937 `bfcd8e8c`):
 the fork's tokens-specialized `kWhole` vector path was faster at every runtime
 shape and full-model AR/MTP regressed about 2%; the route was deleted.
+
+## Fix 2026-12-16: WMMA wide-prefill attention causal-extent gate (`650126d1`)
+
+The fork's wide-prefill attention gate compared the model-wide mask row stride against the WMMA union's 2048-word capacity. Qwen4-35B-A3B's GGUF declares `context_length = 1048576`, so the stride is 8192 words and `WmmaCausalAttention` (`src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`) refused every masked wide prefill — the fork fell back to per-token attention at 32K-131K tokens while upstream's fused kernel ran. The kernel's actual mask reads are bounded by the launch's causal extent; `mask_words` is only the row stride. The gate now checks the extent (`ceil(ceil((start_pos + n_tokens)/ratio)/32) <= kWmmaMaxMaskWords`) after the geometry check; sessions beyond 262144 tokens are still refused, and an old-gate pass always implies a new-gate pass.
+
+Measured on this host (UD-Q4_K_XL, `-n 16 -r 2`): pp32768 2143.9 -> 3021.0 (+40.9%), pp131072 1661.3 -> 2882.6 (+73.5%), pp2048@d32768 1846.9 -> 2688.9 (+45.6%); pp2048@d0 and tg128 noise. Upstream `5bf9661e` built on the same host: 2999.3 / 2800.1 / 2775.7 — the masked cells land within ~4%. Keep: trace shows `ph-attncore` on all 20 QSA layers (was zero); `--validate-prefill` passes at 512/2048/4096 — the 4096 cell flips from failing the repo gate to passing (max_error 5.03 -> 4.82); the 16-head attention-ops unit tests cover dense/sparse-at-4096/masked (worst 3.3e-4); greedy output is semantically identical. Full record, including the open validate-prefill depth-divergence finding: [REVIEW-20261216b.md](REVIEW-20261216b.md).
