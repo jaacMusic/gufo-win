@@ -798,7 +798,7 @@ void TestArrivalDoesNotWaitForAnotherLongChunk() {
   }
 }
 
-void TestLongPrefillsKeepWideFairTurns() {
+void TestEqualLongPrefillsGoInArrivalOrder() {
   auto control = std::make_shared<FakeControl>();
   control->prefill_capacity = 4;
   control->block_prefill_label = 1;
@@ -811,16 +811,46 @@ void TestLongPrefillsKeepWideFairTurns() {
   control->ReleasePrefill();
   Expect(first.Wait().tokens == ExpectedTokens(1, 2) &&
              second.Wait().tokens == ExpectedTokens(2, 2),
-         "interleaved prefills preserve both outputs");
+         "ordered prefills preserve both outputs");
   const auto events = control->Events();
-  const auto a = EventIndex(events, EventKind::kPrefill, 1, 1);
-  const auto b = EventIndex(events, EventKind::kPrefill, 2);
-  const auto next_b = EventIndex(events, EventKind::kPrefill, 2, 1);
-  Expect(b < a && a < next_b,
-         "the newcomer gets one turn, then the older prefill progresses");
-  Expect(
-      events[a].count == 4 && events[b].count == 4 && events[next_b].count == 4,
-      "long waiting prefills keep wide chunks before any decoder is ready");
+  std::size_t last_first = 0;
+  for (std::size_t index = 0; index < events.size(); ++index)
+    if (events[index].kind == EventKind::kPrefill && events[index].label == 1)
+      last_first = index;
+  Expect(last_first < EventIndex(events, EventKind::kPrefill, 2),
+         "the older prompt, now the shorter, finishes before the newcomer");
+  Expect(events[EventIndex(events, EventKind::kPrefill, 1, 1)].count == 4,
+         "a waiting long prefill keeps wide chunks before a decoder is ready");
+}
+
+void TestLongPrefillAgesPastShorterArrivals() {
+  auto control = std::make_shared<FakeControl>();
+  control->prefill_capacity = 8;
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 2, {.decode_active_tokens = 2},
+                                 {.max_pending_requests_per_client = 16});
+  const auto prompt = [](TextRunnerToken label, std::size_t tokens) {
+    std::vector<TextRunnerToken> tokens_of(tokens, 7);
+    tokens_of.front() = label;
+    return tokens_of;
+  };
+  auto long_request = scheduler->Submit(prompt(1, 18), 1, 0.0F);
+  control->WaitForPrefill(1);
+  // Shorter prompts keep arriving: each takes the free session as the one
+  // before it ends, and each is shorter than the long prompt's remaining 10.
+  std::vector<TextGenerationScheduler::Request> shorter;
+  for (TextRunnerToken label = 2; label <= 7; ++label)
+    shorter.push_back(scheduler->Submit(prompt(label, 5), 1, 0.0F));
+  control->ReleasePrefill();
+  Expect(long_request.Wait().tokens.size() == 1, "the long prompt completes");
+  for (auto& request : shorter)
+    Expect(request.Wait().tokens.size() == 1, "every shorter prompt completes");
+  const auto events = control->Events();
+  // Four of them prefill 20 tokens, twice its remaining 10: it goes next.
+  const auto resumed = EventIndex(events, EventKind::kPrefill, 1, 1);
+  Expect(EventIndex(events, EventKind::kPrefill, 5) < resumed &&
+             resumed < EventIndex(events, EventKind::kPrefill, 6),
+         "a long prompt ages past a stream of shorter ones");
 }
 
 void TestShortArrivalBehindWaitingPrefill() {
@@ -840,12 +870,10 @@ void TestShortArrivalBehindWaitingPrefill() {
          "three independent requests preserve their outputs");
   const auto events = control->Events();
   const auto second_start = EventIndex(events, EventKind::kPrefill, 2);
-  Expect(events[second_start].count == 2,
-         "a long peer gets bounded work ahead of a waiting short request");
-  Expect(second_start < EventIndex(events, EventKind::kPrefill, 3) &&
+  Expect(EventIndex(events, EventKind::kPrefill, 3) < second_start &&
              EventIndex(events, EventKind::kAdvance, 3) <
                  EventIndex(events, EventKind::kPrefill, 1, 1),
-         "the short newcomer gets its first token without repeating the round");
+         "the short newcomer prefills first and gets its first token");
 }
 
 void TestDecodeActivePrefillIsBounded(bool multi_token, bool batched) {
@@ -1895,7 +1923,8 @@ int main() {
   TestBatchFailureIsolation();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestArrivalDoesNotWaitForAnotherLongChunk();
-  TestLongPrefillsKeepWideFairTurns();
+  TestEqualLongPrefillsGoInArrivalOrder();
+  TestLongPrefillAgesPastShorterArrivals();
   TestShortArrivalBehindWaitingPrefill();
   for (const bool multi_token : {false, true}) {
     for (const bool batched : {false, true}) {

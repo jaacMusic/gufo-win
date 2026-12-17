@@ -10,11 +10,12 @@ Boundaries for every tracked repo live in [REVIEW-SOURCES.md](REVIEW-SOURCES.md)
 read the **Closed — do not re-review** table in
 [REVIEW-20261210c.md](REVIEW-20261210c.md) first so no verdict is derived twice.
 
-Open ports from the 2026-12-10 (c) sweep, highest first: prefill
-shortest-remaining-first with aging (#1861, TTFT 67.0 -> 48.2 s mean on 3x64K),
-#1876 (take with #1814), #1894, #1872 (Qwen4 non-English draft groups), #1855
-(new runner capability, not a port). Already taken: hipBLASLt plan/enqueue
-races (#1865 + #1899) - see the port entry at the end of this file.
+Open ports from the 2026-12-10 (c) sweep, highest first: #1876 (take with
+#1814), #1894, #1872 (Qwen4 non-English draft groups), #1855 (new runner
+capability, not a port). Already taken: prefill shortest-remaining-first with
+aging (#1861, ported 2026-12-17 - short-request TTFT ~3x, aggregate +4.6%);
+hipBLASLt plan/enqueue races (#1865 + #1899) - see the port entries at the end
+of this file.
 
 No plan-mode restrictions apply now. Measure every kernel change with the same
 TheRock ROCm 10.0.0 / clang 23 toolchain used for the Windows build.
@@ -3675,3 +3676,49 @@ shape and full-model AR/MTP regressed about 2%; the route was deleted.
 The fork's wide-prefill attention gate compared the model-wide mask row stride against the WMMA union's 2048-word capacity. Qwen4-35B-A3B's GGUF declares `context_length = 1048576`, so the stride is 8192 words and `WmmaCausalAttention` (`src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`) refused every masked wide prefill — the fork fell back to per-token attention at 32K-131K tokens while upstream's fused kernel ran. The kernel's actual mask reads are bounded by the launch's causal extent; `mask_words` is only the row stride. The gate now checks the extent (`ceil(ceil((start_pos + n_tokens)/ratio)/32) <= kWmmaMaxMaskWords`) after the geometry check; sessions beyond 262144 tokens are still refused, and an old-gate pass always implies a new-gate pass.
 
 Measured on this host (UD-Q4_K_XL, `-n 16 -r 2`): pp32768 2143.9 -> 3021.0 (+40.9%), pp131072 1661.3 -> 2882.6 (+73.5%), pp2048@d32768 1846.9 -> 2688.9 (+45.6%); pp2048@d0 and tg128 noise. Upstream `5bf9661e` built on the same host: 2999.3 / 2800.1 / 2775.7 — the masked cells land within ~4%. Keep: trace shows `ph-attncore` on all 20 QSA layers (was zero); `--validate-prefill` passes at 512/2048/4096 — the 4096 cell flips from failing the repo gate to passing (max_error 5.03 -> 4.82); the 16-head attention-ops unit tests cover dense/sparse-at-4096/masked (worst 3.3e-4); greedy output is semantically identical. Full record, including the open validate-prefill depth-divergence finding: [REVIEW-20261216b.md](REVIEW-20261216b.md).
+
+## Port 2026-12-17: prefill shortest-remaining-first with aging (#1861 `b20096f40`)
+
+Upstream `b20096f40` reorders waiting prefills by remaining tokens instead of
+arrival, with an aging escape so a long prompt cannot starve. The fork has no
+`src/runtime/sched`, so the 2-file mapping applies:
+`src/cli/serve/text_generation_scheduler.cpp` gains `kPrefillAging = 2`, a
+`prefill_mark` admission stamp, `Remaining()`, and `NextPrefill()` ranking —
+(0) remaining <= `decode_active_tokens` shortest-first (the unit finishes),
+(1) aged (`waited >= 2 * remaining`) earliest-arrival-first, (2)
+shortest-remaining — with ties to the earlier id; a `prefilled_tokens` counter
+replaces `last_prefill_request_id` and the insert-before-last-served admission.
+Upstream's 5-file diff maps 1:1 (the two `runtime/sched/policy` files have no
+fork counterpart).
+
+Gates: `text_generation_scheduler_test` passes (`TestEqualLongPrefillsGoInArrivalOrder`
+renamed, new `TestLongPrefillAgesPastShorterArrivals`, updated
+`TestShortArrivalBehindWaitingPrefill` — a short newcomer now prefills first).
+Pure scheduling — no numerics, no kernel change.
+
+A/B (this host, UD-Q4_K_XL, `serve llm -j 4 -c 32768`, serving_bench distinct
+cohort C=4 — two ~9-23K-token doc prompts plus two ~100-token prompts, `-t 0`,
+`--max-tokens 32 --no-cache-prompt`, warmup + 3 measured rounds, 2x
+interleaved baseline/candidate in one sitting; server-observed TTFT):
+
+| case | baseline TTFT | candidate TTFT | queue base -> cand |
+|---|---|---|---|
+| short-a (104 tok) | 972-5257 ms | 354-430 ms | 0.5-4131 -> 0.9-158 ms |
+| short-b (100 tok) | 1344-5197 ms | 354-369 ms | 0.9-4131 -> 0.9-139 ms |
+| long-b (11.7K tok) | 4827-13892 ms | 4850-10813 ms | ~130 -> 130-158 ms |
+| long-a (22.9K tok) | 13663-14047 ms | 13525-13587 ms | 136-4131 -> 20-108 ms |
+
+Aggregate output 2350-2365 -> 2411-2425 tok/s (+4.6%); request wall p50
+14186/14300 -> 14065/13921 ms, p95 14942/14984 -> 14505/14436 ms. Server ITL
+p50 233-287 -> 360-364 ms is the expected trade: short requests now decode
+during the long prompts' prefill. Long-a TTFT is the total-prefill-work cohort
+floor in both binaries since it schedules last. Upstream's shape (3x64K, mean
+TTFT 67.0 -> 48.2 s) accepted a +4.5-5.1% last-completer regression; this
+cohort's request wall improved instead. Keep.
+
+Notes: client-observed TTFT/ITL were null in every sample (the harness records
+no "useful" SSE events from the fork server — observability gap worth a
+follow-up; the server-observed metric is the scheduler-relevant one anyway).
+All completions were empty strings (the 32-token cap was consumed by thinking
+deltas on raw-doc prompts), so the completion-hash comparison is vacuous;
+quality evidence is the unit tests plus the pure-scheduling nature.
