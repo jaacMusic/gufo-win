@@ -3752,3 +3752,28 @@ matches upstream's own note that the split path is slower below its threshold.
 With no measured win on any benchmarked cell the route was reverted rather than
 kept as unmeasured code (cf. the #1937 SmallGemm rejection above). Revisit only
 if a multi-request serving benchmark shows the overlap winning.
+
+## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection)
+
+Quick wins are exhausted on this host. The session landed the UD-Q4_K_XL load
+fix (IQ4_NL embeddings + Q5_K MTP sidecar — the benchmark artifact was
+unloadable at HEAD) and #1861 prefill aging (short-request TTFT ~3x, aggregate
++4.6%; port entry above); #1928(a) GDN/Z overlap was rejected (entry above).
+
+The remaining open levers are all substantial, not quick ports:
+
+- **#1814** (closed-reasoning prompt lookup, upstream `f21082a9`) — the
+  biggest clean TTFT/decode lever, but `git show f21082a9 --stat` sizes it at
+  +214/-4 over 8 files spanning two model families (the qwen4exp engine and
+  tests, plus the deepseek41flash runtime). The fork layout diverged
+  (`src/models/qwen38_flash_next/`, not upstream's
+  `src/families/qwen/qwen4exp_engine/`), so it is an adaptation, and triage
+  ([REVIEW-20261210b.md](REVIEW-20261210b.md):81-86) blocks it on the
+  Splice-revert WIP parked in `stash@{0}` ("port after that lands"). Resolve
+  the Splice keep-vs-revert decision first; dedicated effort, not a quick win.
+- **Qwen4 generic layers** (~20% of prefill) — the biggest lever overall, but
+  hard kernel work, blocked on Q6_K-down/IQ4_XS in the WMMA fetch plan.
+- **#1829** paired HC combine — already ported (`9765b2d6`), never measured;
+  measuring needs a without-the-port A/B build.
+- #1894 (memory-pressure only), #1872 (non-English quality, 22 files), #1855
+  (25-file feature build) — low value or not ports.
