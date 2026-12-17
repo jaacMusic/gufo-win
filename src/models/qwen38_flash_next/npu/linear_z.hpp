@@ -12,6 +12,8 @@ namespace gufo::npu {
 // Immutable, independent CPU B streams. No GGUF/HIP/XRT alias survives staging.
 struct LinearZWeights {
   unsigned gpu_rows = 16384;
+  // Fused qkv+z row count: 16384 (Flash-Next) or 12288 (Qwen4).
+  unsigned total_rows = 16384;
   std::vector<std::vector<std::uint8_t>> b;
 };
 std::shared_ptr<const LinearZWeights> PrepareLinearZ(const Q8Matrix& qkv,

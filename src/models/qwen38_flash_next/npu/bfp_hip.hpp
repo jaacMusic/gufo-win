@@ -13,8 +13,8 @@ namespace gufo::npu::bfp {
 // non-zero still means invalid and the bits say why.
 // Stream success alone does not establish finite/valid results.
 hipError_t EncodeAHip(std::span<const std::uint16_t> input, std::size_t pitch,
-                      std::span<std::uint8_t> output, unsigned* invalid,
-                      hipStream_t stream);
+                      std::size_t columns, std::span<std::uint8_t> output,
+                      unsigned* invalid, hipStream_t stream);
 hipError_t EncodeBHip(std::span<const std::byte> input,
                       std::span<std::uint8_t> output, unsigned* invalid,
                       hipStream_t stream);

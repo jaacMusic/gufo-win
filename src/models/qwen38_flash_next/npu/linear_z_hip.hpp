@@ -15,7 +15,8 @@ public:
   HipLinearZTransfer(std::shared_ptr<ServerPrefill> service,
                      const std::uint16_t* input, float* output, unsigned tokens,
                      hipStream_t stream, unsigned pitch = 16384,
-                     unsigned offset = 0xffffffffU, float* second = nullptr);
+                     unsigned offset = 0xffffffffU, float* second = nullptr,
+                     unsigned cols = kK);
   ~HipLinearZTransfer() override;
   std::vector<std::vector<std::uint8_t>> FenceInput() override;
   BorrowedActivations BorrowInput() override;
@@ -31,6 +32,7 @@ private:
   const std::uint16_t* input_;
   float* output_;
   unsigned tokens_, pitch_, offset_;
+  unsigned cols_;  // input row width: hidden 2560 or 2048
   float* second_;
   hipStream_t stream_;
   std::uint8_t *a_ = nullptr, *host_a_ = nullptr;

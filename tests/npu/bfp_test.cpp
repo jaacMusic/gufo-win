@@ -136,6 +136,18 @@ void Operands() {
   a.back() = 0x3c00;
   Reject([&] { EncodeA(std::span(a).first(a.size() - 1), pitch); });
   Reject([&] { EncodeA(a, K - 1); });
+  // Narrow rows (Qwen4 hidden 2048) keep their values and zero the pad.
+  auto narrow = EncodeA(a, pitch, 2048);
+  Check(narrow.size() == ABytes);
+  for (std::size_t g = 0; g < ABytes / 9; ++g) {
+    const auto p = Position(Layout::A, g);
+    if (p.col < 2048)
+      continue;
+    for (unsigned i = 0; i < 9; ++i)
+      Check(narrow[g * 9 + i] == 0);
+  }
+  Check(narrow[Index(Layout::A, 0, 0)] != 0);
+  Reject([&] { EncodeA(a, pitch, 2049); });
   std::vector<std::byte> b(Q8Bytes);
   for (std::size_t n = 0; n < N; ++n)
     for (std::size_t k = 0; k < K; k += 32) {

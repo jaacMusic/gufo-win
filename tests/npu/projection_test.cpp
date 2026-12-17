@@ -95,6 +95,11 @@ int main(int argc, char** argv) {
       assert(counts[y] == (y < first / 256 ? 0U : 32U));
     assert(ProjectionUploadWidth(13312, 0, false, first) == first);
   }
+  // Qwen4 qkvz: 12288-row output, same tail-column convention.
+  for (auto cols : {1024U, 6144U, 8192U, 12288U})
+    assert(ProjectionUploadWidth(12288, 0xffffffffU, false, cols) == cols);
+  assert(!ProjectionUploadWidth(12288, 0xffffffffU, false, 13312));
+  assert(!ProjectionUploadWidth(12288, 0, false, 1024));
   for (auto first : {0U, 1U, 1023U, 1025U, 12289U, 13312U, 14336U, 0xffffffffU})
     assert(!QueryGpuRows(first));
   for (auto rows : {1U, 7U, 8U, 9U, 512U, 1024U})

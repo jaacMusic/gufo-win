@@ -17,20 +17,27 @@ std::shared_ptr<const LinearZWeights> PrepareLinearZ(const Q8Matrix& qkv,
     throw std::invalid_argument("NPU linear slice count outside 1..12");
   // Values 7..12 include trailing QKV channels as well as all z rows.
   // Their first consumer is convolution, so integration fences before GDN.
-  constexpr std::size_t row_bytes = kK / 32 * 34;
+  // Qwen4 keeps K=2048 rows; staging pads them to the kernel's K=2560.
+  const auto row_bytes = static_cast<std::size_t>(qkv.cols / 32 * 34);
+  const bool flash = qkv.cols == kK && qkv.rows == 10240 && gate.rows == 6144;
+  const bool qwen4 = qkv.cols == 2048 && qkv.rows == 8192 && gate.rows == 4096;
   if (slices > 12 || qkv.type != core::GgmlType::kQ8_0 ||
-      gate.type != core::GgmlType::kQ8_0 || qkv.cols != kK || gate.cols != kK ||
-      qkv.rows != 10240 || gate.rows != 6144 ||
-      qkv.bytes.size() != qkv.rows * row_bytes ||
+      gate.type != core::GgmlType::kQ8_0 || qkv.cols != gate.cols ||
+      !(flash || qwen4) || qkv.bytes.size() != qkv.rows * row_bytes ||
       gate.bytes.size() != gate.rows * row_bytes || !qkv.bytes.data() ||
       !gate.bytes.data())
     return {};
-  std::vector<std::byte> stacked(16384 * row_bytes);
+  const auto total = static_cast<unsigned>(qkv.rows + gate.rows);
+  // Keep the GPU prefix at least one 4096-row tile (DenseF16SsmGemm rejects
+  // smaller): Qwen4 tops out at 8 slices, Flash-Next at 12.
+  slices = std::min(slices, (total - 4096) / kN);
+  std::vector<std::byte> stacked(total * row_bytes);
   std::memcpy(stacked.data(), qkv.bytes.data(), qkv.bytes.size());
   std::memcpy(stacked.data() + qkv.bytes.size(), gate.bytes.data(),
               gate.bytes.size());
-  Q8Matrix matrix{core::GgmlType::kQ8_0, 16384, kK, stacked};
+  Q8Matrix matrix{core::GgmlType::kQ8_0, total, qkv.cols, stacked};
   auto result = std::make_shared<LinearZWeights>();
+  result->total_rows = total;
   const auto plan = LinearPlan(matrix, slices);
   result->gpu_rows = plan.front().row0;
   for (const auto& slice : plan)
@@ -43,7 +50,8 @@ bool LinearZQualified(unsigned tokens, unsigned capacity, bool prefill,
                       const LinearZWeights* weights) noexcept {
   return prefill && !speculative && !projections_ready && weights &&
          !weights->b.empty() && weights->b.size() <= 12 &&
-         weights->gpu_rows == 16384 - weights->b.size() * kN &&
+         weights->gpu_rows >= 4096 &&
+         weights->gpu_rows == weights->total_rows - weights->b.size() * kN &&
          QualifiedChunk(tokens, capacity);
 }
 
@@ -55,7 +63,8 @@ LinearZWork::LinearZWork(std::shared_ptr<const LinearZWeights> weights,
                          BorrowedActivations borrowed) {
   LayerInputs inputs{std::move(a), std::move(borrowed)};
   if (!weights || weights->b.empty() || weights->b.size() > 12 ||
-      weights->gpu_rows != 16384 - weights->b.size() * kN ||
+      weights->gpu_rows < 4096 ||
+      weights->gpu_rows != weights->total_rows - weights->b.size() * kN ||
       inputs.size() == 0 || inputs.size() > 4 || !dispatch)
     throw std::invalid_argument("NPU linear work geometry invalid");
   for (std::size_t g = 0; g < inputs.size(); ++g)

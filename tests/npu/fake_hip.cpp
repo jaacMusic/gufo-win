@@ -109,10 +109,11 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
 }
 namespace gufo::npu::bfp {
 hipError_t EncodeAHip(std::span<const std::uint16_t> input, std::size_t pitch,
-                      std::span<std::uint8_t> output, unsigned*,
-                      hipStream_t stream) {
+                      std::size_t columns, std::span<std::uint8_t> output,
+                      unsigned*, hipStream_t stream) {
   auto& s = fake_hip::Get(stream);
-  assert(pitch == K && input.size() == std::size_t{M} * K);
+  assert(columns > 0 && columns <= K && columns % 8 == 0 && pitch >= columns &&
+         input.size() == std::size_t{M} * columns);
   assert(output.size() == ABytes);
   s.Enqueue([=, &s] {
     s.Record("encode");

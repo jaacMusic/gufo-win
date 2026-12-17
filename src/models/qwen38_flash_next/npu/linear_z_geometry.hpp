@@ -9,7 +9,8 @@ constexpr unsigned LinearZLaunchRows(unsigned requested, unsigned rows,
   if (requested == 0)
     return rows;
   return requested >= 4096 && requested <= rows && requested % 1024 == 0 &&
-                 rows == 16384 && channels == 10240
+                 ((rows == 16384 && channels == 10240) ||
+                  (rows == 12288 && channels == 8192))
              ? requested
              : 0;
 }

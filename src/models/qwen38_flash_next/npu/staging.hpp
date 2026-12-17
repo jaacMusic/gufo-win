@@ -19,6 +19,8 @@ namespace gufo::npu {
 struct Knobs {
   std::filesystem::path artifacts;
   unsigned slices = 6, gate_slices = 0;
+  // GUFO_NPU_SLICES was explicit; geometry defaults may lower `slices`.
+  bool slices_explicit = false;
   // GUFO_NPU_SHEXP. Off: one dispatch costs more than the <=1024-row GEMM the
   // lane replaces, and the stream waits on it at every layer.
   bool shared_expert = false;

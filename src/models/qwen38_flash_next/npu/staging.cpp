@@ -7,7 +7,6 @@
 #include <array>
 #include <charconv>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 
 #include "chunk_retry.hpp"
@@ -45,14 +44,20 @@ bool Switch(const Values& values, const char* name, bool fallback) {
   return text == "1";
 }
 constexpr std::size_t kRowBytes = kK / 32 * sizeof(quant::block_q8_0);
+// The kernels are pinned at K=2560; narrower rows are zero-padded per block.
+constexpr std::uint64_t kSourceCols = 2048;
+std::size_t RowBytes(std::uint64_t cols) {
+  return static_cast<std::size_t>(cols / 32) * sizeof(quant::block_q8_0);
+}
 void Matrix(const Q8Matrix& weights) {
-  if (weights.type != core::GgmlType::kQ8_0 || weights.cols != kK ||
-      weights.rows == 0 ||
-      weights.rows > std::numeric_limits<std::size_t>::max() / kRowBytes ||
-      weights.bytes.size() != weights.rows * kRowBytes ||
+  if (weights.type != core::GgmlType::kQ8_0 ||
+      (weights.cols != kK && weights.cols != kSourceCols) ||
+      weights.rows == 0 || weights.rows > 16384 ||
+      weights.bytes.size() !=
+          static_cast<std::size_t>(weights.rows) * RowBytes(weights.cols) ||
       weights.bytes.data() == nullptr)
     throw std::invalid_argument(
-        "NPU requires complete CPU Q8_0 rows at K=2560");
+        "NPU requires complete CPU Q8_0 rows at K=2560 or K=2048");
 }
 void SliceCount(unsigned slices, bool zero) {
   if (slices > 12 || (!zero && slices == 0))
@@ -93,6 +98,7 @@ Knobs ParseKnobs(const core::ExperimentalAuthorization& authorization,
     knobs.artifacts = std::filesystem::path(utf8);
   }
   knobs.slices = Number(values, "GUFO_NPU_SLICES", 6, 1, 12);
+  knobs.slices_explicit = values.contains("GUFO_NPU_SLICES");
   knobs.gate_slices = Number(values, "GUFO_NPU_GATE_SLICES", 0, 0, 12);
   knobs.shared_expert = Switch(values, "GUFO_NPU_SHEXP", false);
   knobs.hal_monitor = Switch(values, "GUFO_NPU_HAL_MONITOR", true);
@@ -128,10 +134,10 @@ Knobs ParseKnobs(const core::ExperimentalAuthorization& authorization,
 std::vector<WeightSlice> LinearPlan(const Q8Matrix& weights, unsigned slices) {
   SliceCount(slices, false);
   Matrix(weights);
-  if (weights.rows != 16384)
-    throw std::invalid_argument("NPU linear z requires 16384 rows");
+  if (weights.rows != 16384 && weights.rows != 12288)
+    throw std::invalid_argument("NPU linear z requires 16384 or 12288 rows");
   std::vector<WeightSlice> plan;
-  const auto start = 16384 - slices * kN;
+  const auto start = static_cast<std::uint32_t>(weights.rows) - slices * kN;
   for (unsigned i = 0; i < slices; ++i)
     plan.push_back({Lane::LinearZ, start + i * kN, kN});
   return plan;
@@ -146,8 +152,8 @@ std::vector<WeightSlice> GatePlan(const Q8Matrix& weights, unsigned slices,
   Matrix(weights);
   // Exactly the fork's qualified 24 query heads, paired query/gate rows;
   // the final two K/V heads remain GPU work, never staged as query rows.
-  if (weights.rows != 13312 || query_heads != 24 || kv_heads != 2 ||
-      head_dim != 256 || slices * 2 > query_heads)
+  if (weights.cols != kK || weights.rows != 13312 || query_heads != 24 ||
+      kv_heads != 2 || head_dim != 256 || slices * 2 > query_heads)
     throw std::invalid_argument("NPU query/gate head geometry not qualified");
   std::vector<WeightSlice> plan;
   for (unsigned i = 0; i < slices; ++i)
@@ -161,9 +167,10 @@ std::vector<WeightSlice> SharedPlan(const Q8Matrix& gate, const Q8Matrix& up,
     return {};
   Matrix(gate);
   Matrix(up);
-  if (gate.rows != up.rows || gate.rows > kN)
+  if (gate.cols != kK || up.cols != kK || gate.rows != up.rows ||
+      gate.rows > kN)
     throw std::invalid_argument(
-        "NPU shared gate/up rows must match in 1..1024");
+        "NPU shared gate/up rows must match in 1..1024 at K=2560");
   return {{Lane::SharedGate, 0, static_cast<std::uint32_t>(gate.rows)},
           {Lane::SharedUp, 0, static_cast<std::uint32_t>(up.rows)}};
 }
@@ -171,6 +178,7 @@ std::vector<WeightSlice> SharedPlan(const Q8Matrix& gate, const Q8Matrix& up,
 std::vector<std::byte> StageQ8(const Q8Matrix& weights,
                                const WeightSlice& slice) {
   Matrix(weights);
+  const auto row_bytes = RowBytes(weights.cols);
   // Revalidate public slice descriptors; forged/overflowing row offsets must
   // never reach pointer arithmetic, allocation or copy.
   if (slice.valid_rows == 0 || slice.valid_rows > kN ||
@@ -181,14 +189,16 @@ std::vector<std::byte> StageQ8(const Q8Matrix& weights,
   if ((!shared && slice.valid_rows != kN) ||
       (shared && (slice.row0 != 0 || weights.rows != slice.valid_rows)) ||
       (slice.lane == Lane::LinearZ &&
-       (weights.rows != 16384 || slice.row0 % kN != 0 || slice.row0 < 4096)) ||
+       ((weights.rows != 16384 && weights.rows != 12288) ||
+        slice.row0 % kN != 0)) ||
       (slice.lane == Lane::QueryGate &&
        (weights.rows != 13312 || slice.row0 % kN != 0 || slice.row0 >= 12288 ||
         slice.first_head != slice.row0 / 512 || slice.head_count != 2)) ||
       (slice.lane != Lane::LinearZ && slice.lane != Lane::QueryGate && !shared))
     throw std::invalid_argument("NPU Q8_0 slice lane not qualified");
-  const auto input = weights.bytes.subspan(slice.row0 * kRowBytes,
-                                           slice.valid_rows * kRowBytes);
+  const auto input = weights.bytes.subspan(
+      static_cast<std::size_t>(slice.row0) * row_bytes,
+      static_cast<std::size_t>(slice.valid_rows) * row_bytes);
   for (std::size_t i = 0; i < input.size(); i += sizeof(quant::block_q8_0)) {
     std::uint16_t scale;
     std::memcpy(&scale, input.data() + i, sizeof(scale));
@@ -196,7 +206,10 @@ std::vector<std::byte> StageQ8(const Q8Matrix& weights,
       throw std::invalid_argument("NPU Q8_0 scale is not finite");
   }
   std::vector<std::byte> output(kN * kRowBytes, std::byte{0});
-  std::memcpy(output.data(), input.data(), input.size());
+  // Rows narrower than the pinned K keep their real blocks; the rest stays 0.
+  for (std::uint32_t r = 0; r < slice.valid_rows; ++r)
+    std::memcpy(output.data() + std::size_t{r} * kRowBytes,
+                input.data() + std::size_t{r} * row_bytes, row_bytes);
   return output;
 }
 

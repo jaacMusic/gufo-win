@@ -259,8 +259,7 @@ void Mixer(Weights* w, HipBuffer<__half>* xn, HipBuffer<std::uint8_t>* xq,
            HipBuffer<float>* inject) {
   const std::size_t lo_count = std::size_t{n} * kRank;
   if (n >= 96) {
-    if (!q::HcDownF16Gemm(w->down.get(), xq->get(), lo->get(), n, kRank, kDim,
-                          nullptr) ||
+    if (!q::HcDownF16Gemm(w->down.get(), xq->get(), lo->get(), n, nullptr) ||
         !q::HcMixF16Gemm(w->up.get(), lo->get(), xn->get(),
                          inject_done ? nullptr : inject_w, mixed->get(),
                          mixed_half->get(), mixed_q8->get(), inject->get(), n,

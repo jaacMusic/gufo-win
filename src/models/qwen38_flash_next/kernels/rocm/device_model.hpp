@@ -155,12 +155,11 @@ struct DeviceLoop {
 };
 
 /// How Upload stores a hyper-connection inject projection read in `disk`
-/// format. The binder accepts F32, Q8_0, BF16 and Q5_K rows, and each
-/// reaches the device as F32 rows for the fused inject kernels, which
-/// compute a prompt row the same way at any pass width. A separate 16-bit
-/// projection would take the library GEMM, whose sums depend on the pass
-/// width, and on the wide HC route it shares the half staging buffer with
-/// the mixed row.
+/// format. The binder accepts F32, Q8_0 and BF16 rows, and each reaches the
+/// device as F32 rows for the fused inject kernels, which compute a prompt
+/// row the same way at any pass width. A separate 16-bit projection would
+/// take the library GEMM, whose sums depend on the pass width, and on the
+/// wide HC route it shares the half staging buffer with the mixed row.
 enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16, kDequantQ5_K };
 
 [[nodiscard]] constexpr HcInjectUpload HcInjectUploadFor(

@@ -40,15 +40,15 @@ __device__ void Encode(const float* v, std::uint8_t* out, unsigned* invalid) {
     out[i + 1] = static_cast<std::uint8_t>(static_cast<int>(q) & 255);
   }
 }
-__global__ void A(const std::uint16_t* x, std::size_t pitch, std::uint8_t* out,
-                  unsigned* invalid) {
+__global__ void A(const std::uint16_t* x, std::size_t pitch,
+                  std::size_t columns, std::uint8_t* out, unsigned* invalid) {
   const auto g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (g >= ABytes / 9)
     return;
   const auto p = Position(Layout::A, g);
   float v[8];
   for (unsigned i = 0; i < 8; ++i)
-    v[i] = F16(x[p.row * pitch + p.col + i]);
+    v[i] = p.col + i < columns ? F16(x[p.row * pitch + p.col + i]) : 0.0F;
   Encode(v, out + g * 9, invalid);
 }
 __global__ void B(const std::uint8_t* x, std::uint8_t* out, unsigned* invalid) {
@@ -99,12 +99,13 @@ void Require(bool condition) {
 }
 }  // namespace
 hipError_t EncodeAHip(std::span<const std::uint16_t> input, std::size_t pitch,
-                      std::span<std::uint8_t> output, unsigned* invalid,
-                      hipStream_t stream) {
-  Require(input.size() >= MatrixExtent(M, pitch, 0, K) && input.data() &&
+                      std::size_t columns, std::span<std::uint8_t> output,
+                      unsigned* invalid, hipStream_t stream) {
+  Require(columns > 0 && columns <= K && columns % 8 == 0 &&
+          input.size() >= MatrixExtent(M, pitch, 0, columns) && input.data() &&
           output.size() == ABytes && output.data() && invalid);
   hipLaunchKernelGGL(A, dim3(ABytes / 9 / 256), dim3(256), 0, stream,
-                     input.data(), pitch, output.data(), invalid);
+                     input.data(), pitch, columns, output.data(), invalid);
   return hipGetLastError();
 }
 hipError_t EncodeBHip(std::span<const std::byte> input,

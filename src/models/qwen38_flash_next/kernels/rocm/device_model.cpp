@@ -72,11 +72,6 @@ void RowsToQ8_0(const std::uint8_t* src, std::uint8_t* dst, std::size_t rows,
   }
 }
 
-/// BF16 row in the row-dequantizer signature RowsToQ8_0 takes.
-void WidenBF16Row(const void* src, float* dst, std::size_t cols) {
-  WidenBF16(static_cast<const std::uint16_t*>(src), dst, cols);
-}
-
 struct Uploader {
   hip::WeightUpload& stager;
   std::vector<Conversion>& conversions;
@@ -382,16 +377,14 @@ struct Uploader {
   /// A Q6_K/Q5_K matrix (the output head or embedding of unsloth UD-IQ4_XS,
   /// or routed expert down matrices) re-encoded as Q8_0 on the host, so it
   /// runs on the tuned Q8_0 dense/routed tier instead of a path the HIP
-  /// kernels do not have. BF16 rows of whole 32-value blocks (HC mixers, see
-  /// Mixer()) take the same path; other BF16 tensors stay as stored.
+  /// kernels do not have.
   DeviceTensor CopyKQuantAsQ8_0(const TensorRef& t, std::size_t src_row,
                                 DequantizeRowFn dequantize) {
     DeviceTensor d;
     if (t.empty() || !ok) {
       return d;
     }
-    const bool bf16 = t.type == core::GgmlType::kBF16;
-    if (t.cols % 32 != 0 || (!bf16 && t.cols % 256 != 0)) {
+    if (t.cols % 256 != 0) {
       Fail(std::string(t.name) + " has an unsupported shape");
       return d;
     }
@@ -575,20 +568,9 @@ struct Uploader {
     return d;
   }
 
-  /// The fast mixer paths read Q8_0 (FusedMixer in decode, the wide W8A8
-  /// route in prefill): llama.cpp's Q8_0 conversion keeps the mixers BF16,
-  /// and the model file's MTP block keeps them Q5_K/Q6_K.
   DeviceMixer Mixer(const HcMixer& m) {
-    const auto dense = [&](const TensorRef& t) {
-      if (t.type == core::GgmlType::kQ5_K)
-        return CopyKQuantAsQ8_0(t, t.cols / 256 * 176, quant::DequantizeQ5_K);
-      if (t.type == core::GgmlType::kQ6_K)
-        return CopyKQuantAsQ8_0(t, t.cols / 256 * 210, quant::DequantizeQ6_K);
-      if (t.type == core::GgmlType::kBF16)
-        return CopyKQuantAsQ8_0(t, t.cols * 2, WidenBF16Row);
-      return Copy(t);
-    };
-    return {Copy(m.norm), dense(m.down), dense(m.up), CopyF32(m.inject)};
+    return {Copy(m.norm), DenseCopy(m.down), DenseCopy(m.up),
+            CopyF32(m.inject)};
   }
 
   /// Dense projections feed the Q8_0/GEMV tiers; the mixer and routed-expert
@@ -672,7 +654,11 @@ struct Uploader {
   void Experts(const LayerWeights& l, DeviceLayer& d) {
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
-    d.ffn_down_exps = Copy(l.ffn_down_exps);
+    d.ffn_down_exps = l.ffn_down_exps.type == core::GgmlType::kQ6_K
+                          ? CopyKQuantAsQ8_0(l.ffn_down_exps,
+                                             l.ffn_down_exps.cols / 256 * 210,
+                                             gufo::quant::DequantizeQ6_K)
+                          : Copy(l.ffn_down_exps);
   }
 };
 
@@ -725,10 +711,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::shared_ptr<npu::ServerPrefill> prefill
 #endif
 ) {
-  // The CPU reference also reads Q6_K, but the production embedding and
-  // dense kernels do not. Reject it before allocating device weights; the
-  // embedding and output head are re-encoded as Q8_0 instead. Routed Q6_K
-  // downs are read natively by the expert kernels (layer_supported below).
+  // The CPU reference also reads Q6_K, but the production embedding, dense
+  // and routed kernels do not. Reject it before allocating device weights;
+  // the embedding and output head are re-encoded as Q8_0 instead.
   const auto supported = [&](const TensorRef& t) {
     if (t.type != core::GgmlType::kQ6_K || &t == &w.token_embd ||
         &t == &w.output)
@@ -738,8 +723,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return false;
   };
   const auto layer_supported = [&](const LayerWeights& l) {
-    // Routed Q6_K downs go to the device as stored; the expert kernels
-    // decode them natively.
+    // Routed Q6_K downs are requantized to Q8_0 by Experts().
     return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
            (l.ffn_down_exps.type == core::GgmlType::kQ6_K ||
             supported(l.ffn_down_exps));
@@ -757,10 +741,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   // failure disables the NPU lane only: the GPU path still loads the model.
   // Only the linear-z and shared-expert lanes have call sites; the query/gate
   // plan would be staged and made resident without ever being dispatched.
+  // Qwen4 reuses the pinned K=2560 kernel with its K=2048 rows zero-padded.
   const bool npu_shapes =
-      w.config.num_layers == 48 && w.config.full_attention_interval == 4 &&
-      w.config.hidden_size == 2560 && w.config.SsmConvChannels() == 10240 &&
-      w.config.SsmValueDim() == 6144;
+      w.config.full_attention_interval == 4 &&
+      ((w.config.hidden_size == 2560 && w.config.SsmConvChannels() == 10240 &&
+        w.config.SsmValueDim() == 6144) ||
+       (w.config.hidden_size == 2048 && w.config.SsmConvChannels() == 8192 &&
+        w.config.SsmValueDim() == 4096));
   std::vector<std::shared_ptr<const npu::LinearZWeights>> z;
   std::vector<std::shared_ptr<const npu::ProjectionWeights>> shared;
   if (prefill && prefill->ready() && npu_shapes) {
@@ -774,6 +761,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
             t.cols,
             {static_cast<const std::byte*>(t.data), t.SizeBytes()}};
       };
+      // Qwen4's 2048-wide K pays 25% padding on the 2560-wide kernel and is
+      // slower per row than Flash-Next; two slices are fully hidden behind the
+      // GPU prefix, while more slices idle the GPU (docs/npu.md).
+      const unsigned slices =
+          w.config.hidden_size == 2048 && !prefill->knobs().slices_explicit
+              ? std::min(prefill->knobs().slices, 2U)
+              : prefill->knobs().slices;
       for (std::size_t i = 0; i < w.layers.size(); ++i) {
         const auto& l = w.layers[i];
         // Validate metadata before constructing any byte span/SizeBytes.
@@ -781,11 +775,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
             l.ssm_qkv.empty() || l.ssm_gate.empty() ||
             l.ssm_qkv.type != core::GgmlType::kQ8_0 ||
             l.ssm_gate.type != core::GgmlType::kQ8_0 ||
-            l.ssm_qkv.cols != npu::kK || l.ssm_gate.cols != npu::kK ||
-            l.ssm_qkv.rows != 10240 || l.ssm_gate.rows != 6144)
+            l.ssm_qkv.cols != w.config.hidden_size ||
+            l.ssm_gate.cols != w.config.hidden_size ||
+            l.ssm_qkv.rows != w.config.SsmConvChannels() ||
+            l.ssm_gate.rows != w.config.SsmValueDim())
           continue;
-        z[i] = npu::PrepareLinearZ(matrix(l.ssm_qkv), matrix(l.ssm_gate),
-                                   prefill->knobs().slices);
+        z[i] =
+            npu::PrepareLinearZ(matrix(l.ssm_qkv), matrix(l.ssm_gate), slices);
       }
       const auto q8 = [](const TensorRef& t, unsigned rows) {
         return !t.empty() && t.experts == 1 &&
@@ -820,7 +816,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
           "linear-z qualified layers=" +
               std::to_string(std::count_if(
                   z.begin(), z.end(), [](const auto& p) { return bool(p); })) +
-              "; slices=" + std::to_string(prefill->knobs().slices) +
+              "; slices=" + std::to_string(slices) +
               "; shared gate/up qualified layers=" +
               std::to_string(
                   std::count_if(shared.begin(), shared.end(),

@@ -36,17 +36,19 @@ HipLinearZTransfer::HipLinearZTransfer(std::shared_ptr<ServerPrefill> service,
                                        const std::uint16_t* input,
                                        float* output, unsigned tokens,
                                        hipStream_t stream, unsigned pitch,
-                                       unsigned offset, float* second)
+                                       unsigned offset, float* second,
+                                       unsigned cols)
     : service_(std::move(service)),
       input_(input),
       output_(output),
       tokens_(tokens),
       pitch_(pitch),
       offset_(offset),
+      cols_(cols),
       second_(second),
       stream_(stream) {
   if (!service_ || !input || !output || !QualifiedPrefill(tokens, 4) ||
-      !service_->lane_ready())
+      cols_ == 0 || cols_ > bfp::K || cols_ % 8 != 0 || !service_->lane_ready())
     throw std::invalid_argument("NPU prefill HIP bridge not qualified/ready");
   auto& shared = service_->TransferStorage();
   if (!shared) {
@@ -110,7 +112,7 @@ void HipLinearZTransfer::FencePackedOutput(unsigned columns) {
       ProjectionUploadWidth(pitch_, offset_, second_ != nullptr, columns);
   if (!width)
     throw std::invalid_argument("NPU packed output geometry");
-  const unsigned offset = offset_ == 0xffffffffU ? 16384 - columns : offset_;
+  const unsigned offset = offset_ == 0xffffffffU ? pitch_ - columns : offset_;
   for (unsigned g = 0; g < tokens_ / kTokens; ++g) {
     const unsigned slices = second_ ? 2 : columns / kN;
     for (unsigned s = 0; s < slices; ++s) {
@@ -137,9 +139,9 @@ BorrowedActivations HipLinearZTransfer::BorrowInput() {
   for (unsigned g = 0; g < tokens_ / kTokens; ++g) {
     auto* dst = g == 0 ? a_ : storage_->extra_a_device[g - 1];
     const auto* host = g == 0 ? host_a_ : storage_->extra_a[g - 1];
-    Check(bfp::EncodeAHip(
-        {input_ + std::size_t{g} * kTokens * kK, std::size_t{kTokens} * kK}, kK,
-        {dst, bfp::ABytes}, invalid_, stream_));
+    Check(bfp::EncodeAHip({input_ + std::size_t{g} * kTokens * cols_,
+                           std::size_t{kTokens} * cols_},
+                          cols_, cols_, {dst, bfp::ABytes}, invalid_, stream_));
     input.groups.emplace_back(host, bfp::ABytes);
   }
   // Initialize the persistent worker on the CPU, before any host callback.

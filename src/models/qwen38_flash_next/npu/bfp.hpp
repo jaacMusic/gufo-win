@@ -20,9 +20,11 @@ float Half(std::uint16_t bits);
 std::size_t MatrixExtent(std::size_t rows, std::size_t pitch,
                          std::size_t offset, std::size_t columns);
 // Fixed qualified geometry only. CPU FP16 activations; owned Q8_0
-// staging, already padded to N rows. Results own their bytes.
+// staging, already padded to N rows. Results own their bytes. Inputs narrower
+// than K (Qwen4: 2048) are zero-padded, which contributes nothing to the GEMM.
 std::vector<std::uint8_t> EncodeA(std::span<const std::uint16_t> input,
-                                  std::size_t pitch = K);
+                                  std::size_t pitch = K,
+                                  std::size_t columns = K);
 std::vector<std::uint8_t> EncodeB(std::span<const std::byte> staged_q8);
 // C to pitched FP32 with element-level masking of partial groups. Validate
 // the entire stream before writing output; a bad exponent is transactional.

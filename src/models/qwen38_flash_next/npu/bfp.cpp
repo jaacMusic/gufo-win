@@ -74,14 +74,15 @@ std::size_t MatrixExtent(std::size_t rows, std::size_t pitch,
   return (rows - 1) * pitch + offset + columns;
 }
 std::vector<std::uint8_t> EncodeA(std::span<const std::uint16_t> input,
-                                  std::size_t pitch) {
-  if (input.size() < MatrixExtent(M, pitch, 0, K) || !input.data())
+                                  std::size_t pitch, std::size_t columns) {
+  if (columns == 0 || columns > K || columns % 8 != 0 || !input.data() ||
+      input.size() < MatrixExtent(M, pitch, 0, columns))
     Invalid();
   std::vector<std::uint8_t> out(ABytes);
   for (std::size_t g = 0; g < ABytes / 9; ++g) {
     const auto p = Position(Layout::A, g);
-    std::array<float, 8> v;
-    for (unsigned i = 0; i < 8; ++i)
+    std::array<float, 8> v{};
+    for (unsigned i = 0; i < 8 && p.col + i < columns; ++i)
       v[i] = Half(input[p.row * pitch + p.col + i]);
     const auto bytes = EncodeGroup(v);
     std::copy(bytes.begin(), bytes.end(), out.begin() + g * 9);

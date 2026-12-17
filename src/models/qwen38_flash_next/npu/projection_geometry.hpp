@@ -8,8 +8,8 @@ inline unsigned QueryGpuRows(unsigned first) noexcept {
 }
 inline unsigned ProjectionUploadWidth(unsigned pitch, unsigned offset,
                                       bool second, unsigned columns) noexcept {
-  if (!second && pitch == 16384 && offset == 0xffffffffU && columns > 0 &&
-      columns <= 12288 && columns % 1024 == 0)
+  if (!second && (pitch == 16384 || pitch == 12288) && offset == 0xffffffffU &&
+      columns > 0 && columns <= pitch && columns % 1024 == 0)
     return columns;
   if (!second && pitch == 13312 && offset == 0 && QueryGpuRows(columns))
     return columns;

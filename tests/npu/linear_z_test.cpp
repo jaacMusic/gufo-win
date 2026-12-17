@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <thread>
 
@@ -95,6 +96,14 @@ int main(int argc, char** argv) {
                "coverage oracle\n";
   assert(LinearZLaunchRows(4096, 8192, 10240) == 0);
   assert(LinearZLaunchRows(4096, 16384, 10241) == 0);
+  // Qwen4 fused rows are 12288; the GPU prefix must still cover >=4096 rows.
+  for (unsigned slices = 1; slices <= 8; ++slices) {
+    const auto rows = 12288 - slices * 1024;
+    assert(LinearZLaunchRows(rows, 12288, 8192) == rows);
+  }
+  assert(LinearZLaunchRows(4096, 12288, 8192) == 4096);
+  assert(LinearZLaunchRows(3072, 12288, 8192) == 0);
+  assert(LinearZLaunchRows(4096, 12288, 10240) == 0);
   auto w = Weights();
   for (auto n : {4096U, 8192U, 12288U, 16384U})
     assert(LinearZQualified(n, 16384, true, false, false, w.get()));
@@ -145,6 +154,32 @@ int main(int argc, char** argv) {
   std::cout
       << "PASS: owned Q8 z staging, 1/6/12 slices, trailing QKV at 7..12, "
          "strict slice bounds and finite scales\n";
+  // Qwen4: K=2048 source rows padded to the pinned 2560, fused total 12288.
+  // A 12-slice request clamps to the 8 slices that keep a 4096-row GPU prefix.
+  constexpr std::size_t qrow = 2048 / 32 * 34;
+  std::vector<std::byte> qkv4(8192 * qrow), gate4(4096 * qrow);
+  Q8Matrix q4{gufo::core::GgmlType::kQ8_0, 8192, 2048, qkv4};
+  Q8Matrix z4{gufo::core::GgmlType::kQ8_0, 4096, 2048, gate4};
+  auto staged4 = PrepareLinearZ(q4, z4, 6);
+  assert(staged4 && staged4->total_rows == 12288 && staged4->gpu_rows == 6144 &&
+         staged4->b.size() == 6 && staged4->b[0].size() == bfp::BBytes);
+  auto clamped = PrepareLinearZ(q4, z4, 12);
+  assert(clamped && clamped->total_rows == 12288 && clamped->gpu_rows == 4096 &&
+         clamped->b.size() == 8);
+  std::vector<std::byte> both(12288 * qrow);
+  std::memcpy(both.data(), qkv4.data(), qkv4.size());
+  std::memcpy(both.data() + qkv4.size(), gate4.data(), gate4.size());
+  Q8Matrix stacked4{gufo::core::GgmlType::kQ8_0, 12288, 2048, both};
+  const auto slice4 = StageQ8(stacked4, {Lane::LinearZ, 4096, kN});
+  constexpr std::size_t kFull = kK / 32 * 34;
+  for (std::size_t r = 0; r < kN; ++r) {
+    assert(std::memcmp(slice4.data() + r * kFull,
+                       both.data() + (4096 + r) * qrow, qrow) == 0);
+    for (std::size_t b = qrow; b < kFull; ++b)
+      assert(slice4[r * kFull + b] == std::byte{0});
+  }
+  std::cout << "PASS: Qwen4 K=2048 rows zero-padded to 2560 across 12288 fused "
+               "rows; slice request clamped to keep a 4096-row GPU prefix\n";
   LinearDispatch forbidden = [](auto, auto, auto) {
     std::abort();
     return NpuResult{};

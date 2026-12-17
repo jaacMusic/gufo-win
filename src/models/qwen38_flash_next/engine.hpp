@@ -6,7 +6,6 @@
 #include <functional>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,10 +126,6 @@ public:
   [[nodiscard]] std::vector<std::int32_t> Tokenize(std::string_view text) const;
   [[nodiscard]] std::string Decode(std::span<const std::int32_t> tokens) const;
   [[nodiscard]] std::string TokenText(std::int32_t token) const;
-  /// Whether the token's text contains a line break.
-  [[nodiscard]] bool IsLineBreakToken(std::int32_t token) const;
-  /// Whether the token's text is only spaces and tabs.
-  [[nodiscard]] bool IsBlankToken(std::int32_t token) const;
   [[nodiscard]] std::int32_t EosToken() const noexcept;
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept;
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
@@ -180,10 +175,6 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
-  // Per token: bit 0 line break, bit 1 blank (filled on first use).
-  [[nodiscard]] std::uint8_t TokenShape(std::int32_t token) const;
-  mutable std::once_flag token_shapes_once_;
-  mutable std::vector<std::uint8_t> token_shapes_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
   std::unique_ptr<rocm::Executor> executor_;
