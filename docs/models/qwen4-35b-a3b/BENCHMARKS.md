@@ -95,7 +95,8 @@ request was `Reply with exactly: OK` with `max_tokens=32`.
 
 ## Not measured
 
-- Prefill at 131K and 262K, the validated context limit.
+- Prefill at 262K, the validated context limit; 131K has filler-prompt numbers
+  below but no real long document yet.
 - Decode at depth with MTP on a prompt that is not a repeated filler.
 - Batched/C>1 throughput.
 - Memory high-water mark during load and at depth.
@@ -144,3 +145,27 @@ device memory is not spent. `--validate-prefill 512` matches the re-encode arm
 (rmse 0.54 vs 0.52, cosine 0.991 both). A greedy prompt stayed coherent in
 both arms; wording diverges at the token level, expected when the routed
 weights change.
+
+## Wide-prefill WMMA block scoring
+
+Local Qwen4-35B-A3B UD-Q4_K_XL, same-session A/B (base vs port), AR, greedy;
+`-r 3` at d0/d32768, `-r 2` for the long prefills:
+
+| Cell | Base | Port | Δ |
+| --- | --- | --- | --- |
+| pp2048 @ d0 | 3071.8 ± 0.4 | 3039.3 ± 25.1 | −1.1%, inside the port arm's spread |
+| tg128 @ d0 | 63.57 ± 0.24 | 63.44 ± 0.26 | noise |
+| pp2048 @ d32768 | 1833.6 ± 7.4 | 1850.7 ± 13.9 | +0.9% |
+| tg128 @ d32768 | 54.18 ± 0.12 | 54.63 ± 0.08 | noise |
+| pp32768 | 2133.8 ± 3.3 | 2161.0 ± 3.0 | +1.3% |
+| tg16 @ p32768 | 60.13 ± 1.06 | 62.13 ± 2.21 | noise |
+| pp131072 | 1628.2 ± 10.3 | 1669.6 ± 1.5 | +2.5% |
+| tg16 @ p131072 | 60.11 ± 0.06 | 62.03 ± 1.53 | noise |
+
+The scorer only fires for prefill batches of 16+ tokens, so decode is
+untouched; `--validate-prefill 512` matches the base arm exactly (rmse
+0.538586, cosine 0.990891) and a greedy prompt is unchanged. The 131072-token
+prefill completes with the bench filler prompt, which retires the 131K half
+of the Not-measured list; a real long document is still TODO. Upstream's own
+A/B measured pp32768 +1.9%, pp131072 +5.1%, pp2048@d32768 +2.3%, pp2048@d0
+flat, on a prefill base faster than this tree's.
