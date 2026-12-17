@@ -157,3 +157,34 @@ including tie and band-overflow edges. The 131072-token prefill completes with
 the bench filler prompt; a real long document is still TODO. Upstream's own A/B
 measured pp32768 +1.9%, pp131072 +5.1%, pp2048@d32768 +2.3%, pp2048@d0 flat,
 on a prefill base faster than this tree's.
+
+## WMMA wide-prefill attention: causal-extent gate
+
+Local Qwen4-35B-A3B UD-Q4_K_XL, 2026-12-16, one engine process at a time.
+The block scorer selects the mask, but the WMMA *attention* kernel then
+refused every masked launch: its gate compared the model-wide mask row stride
+(8192 words, from the GGUF's 1048576-token `context_length`) against the
+2048-word LDS union capacity, while the kernel's actual mask reads are bounded
+by the launch's causal extent. Wide prefills therefore fell back to per-token
+attention. The gate now checks the launch's causal extent (`650126d19`);
+sessions beyond 262144 tokens are still refused. Same-session A/B (`-r 2` for
+the long prefills, `-r 5` standard; "Before" is the fork at `095ece239`,
+"Upstream" is an upstream-base `5bf9661e` binary on this host):
+
+| Cell | Before | After | Upstream on host |
+| --- | --- | --- | --- |
+| pp32768 | 2143.9 ± 3.1 | 3021.0 ± 0.4 | 2999.3 |
+| pp131072 | 1661.3 ± 1.1 | 2882.6 ± 2.4 | 2800.1 |
+| pp2048 @ d32768 | 1846.9 ± 6.9 | 2688.9 ± 4.4 | 2775.7 |
+| pp2048 @ d0 | 3070.2 ± 5.9 | 3087.5 ± 8.5 | 3253.2 |
+| tg128 @ d0 | 63.56 ± 0.23 | 63.25 ± 1.0 | 56.25 |
+
+Masked cells gain +41–74% and land within 4% of the upstream binary; unmasked
+pp2048 and tg128 run different code paths and are unchanged. Traced runs show
+`ph-attncore` on all 20 QSA layers, zero before. `--validate-prefill` stays
+inside the repo gate at 512/2048/4096 tokens (rmse 0.54/0.67/0.94, cosine
+0.991/0.990/0.982, max 3.02/3.74/4.82); the 4096 cell failed the max-error
+gate (5.03) before the fix. The 512 cell is bit-identical to the pre-fix
+binary (all rows dense). The fork's validate-prefill rmse grows with depth
+where the upstream binary's shrinks — pre-existing, tracked in
+[experiments](EXPERIMENTS.md).

@@ -171,3 +171,36 @@ unchanged.
 `bfcd8e8c`). The fork's tokens-specialized `kWhole` vector path was faster at
 every runtime shape (e.g. BF16 8192×2048 n=1 42.2 µs vs 49.7 µs), and full-model
 AR/MTP regressed about 2%, so the route was deleted.
+
+## WMMA wide-prefill attention: gate on causal extent, not mask stride
+
+**Tried:** porting upstream's multi-pass wide-prefill attention kernel.
+**Chosen 2026-12-16:** fix the fork's existing WMMA attention gate so wide
+prefills reach it (`650126d19`).
+
+After the block-scorer repair (`095ece239`), wide prefills still ran per-token
+attention: `WmmaCausalAttention` refused every masked launch whose
+`mask_words` exceeded the 2048-word LDS union, but `mask_words` is the
+model-wide mask row stride — 8192 words for this GGUF's 1048576-token
+`context_length` — not the capacity the kernel uses. The union kernel's mask
+reads are bounded by the launch's causal extent, and the union holds at most
+2048 words, so gating on the extent (`ceil(ceil((start_pos + n_tokens) /
+ratio) / 32)`) accepts exactly the launches that fit. An old accepted launch
+is always still accepted; sessions beyond 262144 tokens are still refused.
+
+Traced runs gained `ph-attncore` marks on all 20 QSA layers (previously
+zero); masked prefill cells gained +41–74%, to within 4% of an upstream-base
+`5bf9661e` binary on the same host; unmasked pp2048 and tg128 run different
+code paths and are unchanged. The attention unit tests (16-head Qwen4
+geometry, dense/masked/sparse, worst error 3.3e-4) and the bit-exact
+select-ops test pass unchanged. `--validate-prefill 512` is bit-identical to
+the pre-fix binary (all rows dense at 512). See [benchmarks](BENCHMARKS.md).
+
+**Quality caveat, pre-existing:** `--validate-prefill` rmse against the
+sequential reference grows with depth in this tree (0.54 at 512, 0.67 at 2048,
+0.94 at 4096) while an upstream-base binary shrinks (0.55, 0.51, 0.40). The
+divergence predates the gate fix — the pre-fix binary already shows 0.82 at
+4096 with no sparse-WMMA involvement — and the fix moves the 4096 cell from
+over the repo's max-error gate (5.03) to passing (4.82). The root cause of
+the fork's batch-vs-reference divergence at depth is still open; it is the
+next quality-axis item.
