@@ -240,6 +240,10 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->tokenizer_) {
     return nullptr;
   }
+  if (const auto think_end = m->tokenizer_->FindSpecialToken("</think>");
+      think_end.has_value()) {
+    m->think_end_token_ = *think_end;
+  }
   if (c.ple_layer >= 0) {
     const auto& t = m->weights_->ple_table;
     m->ngram_ = NgramTable::Open(
@@ -555,6 +559,7 @@ void Session::Reset() {
   session_->Reset();
   tokens_.clear();
   lookup_.Clear();
+  ResetThinkCloseCache();
   ForgetDraftVocab();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -780,6 +785,7 @@ bool Session::RestorePayload(std::span<const std::uint8_t> payload,
     return false;
   }
   lookup_.Restore(header.lookup);
+  ResetThinkCloseCache();
   ForgetDraftVocab();
   logits_ = std::move(logits);
   anchor_candidates_valid_ = false;
@@ -1172,6 +1178,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg,
   // Every Sync starts a new request: reset the copy cursor so the first
   // speculative step does not copy across the request boundary.
   lookup_.BeginRequest();
+  ResetThinkCloseCache();
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -1333,6 +1340,37 @@ void Session::AppendDraft(PendingDecode& pending) {
     pending.draft_sampler->Accept(pending.proposals.back().token);
   }
   pending.chain.push_back(pending.draft);
+}
+
+std::size_t Session::SampledLookupSourceEnd() {
+  const std::uint32_t request_start = lookup_.Save().request_start;
+  if (request_start == PromptLookup::kNoState ||
+      request_start > tokens_.size()) {
+    return tokens_.size();
+  }
+  const std::int32_t think_end = model_->ThinkEndToken();
+  if (think_end < 0) {
+    return request_start;
+  }
+  if (think_scan_request_start_ != request_start ||
+      think_scan_pos_ > tokens_.size()) {
+    think_scan_request_start_ = request_start;
+    think_scan_pos_ = request_start;
+    think_close_pos_ = std::numeric_limits<std::size_t>::max();
+  }
+  if (think_close_pos_ == std::numeric_limits<std::size_t>::max()) {
+    for (; think_scan_pos_ < tokens_.size(); ++think_scan_pos_) {
+      if (tokens_[think_scan_pos_] == think_end) {
+        think_close_pos_ = think_scan_pos_;
+        break;
+      }
+    }
+  }
+  if (think_close_pos_ != std::numeric_limits<std::size_t>::max() &&
+      think_close_pos_ > request_start) {
+    return think_close_pos_;
+  }
+  return request_start;
 }
 
 bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
@@ -1561,7 +1599,24 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (lookup) {
     pending->lookup_cap = lookup_.Step(base) ? cap : 0;
     if (pending->lookup_cap != 0) {
-      lookup_.Extend(tokens_, sampled);
+      if (sampled) {
+        // Sampled requests normally index only their starting prompt. Once
+        // the current request closes its `<think>...</think>` block, that
+        // reasoning span is also immutable and frequently contains verbatim
+        // code/JSON/text emitted in the final answer; index strictly before
+        // `</think>` while keeping the live answer excluded.
+        const std::size_t source_end = SampledLookupSourceEnd();
+        const std::uint32_t request_start = lookup_.Save().request_start;
+        if (request_start != PromptLookup::kNoState &&
+            source_end > request_start) {
+          lookup_.Extend(
+              std::span<const std::int32_t>(tokens_).first(source_end), false);
+        } else {
+          lookup_.Extend(tokens_, true);
+        }
+      } else {
+        lookup_.Extend(tokens_, false);
+      }
     }
   }
   pending->survival = survival;
