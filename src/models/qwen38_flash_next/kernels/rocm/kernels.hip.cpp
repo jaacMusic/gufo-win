@@ -9200,8 +9200,15 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          bool last_only) {
   // Flash-Next packs 24 query heads, Qwen4-35B-A3B 16, over two KV heads.
   if ((heads != 24 && heads != 16) || kv_heads != kWmmaKvHeads ||
-      d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0 ||
-      (mask != nullptr && mask_words > kWmmaMaxMaskWords)) {
+      d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0) {
+    return false;
+  }
+  // mask_words is the model-wide mask stride; the union kernel's capacity is
+  // bounded by this launch's causal extent, so a long-context model's stride
+  // must not refuse the launch while the session's extent still fits.
+  const std::uint32_t extent_words =
+      ((start_pos + n_tokens + ratio - 1) / ratio + 31) / 32;
+  if (mask != nullptr && extent_words > kWmmaMaxMaskWords) {
     return false;
   }
   if (heads == 24) {
