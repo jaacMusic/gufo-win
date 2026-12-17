@@ -3675,6 +3675,9 @@ shape and full-model AR/MTP regressed about 2%; the route was deleted.
 `RouterFused` and its qualification tests are out of the tree; the decode
 numbers above are historical.
 
+**Re-landed 2026-12-17** (`6ae985455`): the fusion and its qualification tests
+are back in the tree; the decode numbers above are current again.
+
 ## Fix 2026-12-16: WMMA wide-prefill attention causal-extent gate (`650126d1`)
 
 The fork's wide-prefill attention gate compared the model-wide mask row stride against the WMMA union's 2048-word capacity. Qwen4-35B-A3B's GGUF declares `context_length = 1048576`, so the stride is 8192 words and `WmmaCausalAttention` (`src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`) refused every masked wide prefill — the fork fell back to per-token attention at 32K-131K tokens while upstream's fused kernel ran. The kernel's actual mask reads are bounded by the launch's causal extent; `mask_words` is only the row stride. The gate now checks the extent (`ceil(ceil((start_pos + n_tokens)/ratio)/32) <= kWmmaMaxMaskWords`) after the geometry check; sessions beyond 262144 tokens are still refused, and an old-gate pass always implies a new-gate pass.
@@ -3682,6 +3685,8 @@ The fork's wide-prefill attention gate compared the model-wide mask row stride a
 Measured on this host (UD-Q4_K_XL, `-n 16 -r 2`): pp32768 2143.9 -> 3021.0 (+40.9%), pp131072 1661.3 -> 2882.6 (+73.5%), pp2048@d32768 1846.9 -> 2688.9 (+45.6%); pp2048@d0 and tg128 noise. Upstream `5bf9661e` built on the same host: 2999.3 / 2800.1 / 2775.7 — the masked cells land within ~4%. Keep: trace shows `ph-attncore` on all 20 QSA layers (was zero); `--validate-prefill` passes at 512/2048/4096 — the 4096 cell flips from failing the repo gate to passing (max_error 5.03 -> 4.82); the 16-head attention-ops unit tests cover dense/sparse-at-4096/masked (worst 3.3e-4); greedy output is semantically identical. Full record was [REVIEW-20261216b.md], deleted with this rollback; the open validate-prefill depth-divergence finding is carried in [EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat.
 
 **Reverted 2026-12-17** (`b5dcdd5c4`, the pre-baseline kernel rollback below): the gate is back to the mask-stride comparison, so wide masked prefills again fall back to per-token attention; the measurements above are historical.
+
+**Re-landed 2026-12-17** (`265c816c0`): the causal-extent gate is back; the measurements above are current again.
 
 ## Port 2026-12-17: prefill shortest-remaining-first with aging (#1861 `b20096f40`)
 
@@ -3794,7 +3799,11 @@ tg8 59.02 tok/s) and a sampled `--think on` prompt run. The open
 validate-prefill depth-divergence lead (rmse 0.54/0.67/0.94 at
 512/2048/4096 vs upstream's 0.55/0.51/0.40) is carried in
 [EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat. The
-rolled-back cells are re-port candidates if a later baseline wants them.
+four items with recorded wins were re-landed on 2026-12-17 (five commits —
+the scorer and its exact-selection repair land separately; entry below);
+Splice and the #1631 mixer re-encode stay out, and the current tree loads and
+runs without them (the load fix's `DenseCopy`/`kDequantQ5_K` paths cover the
+mixer formats the XL artifact needs).
 
 ## Port 2026-12-17: index closed reasoning blocks for sampled prompt lookup (upstream `f21082a9` #1814, `75517e279`)
 
@@ -3846,7 +3855,44 @@ phase (about two thirds of the tokens), where both arms index identically;
 the gain sits in the answer phase. Upstream's larger percentages come from
 workloads with a higher re-emit ratio. Keep.
 
-## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection, post-revert, post-#1814)
+## Re-land 2026-12-17: the Dec-16 kernel wins return (`6ae985455`, `1ba1416cc`, `08a91a061`, `3945e4808`, `265c816c0`)
+
+The rollback above restored the pre-2026-12-16 state, but its items carried
+measured wins recorded above and in
+[BENCHMARKS.md](models/qwen4-35b-a3b/BENCHMARKS.md). They were re-landed as
+the original commits — the cherry-picks applied cleanly to the reverted tree,
+with the doc conflicts resolved to the post-surgery records:
+
+- `6ae985455` — RouterFused (re-land of `b9fce66d8`): AR tg128 +0.46%,
+  MTP tg128 +0.60%.
+- `1ba1416cc` — native Q6_K routed-down experts (re-land of `6a60361a`):
+  pp2048 +4.2%, MTP tg128 +7.6%, load 22 s -> 11 s.
+- `08a91a061` + `3945e4808` — the F16 WMMA wide-prefill block scorer and the
+  #1928 exact-selection repair (re-lands of `10e3a167`/`095ece239`):
+  pp32768 +0.5%, pp131072 +2.0%, selection bit-exact.
+- `265c816c0` — the causal-extent gate (re-land of `650126d1`): masked
+  wide-prefill cells +41-74%.
+
+Splice and the #1631 mixer re-encode stay out (deliberate removals; the load
+fix's `DenseCopy`/`kDequantQ5_K` paths cover the mixer formats the XL
+artifact needs).
+
+Verification: each feature's test passed at its step
+(`qwen38_flash_next_moe_ids_ops_test`,
+`qwen38_flash_next_routed_wmma_ops_test`,
+`qwen38_flash_next_select_ops_test`) and the full gpu-test build is clean.
+`--validate-prefill 512` on the recorded UD-Q4_K_XL artifact reproduces the
+Dec-16 values bit for bit (rmse 0.538586, cosine 0.990891, max 3.01749). On
+the Swift Q4_K_XL artifact the same check reads rmse 0.696582 / cosine
+0.983115 / max 4.40975 — inside the repo gate (rank 1, rmse <= 1.12, cosine
+>= 0.979, max <= 5.0) but not comparable across artifacts: the Swift revision
+stores the embedding as IQ4_NL and its weight layout differs. Smoke bench on
+Swift Q4_K_XL after the native Q6_K re-land: load 27.6 s -> 16.15 s, tg8
+59.02 -> 63.61 tok/s; pp2048 3103.77 ± 7.36 (inside the historical
+3083-3116 range), pp64 611.41 ± 0.68 versus a single-rep 645.68 before (an
+unrecorded cell; small-prefill tradeoff or noise).
+
+## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection, post-revert, post-#1814, post-re-land)
 
 Quick wins are exhausted on this host. The session landed the UD-Q4_K_XL load
 fix (IQ4_NL embeddings + Q5_K MTP sidecar — the benchmark artifact was
@@ -3854,7 +3900,9 @@ unloadable at HEAD) and #1861 prefill aging (short-request TTFT ~3x, aggregate
 +4.6%; port entry above); #1928(a) GDN/Z overlap was rejected (entry above).
 The same day's kernel rollback (`b5dcdd5c4`) and the #1814 closed-reasoning
 prompt-lookup port (`75517e279`, decode +1.0-1.4% / tokens-per-cycle +4.0-4.2%
-on the recorded A/B) are recorded above.
+on the recorded A/B) are recorded above. The rollback's four measured-win
+items were re-landed the same day (entry above); the tree now carries every
+Dec-16 kernel optimization except Splice and the #1631 mixer re-encode.
 
 The remaining open levers are all substantial, not quick ports:
 

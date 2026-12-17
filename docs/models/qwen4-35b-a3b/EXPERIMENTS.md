@@ -37,27 +37,27 @@ Adding Q5_K there would touch every embedding consumer for one tensor. The
 conversion costs about 0.2 GiB and a small amount of rounding. A native Q5_K
 embedding path remains future work if the memory or accuracy becomes material.
 
-## Q6_K routed-down experts to Q8_0
+## Native Q6_K routed-down experts
 
-**Tried:** leave Q6_K for the generic routed kernel. **Chosen:** re-encode the
-eight Q6_K `ffn_down_exps` tensors to Q8_0.
+**Tried first:** re-encode the eight Q6_K `ffn_down_exps` tensors to Q8_0 at
+load, because no production routed kernel read Q6_K (the first smoke test
+failed at `blk.32.ffn_down_exps.weight`). **Chosen 2026-12-16:** decode Q6_K
+natively in the routed kernels and drop the re-encode.
 
-No production routed kernel reads Q6_K; the first smoke test failed at
-`blk.32.ffn_down_exps.weight`. Conversion reuses the existing Q6_K row
-dequantizer with expert-major addressing. Q8_0 is accepted by `WmmaExperts`
-and the generic path. Cost is about 0.5 GiB plus rounding, deterministic per
-load.
+The general routed WMMA kernel grew a Q6_K branch (two code planes per block,
+packed `d` halves, 64-row tiles) plus the MMQ and vector tiers, mirroring the
+Q4_K/Q5_K plumbing; upstream's separate 128-row down kernel was not needed
+because the 64-row and 48-row tiles stay bit-identical at the model shape
+(2048x512). The routed ops test pins the vector tier to F64 dots over the
+q8_1 activations and the tile widths to each other. Same-day A/B: pp2048 +4%,
+MTP tg128 +8%, AR tg128 within noise, load 22 s -> 11 s, and the re-encode's
+~0.5 GiB of device memory and rounding are gone; native logits are the exact
+Q6_K weights. See [benchmarks](BENCHMARKS.md).
 
-A native Q6_K routed decode (`6a60361a`, chosen 2026-12-16: pp2048 +4%, MTP
-tg128 +8%, AR within noise, load 22 s -> 11 s) was reverted 2026-12-17 with
-the Splice/WMMA kernel rollback (`b5dcdd5c4`); the re-encode is the current
-state. See the revert entry in
+The 2026-12-17 rollback (`b5dcdd5c4`) removed this with the rest of the
+Dec-16 kernel adds; it was re-landed the same day (`1ba1416cc`). See the
+revert and re-land entries in
 [LINUX-PERF-PORT.md](../../LINUX-PERF-PORT.md).
-
-A wide-prefill WMMA block scorer with the #1928 exact-selection repair
-(`10e3a167`/`095ece239`, 2026-12-16: pp32768 +0.5%, pp131072 +2.0% over the
-scalar base, `--validate-prefill 512` identical) was reverted with the same
-rollback; the scalar FP32 scorer is the current state.
 
 ## Wide-prefill WMMA block scoring, with exact-selection repair
 
@@ -165,14 +165,16 @@ release check, not a reason to duplicate code paths during the port.
 `--validate-prefill` rmse against the sequential reference grows with depth in
 this tree (0.54 at 512, 0.67 at 2048, 0.94 at 4096) while an upstream-base
 binary shrinks (0.55, 0.51, 0.40). The divergence predates the causal-extent
-gate fix (since reverted with the 2026-12-17 kernel rollback, `b5dcdd5c4`) —
+gate fix (reverted with the 2026-12-17 kernel rollback `b5dcdd5c4`, re-landed
+the same day as `265c816c0`) —
 the pre-fix binary already shows 0.82 at 4096 with no sparse-WMMA involvement —
 and the fix had moved the 4096 cell from over the repo's max-error gate (5.03)
 to passing (4.82). A router projection + top-k fusion (`RouterFused`,
 mikealanni `3a23ee62`, 2026-12-16: AR tg128 +0.46%, MTP tg128 +0.60%) and the
 WMMA wide-prefill attention causal-extent gate (`650126d1`, 2026-12-16: masked
-prefill cells +41-74%) were ported the same day and reverted with the same
-rollback. The root cause of the fork's batch-vs-reference divergence at depth
+prefill cells +41-74%) were ported the same day, reverted with the same
+rollback, and re-landed on 2026-12-17 (`6ae985455`, `265c816c0`). The root
+cause of the fork's batch-vs-reference divergence at depth
 is still open; it is the next quality-axis item.
 
 ## Qwen4 UD-Q4_K_XL load + MTP Q5_K sidecar support

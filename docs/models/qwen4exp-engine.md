@@ -100,7 +100,7 @@ model may need to re-encode a format that no production kernel reads.
 | Tensor class | Formats accepted by the binder | HIP load behavior |
 | --- | --- | --- |
 | Dense projections | Q8_0, Q5_K, Q6_K, BF16, F16, F32 | Q8_0/BF16/F16/F32 read directly; Q5_K re-encodes to Q8_0 (Qwen4 UD-Q4_K_XL MTP block); dense Q6_K is not a production kernel format |
-| Routed experts | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ3_S, IQ4_XS, IQ4_NL | Q6_K down experts re-encode to Q8_0; other formats read directly |
+| Routed experts | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ3_S, IQ4_XS, IQ4_NL | Read directly; the routed kernels decode Q6_K natively |
 | Token embedding / output | Q8_0, Q5_K, Q6_K, IQ4_NL, BF16, F16, F32 | Q5_K/Q6_K/IQ4_NL re-encode to Q8_0 because the embedding path's `SmallType` is BF16/F16/Q8_0/F32 |
 | HC mixers | Q8_0, Q5_K, BF16, F16, F32 | Q8_0/BF16/F16/F32 read directly; Q5_K down/up re-encode to Q8_0 and the inject dequantizes to F32 |
 | PLE table | IQ4_NL, Q8_0, BF16 | read directly from the PLE shard |
@@ -110,9 +110,10 @@ model may need to re-encode a format that no production kernel reads.
 Qwen4-35B-A3B exercises the new rows: UD-Q4_K_M has a Q5_K token embedding,
 while UD-Q4_K_XL has an IQ4_NL token embedding and Q5_K MTP dense/HC tensors;
 both have Q6_K routed down experts and F16 `ple_conv1d` (widened exactly to F32
-on the host for both the HIP load and the CPU reference). The re-encoding adds
-about 0.7 GiB of device memory and introduces Q8_0 rounding in those tensors;
-it is not bit-identical to a hypothetical Q6_K/Q5_K kernel.
+on the host for both the HIP load and the CPU reference). The embedding
+re-encoding adds about 0.2 GiB of device memory and introduces Q8_0 rounding;
+it is not bit-identical to a hypothetical native Q5_K kernel. The Q6_K routed
+down experts upload as stored and decode natively.
 
 A future artifact with dense Q6_K would pass the binder but fail later unless a
 production kernel is added or a re-encode is added to `device_model.cpp`. The
