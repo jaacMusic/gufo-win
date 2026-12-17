@@ -314,6 +314,11 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   const Config& c = w.config;
   const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
                       GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+  // UD-Q4_K_XL stores the token table as IQ4_NL; the load path re-encodes it
+  // to Q8_0 like Q5_K/Q6_K. Keep dense projections on the stricter list.
+  const auto embedding = {GgmlType::kQ8_0,   GgmlType::kQ5_K, GgmlType::kQ6_K,
+                          GgmlType::kIQ4_NL, GgmlType::kBF16, GgmlType::kF16,
+                          GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
@@ -325,9 +330,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
   w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, dense);
+      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, embedding);
   w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
+      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, embedding, false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }

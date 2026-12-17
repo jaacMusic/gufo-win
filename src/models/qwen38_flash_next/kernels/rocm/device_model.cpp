@@ -146,6 +146,8 @@ struct Uploader {
         return Copy(t);
       case HcInjectUpload::kWidenBF16:
         return UploadWidened(t);
+      case HcInjectUpload::kDequantQ5_K:
+        return UploadDequantF32(t, gufo::quant::DequantizeQ5_K);
       case HcInjectUpload::kExpandQ8_0:
         break;
     }
@@ -185,6 +187,41 @@ struct Uploader {
       WidenF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
     } else {
       WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    }
+    if (hipMemcpy(f32, host.data(), count * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      Fail("upload failed for " + std::string(t.name));
+      return d;
+    }
+    (void)hipMemset(static_cast<std::uint8_t*>(f32) + count * sizeof(float), 0,
+                    kTailMargin);
+    d.data = f32;
+    d.type = core::GgmlType::kF32;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    return d;
+  }
+
+  /// A Q5_K inject projection dequantized to F32 rows on the host, so the
+  /// fused F32 inject kernels keep their pass-width-independent sums.
+  DeviceTensor UploadDequantF32(const TensorRef& t,
+                                DequantizeRowFn dequantize) {
+    DeviceTensor d;
+    const std::size_t rows = t.rows * t.experts;
+    const std::size_t count = t.cols * rows;
+    void* f32 = nullptr;
+    if (hipMalloc(&f32, count * sizeof(float) + kTailMargin) != hipSuccess) {
+      Fail("hipMalloc failed for " + std::string(t.name));
+      return d;
+    }
+    allocations.push_back(f32);
+    bytes += count * sizeof(float) + kTailMargin;
+    std::vector<float> host(count);
+    const std::size_t src_row = RowBytes(t.type, t.cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+      dequantize(static_cast<const std::uint8_t*>(t.data) + r * src_row,
+                 host.data() + r * t.cols, t.cols);
     }
     if (hipMemcpy(f32, host.data(), count * sizeof(float),
                   hipMemcpyHostToDevice) != hipSuccess) {
@@ -414,13 +451,20 @@ struct Uploader {
                           DeviceTensor& hidden) {
     if (t.empty() || !ok)
       return;
-    const auto combined = Copy(t);
+    const auto combined = DenseCopy(t);
     if (!ok || !stager.Finish(error)) {
       Fail("MTP projection upload failed");
       return;
     }
-    const std::size_t row_bytes = t.SizeBytes() / t.rows / 2;
+    const std::size_t row_bytes = RowBytes(combined.type, combined.cols / 2);
     const std::size_t part_bytes = row_bytes * t.rows;
+    if (row_bytes == 0 ||
+        row_bytes * 2 != RowBytes(combined.type, combined.cols)) {
+      Fail("MTP projection split is not block-aligned");
+      return;
+    }
+    const std::size_t combined_bytes = RowBytes(combined.type, combined.cols) *
+                                       combined.rows * combined.experts;
     for (std::uint32_t part = 0; part < 2; ++part) {
       auto& dst = part == 0 ? embedding : hidden;
       dst = combined;
@@ -443,7 +487,7 @@ struct Uploader {
     }
     std::erase(allocations, combined.data);
     (void)hipFree(combined.data);
-    bytes -= t.SizeBytes() + kTailMargin;
+    bytes -= combined_bytes + kTailMargin;
   }
 
   /// Uploads matrices of one type stacked along rows; every input shares
@@ -547,6 +591,16 @@ struct Uploader {
     return {Copy(m.norm), dense(m.down), dense(m.up), CopyF32(m.inject)};
   }
 
+  /// Dense projections feed the Q8_0/GEMV tiers; the mixer and routed-expert
+  /// kernels read Q5_K directly. Unsloth's Q5_K MTP block reaches Dense()
+  /// through the small-GEMM fallback, which has no Q5_K type, so re-encode it.
+  DeviceTensor DenseCopy(const TensorRef& t) {
+    if (t.type == core::GgmlType::kQ5_K && t.cols % 256 == 0)
+      return CopyKQuantAsQ8_0(t, t.cols / 256 * 176,
+                              gufo::quant::DequantizeQ5_K);
+    return Copy(t);
+  }
+
   DeviceLayer Layer(const LayerWeights& l) {
     DeviceLayer d;
     d.linear = l.linear;
@@ -566,8 +620,8 @@ struct Uploader {
     if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
     } else {
-      d.ssm_qkv = Copy(l.ssm_qkv);
-      d.ssm_gate = Copy(l.ssm_gate);
+      d.ssm_qkv = DenseCopy(l.ssm_qkv);
+      d.ssm_gate = DenseCopy(l.ssm_gate);
     }
     d.ssm_conv1d = Copy(l.ssm_conv1d);
     if (l.linear) {
@@ -580,11 +634,11 @@ struct Uploader {
     if (!l.linear && stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
       d.attn_qkv = Stack({&l.attn_q, &l.attn_k, &l.attn_v});
     } else {
-      d.attn_q = Copy(l.attn_q);
-      d.attn_k = Copy(l.attn_k);
-      d.attn_v = Copy(l.attn_v);
+      d.attn_q = DenseCopy(l.attn_q);
+      d.attn_k = DenseCopy(l.attn_k);
+      d.attn_v = DenseCopy(l.attn_v);
     }
-    d.attn_out = Copy(l.attn_out);
+    d.attn_out = DenseCopy(l.attn_out);
     d.attn_q_norm = Copy(l.attn_q_norm);
     d.attn_k_norm = Copy(l.attn_k_norm);
     d.indexer_q = Copy(l.indexer_q);
@@ -604,9 +658,9 @@ struct Uploader {
     if (!defer_experts) {
       Experts(l, d);
     }
-    d.shexp_gate = Copy(l.shexp_gate);
-    d.shexp_up = Copy(l.shexp_up);
-    d.shexp_down = Copy(l.shexp_down);
+    d.shexp_gate = DenseCopy(l.shexp_gate);
+    d.shexp_up = DenseCopy(l.shexp_up);
+    d.shexp_down = DenseCopy(l.shexp_down);
     d.nextn_enorm = Copy(l.nextn_enorm);
     d.nextn_hnorm = Copy(l.nextn_hnorm);
     SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding,
@@ -815,6 +869,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     if (t.type == core::GgmlType::kQ5_K)
       return up.CopyKQuantAsQ8_0(t, t.cols / 256 * 176,
                                  gufo::quant::DequantizeQ5_K);
+    if (t.type == core::GgmlType::kIQ4_NL)
+      return up.CopyKQuantAsQ8_0(t, t.cols / 32 * 18,
+                                 gufo::quant::DequantizeIQ4_NL);
     return up.Copy(t);
   };
   // Tuning::hot_first_upload: allocation order decides placement. Once most
@@ -887,7 +944,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
   }
-  m->output_bytes_ = w.output.SizeBytes();
+  // A Q5_K/Q6_K/IQ4_NL output is re-encoded to Q8_0 above, so the draft
+  // table's row stride must come from the resident tensor, not the source.
+  m->output_bytes_ =
+      RowBytes(m->output_.type, m->output_.cols) * m->output_.rows;
   for (const auto& c : conversions) {
     if (c.expand_q8) {
       ExpandQ8_0(c.source, static_cast<float*>(c.destination), c.count,
