@@ -638,7 +638,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->select_score_floats_ =
       std::max(kVecBatch * score_stride,
                std::min(std::size_t{8 * 1024 * 1024}, 512 * score_stride));
-  s.scores = f32(e->select_score_floats_);
+  s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(
@@ -3106,8 +3106,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const std::uint32_t blocks =
         (score_context + c.compress_ratio - 1) / c.compress_ratio;
     const std::uint32_t max_blocks = (blocks + 31) / 32 * 32;
-    // Query rows are independent; align wide chunks to the 128-query WMMA
-    // scorer tile when at least one full tile fits.
+    // Query rows are independent; align wide chunks to 128 so every full
+    // chunk holds whole 32-row WMMA scorer tiles.
     auto select_chunk = static_cast<std::uint32_t>(
         std::min(std::size_t{512}, select_score_floats_ / max_blocks));
     if (select_chunk >= 128)
@@ -3122,13 +3122,13 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       // max_blocks).
       const std::uint32_t live =
           n_tokens > kVecBatch ? (start_pos + t0 + n) / c.compress_ratio : 0;
-      SelectBlocks(
-          s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
-                      c.indexer_head_dim,
-          s.block_k, s_.mask + static_cast<std::size_t>(t0) * mask_words_,
-          s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
-          c.compress_ratio, c.indexer_top_k / c.compress_ratio, mask_words_,
-          max_blocks, stream_, live, MatrixRows(n_tokens));
+      SelectBlocks(s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
+                               c.indexer_head_dim,
+                   s.block_k,
+                   s_.mask + static_cast<std::size_t>(t0) * mask_words_,
+                   s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
+                   c.compress_ratio, c.indexer_top_k / c.compress_ratio,
+                   mask_words_, max_blocks, stream_, live);
     }
     mask = s_.mask;
   }

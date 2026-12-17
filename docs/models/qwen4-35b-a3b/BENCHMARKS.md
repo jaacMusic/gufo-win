@@ -122,26 +122,38 @@ device memory is not spent. `--validate-prefill 512` matches the re-encode arm
 both arms; wording diverges at the token level, expected when the routed
 weights change.
 
-## Wide-prefill WMMA block scoring
+## Wide-prefill WMMA block scoring, with exact-selection repair
 
-Local Qwen4-35B-A3B UD-Q4_K_XL, same-session A/B (base vs port), AR, greedy;
-`-r 3` at d0/d32768, `-r 2` for the long prefills:
+Local Qwen4-35B-A3B UD-Q4_K_XL, same-session A/B, AR, greedy; `-r 3` at
+d0/d32768, `-r 2` for the long prefills. "Port" is upstream `858548287`'s F16
+WMMA scorer (`10e3a167`); "Repaired" adds upstream #1928 (`4ec24c679`)'s
+exact-selection rescore, which the ported branch predates:
 
-| Cell | Base | Port | Δ |
+| Cell | Base | Port | Repaired |
 | --- | --- | --- | --- |
-| pp2048 @ d0 | 3071.8 ± 0.4 | 3039.3 ± 25.1 | −1.1%, inside the port arm's spread |
-| tg128 @ d0 | 63.57 ± 0.24 | 63.44 ± 0.26 | noise |
-| pp2048 @ d32768 | 1833.6 ± 7.4 | 1850.7 ± 13.9 | +0.9% |
-| tg128 @ d32768 | 54.18 ± 0.12 | 54.63 ± 0.08 | noise |
-| pp32768 | 2133.8 ± 3.3 | 2161.0 ± 3.0 | +1.3% |
-| tg16 @ p32768 | 60.13 ± 1.06 | 62.13 ± 2.21 | noise |
-| pp131072 | 1628.2 ± 10.3 | 1669.6 ± 1.5 | +2.5% |
-| tg16 @ p131072 | 60.11 ± 0.06 | 62.03 ± 1.53 | noise |
+| pp2048 @ d0 | 3071.8 ± 0.4 | 3039.3 ± 25.1 | 3070.2 ± 5.9 |
+| tg128 @ d0 | 63.57 ± 0.24 | 63.44 ± 0.26 | 63.56 ± 0.23 |
+| pp2048 @ d32768 | 1833.6 ± 7.4 | 1850.7 ± 13.9 | 1846.9 ± 6.9 |
+| tg128 @ d32768 | 54.18 ± 0.12 | 54.63 ± 0.08 | 54.12 ± 0.26 |
+| pp32768 | 2133.8 ± 3.3 | 2161.0 ± 3.0 | 2143.9 ± 3.1 |
+| tg16 @ p32768 | 60.13 ± 1.06 | 62.13 ± 2.21 | unchanged (scalar gate) |
+| pp131072 | 1628.2 ± 10.3 | 1669.6 ± 1.5 | 1661.3 ± 1.1 |
+| tg16 @ p131072 | 60.11 ± 0.06 | 62.03 ± 1.53 | unchanged (scalar gate) |
 
-The scorer only fires for prefill batches of 16+ tokens, so decode is
-untouched; `--validate-prefill 512` matches the base arm exactly (rmse
-0.538586, cosine 0.990891) and a greedy prompt is unchanged. The 131072-token
-prefill completes with the bench filler prompt, which retires the 131K half
-of the Not-measured list; a real long document is still TODO. Upstream's own
-A/B measured pp32768 +1.9%, pp131072 +5.1%, pp2048@d32768 +2.3%, pp2048@d0
-flat, on a prefill base faster than this tree's.
+The WMMA scores are ~5e-3 (relative) from the scalar F32 sums, so the repair
+bounds each score's error from the recorded per-dimension F16 magnitudes
+(`key_max`) and rescores the threshold band exactly with the scalar routine:
+the selection is bit-identical to the scalar scorer, and band overflow rescores
+the whole span and re-runs the threshold search. It keeps every cell at or
+above the scalar base and gives back ≤0.8% of the port's wide-prefill
+numbers, recovering the port's −1.1% at d0. The gate is internal
+(`n_tokens > 8`): decode and draft verification (8 rows at the default 7 draft
+tokens) keep the scalar kernel, so decode output is bit-identical.
+`--validate-prefill 512` matches the scalar arm exactly (rmse 0.538586, cosine
+0.990891) and a greedy 64-token continuation after a ~380-token filler is
+byte-identical to the pre-port binary. The select-ops test ranks every
+fully-checked row against the F32 reference at widths up to 131K tokens,
+including tie and band-overflow edges. The 131072-token prefill completes with
+the bench filler prompt; a real long document is still TODO. Upstream's own A/B
+measured pp32768 +1.9%, pp131072 +5.1%, pp2048@d32768 +2.3%, pp2048@d0 flat,
+on a prefill base faster than this tree's.

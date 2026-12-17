@@ -582,18 +582,21 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
 /// b visible). Every block is visible when the count fits the budget.
 /// Queries retain F32 precision; pooled cache keys are F16. Scores
-/// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats.
+/// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats
+/// plus kSelectScoreExtraFloats (the matrix-core path's key magnitudes);
+/// the selection equals the exact F32 scorer's for every batch width;
+/// blocks past max_blocks are neither scored nor selected, whatever the
+/// device position (`mask_words` * 32 must cover max_blocks).
 /// `live_blocks`, when nonzero, bounds the complete blocks of the last
 /// query (eager launches only: a captured graph must cover max_blocks).
-/// Wide prefill batches may pass `wmma_scores` to use the F16-query WMMA
-/// scorer (FP32 accumulation).
+inline constexpr std::size_t kSelectScoreExtraFloats = 128;
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   float* scores, std::uint32_t n_tokens,
                   const std::uint32_t* start_pos, std::uint32_t first_token,
                   std::uint32_t heads, std::uint32_t dim, std::uint32_t ratio,
                   std::uint32_t budget, std::uint32_t mask_words,
                   std::uint32_t max_blocks, hipStream_t stream,
-                  std::uint32_t live_blocks = 0, bool wmma_scores = false);
+                  std::uint32_t live_blocks = 0);
 
 /// Per-token attention (decode and narrow batches). With `partials`
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split

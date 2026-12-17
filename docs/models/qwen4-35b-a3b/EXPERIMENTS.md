@@ -54,22 +54,31 @@ MTP tg128 +8%, AR tg128 within noise, load 22 s -> 11 s, and the re-encode's
 ~0.5 GiB of device memory and rounding are gone; native logits are the exact
 Q6_K weights. See [benchmarks](BENCHMARKS.md).
 
-## Wide-prefill WMMA block scoring
+## Wide-prefill WMMA block scoring, with exact-selection repair
 
 **Tried:** keep the scalar FP32 indexer scorer for wide prefill. **Chosen
-2026-12-16:** port upstream `858548287` — an 8-wave 2x2 F16
-`SelectScoreWmmaKernel` (FP32 accumulation) for prefill batches of 16+
-tokens, 128-aligned select chunks and an 8M-float score scratch.
+2026-12-16:** port upstream `858548287`'s F16 WMMA block scorer for wide
+prefill (`10e3a167`), then complete it with upstream #1928 (`4ec24c679`)'s
+exact-selection repair, which the ported branch predates.
 
 Upstream measured a bit-exact FP32 LDS-tiled rewrite of the same scorer as a
-regression, so the scalar kernel is compute-bound and F16 queries are the
-win; decode never reaches the WMMA gate. Local same-session A/B, one engine
-at a time: pp32768 +1.3%, pp131072 +2.5%, pp2048@d32768 +0.9%; pp2048@d0 and
-decode within noise. `--validate-prefill 512` is identical to the base arm
-(rmse 0.5386, cosine 0.9909) and a greedy prompt is unchanged. The
-131072-token prefill completes on this tree, giving the long-context TODO its
-first numbers; upstream's larger wins (pp131072 +5.1%) sit on their faster
-prefill base. See [benchmarks](BENCHMARKS.md).
+regression, so the scalar kernel is compute-bound and F16 queries are the win.
+The WMMA scores are ~5e-3 (relative) from the F32 sums, so shipping the scorer
+without the repair risks silent top-k boundary flips at depth; the repair
+records each key dimension's largest F16 magnitude (`key_max`), bounds every
+score's error from it, and rescores the threshold band exactly with the scalar
+routine — the selection equals the exact scorer's bit for bit, with band
+overflow rescoreing the whole span. The ported branch's tiling is replaced by
+#1928's 32-row workgroups with 128-key LDS-staged chunks, and the gate is
+internal (`n_tokens > 8`), so decode and draft verification (8 rows at the
+default 7 draft tokens) stay on the scalar kernel and decode output is
+bit-identical. Local same-session A/B: the repair keeps every prefill cell at
+or above the scalar base (pp32768 +0.5%, pp131072 +2.0%) and gives back
+≤0.8% of the no-repair port's numbers. `--validate-prefill 512` is identical
+to the base arm (rmse 0.5386, cosine 0.9909) and a greedy 64-token continuation
+is byte-identical to the pre-port binary. The 131072-token prefill completes on
+this tree; upstream's larger wins (pp131072 +5.1%) sit on their faster prefill
+base. See [benchmarks](BENCHMARKS.md).
 
 ## Qwen4 fast paths
 
