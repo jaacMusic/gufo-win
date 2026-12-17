@@ -123,3 +123,24 @@ Decode improves +0.46% AR and +0.60% MTP; prefill is unchanged. A 3-repetition
 depth sweep at 8192 and 32768 stayed within noise (tg 57.96→58.12 and
 54.23→53.83 tok/s; pp neutral). The change fuses the router projection and
 top-k launch for 1–8 token rows with bit-identical arithmetic.
+
+## Native Q6_K routed-down experts
+
+Local Qwen4-35B-A3B UD-Q4_K_XL, `gufo bench -p 2048 -n 128 -r 5
+--temperature 0`. The eight Q6_K `ffn_down_exps` layers upload as stored and
+the routed kernels decode Q6_K natively, replacing the load-time Q8_0
+re-encode. Same-session A/B on one machine, one engine process at a time:
+
+| Arm | pp2048 (AR) | tg128 (AR) | pp2048 (MTP) | tg128 (MTP) | Load |
+| --- | --- | --- | --- | --- | --- |
+| Q8_0 re-encode | 2989.1 ± 86.4 | 63.01 ± 0.16 | 2893.7 ± 90.4 | 78.78 ± 1.43 | 22.0 s |
+| Native Q6_K | 3115.4 ± 15.0 | 63.38 ± 1.16 | 3007.0 ± 5.0 | 84.77 ± 0.71 | 11.0 s |
+
+Prefill +4.2% AR / +3.9% MTP and MTP decode +7.6%; AR decode is within noise.
+An earlier same-day baseline pair measured +6.2% on both prefills and +10.0%
+MTP decode. Load halves because the host-side re-encode is gone, and Q6_K moves
+210 B per 256 weights against Q8_0's 272 B, so the re-encode's ~0.5 GiB of
+device memory is not spent. `--validate-prefill 512` matches the re-encode arm
+(rmse 0.54 vs 0.52, cosine 0.991 both). A greedy prompt stayed coherent in
+both arms; wording diverges at the token level, expected when the routed
+weights change.
