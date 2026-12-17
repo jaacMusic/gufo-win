@@ -3796,24 +3796,71 @@ validate-prefill depth-divergence lead (rmse 0.54/0.67/0.94 at
 [EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat. The
 rolled-back cells are re-port candidates if a later baseline wants them.
 
-## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection)
+## Port 2026-12-17: index closed reasoning blocks for sampled prompt lookup (upstream `f21082a9` #1814, `75517e279`)
+
+Upstream `f21082a92`: on thinking models, a sampled request's own
+`<think>...</think>` block, once closed, is immutable and often contains
+verbatim code/JSON that the final answer re-emits. Sampled requests normally
+index only their starting prompt for prompt lookup; after the close token
+commits, also index the closed reasoning span (strictly before `</think>`,
+the live answer still excluded) so the answer's wide speculative steps can
+copy those spans under the exact target distribution. Upstream measured TTFT
+-39.2% and decode +12.5% (sampled, len 512, their host/models).
+
+Fork mapping: the qwen4exp engine is `src/models/qwen38_flash_next/`
+(engine.hpp + engine.cpp + the prompt-lookup test, +138/-1). `Model` caches
+`</think>` (`ThinkEndToken`) at load; `Session::SampledLookupSourceEnd()`
+scans for the close from the request start and resets on Reset/Sync/
+RestorePayload; `PrepareDecode`'s sampled branch extends the index with
+`tokens_.first(source_end)` once a closed block exists, instead of the
+prompt-only default. Greedy keeps indexing the full history and autoregressive
+requests do not draft, so neither path changes; the verifier is untouched, so
+the target distribution stays exact. Adaptations: the fork's `PromptLookup`
+is non-template (`PromptLookup::kNoState`), and `AppendLookup` differs from
+upstream's (untouched). The upstream deepseek41flash half is N/A — the fork's
+`deepseek_v4_flash` has no prompt lookup. The triage's Splice blocker
+(REVIEW-20261210b:81-86) was resolved by the revert above: the port landed
+on the post-Splice tree.
+
+Tests: `CheckClosedReasoningSources` (adapted from upstream) in
+`qwen38_flash_next_prompt_lookup_test`; cpu-test qwen38_flash_next 8/8; full
+gpu-test build.
+
+A/B (this host, Swift Q4_K_XL trunk + Q5_K MTP sidecar, `gufo prompt
+--speculative mtp --think on -t 0.7 -n 2048`, seeds 42/43; prompt: derive
+`fib_sum(n)`, then re-emit the reasoning's function code + JSON verbatim in
+the answer; baseline = the `b5dcdd5c4` build, candidate = `75517e279` build,
+candidate arm first then baseline after a rebuild, one session):
+
+| seed | arm | tokens | tok/s | cycles | draft acc | lookup proposed/accepted | tok/cycle |
+|---|---|---|---|---|---|---|---|
+| 42 | baseline | 1914 | 68.80 | 713 | 74.4% | 24/20 | 2.684 |
+| 42 | candidate | 1961 | 69.74 | 701 | 75.3% | 181/148 | 2.797 |
+| 43 | baseline | 1781 | 68.01 | 637 | 73.7% | 22/18 | 2.796 |
+| 43 | candidate | 1739 | 68.66 | 598 | 74.9% | 152/133 | 2.908 |
+
+Decode +1.0-1.4% and tokens/cycle +4.0-4.2%, consistent across both seeds;
+the closed-reasoning index proposes 7-8x more lookup spans (181/152 vs 24/22)
+at similar acceptance (82-88%). Whole-run tok/s is diluted by the reasoning
+phase (about two thirds of the tokens), where both arms index identically;
+the gain sits in the answer phase. Upstream's larger percentages come from
+workloads with a higher re-emit ratio. Keep.
+
+## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection, post-revert, post-#1814)
 
 Quick wins are exhausted on this host. The session landed the UD-Q4_K_XL load
 fix (IQ4_NL embeddings + Q5_K MTP sidecar — the benchmark artifact was
 unloadable at HEAD) and #1861 prefill aging (short-request TTFT ~3x, aggregate
 +4.6%; port entry above); #1928(a) GDN/Z overlap was rejected (entry above).
+The same day's kernel rollback (`b5dcdd5c4`) and the #1814 closed-reasoning
+prompt-lookup port (`75517e279`, decode +1.0-1.4% / tokens-per-cycle +4.0-4.2%
+on the recorded A/B) are recorded above.
 
 The remaining open levers are all substantial, not quick ports:
 
-- **#1814** (closed-reasoning prompt lookup, upstream `f21082a9`) — the
-  biggest clean TTFT/decode lever, but `git show f21082a9 --stat` sizes it at
-  +214/-4 over 8 files spanning two model families (the qwen4exp engine and
-  tests, plus the deepseek41flash runtime). The fork layout diverged
-  (`src/models/qwen38_flash_next/`, not upstream's
-  `src/families/qwen/qwen4exp_engine/`), so it is an adaptation, and triage
-  ([REVIEW-20261210b.md](REVIEW-20261210b.md):81-86) blocks it on the
-  Splice-revert WIP parked in `stash@{0}` ("port after that lands"). Resolve
-  the Splice keep-vs-revert decision first; dedicated effort, not a quick win.
+- ~~#1814~~ — **ported 2026-12-17** (`75517e279`; entry above). The Splice
+  keep-vs-revert question was resolved by the rollback: the port landed on
+  the post-Splice tree.
 - **Qwen4 generic layers** (~20% of prefill) — the biggest lever overall, but
   hard kernel work, blocked on Q6_K-down/IQ4_XS in the WMMA fetch plan.
 - **#1829** paired HC combine — already ported (`9765b2d6`), never measured;
