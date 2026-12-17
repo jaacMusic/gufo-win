@@ -3722,3 +3722,33 @@ follow-up; the server-observed metric is the scheduler-relevant one anyway).
 All completions were empty strings (the 32-token cap was consumed by thinking
 deltas on raw-doc prompts), so the completion-hash comparison is vacuous;
 quality evidence is the unit tests plus the pure-scheduling nature.
+
+## Rejected 2026-12-17: GDN/Z overlap for wide prefill (#1928(a) subset of `4ec24c67`)
+
+Upstream `4ec24c679` splits the GatedDeltaNet wide-prefill kernel so the serial
+recurrence runs beside the side-stream Z projection: `GdnOutput::kRaw` writes
+unnormalized rows to the `raw` scratch, a new `GdnRawEpilogueKernel` applies the
+RMSNorm/sigmoid gate once the Z rows arrive, and the `GatedDeltaNet` row-split
+branch takes this path for `n_tokens >= 2048` (`kGdnRawMinTokens`). Ported
+locally (kernels.hip.cpp, +87/-4; the fork already had the Z side stream, the
+`z_ready` event and the `raw` scratch) with the upstream `checkpoint` and
+`out_half_stride` args dropped to match the fork kernel signatures.
+
+Correctness fully passed: `--validate-prefill` 512 unchanged (fused path, below
+threshold) and 2048/4096 bit-identical to the pre-port baseline (rmse
+0.671107/0.941133, cosine 0.989889/0.981521, max 3.73873/4.82237), greedy haiku
+byte-identical. The split path is numerically neutral, as upstream claims.
+
+Rejected on performance. Interleaved A/B on this host (UD-Q4_K_XL, pp8192 -n 16,
+3 base/cand reps, median): baseline 3095.52 tok/s (3095.52/3068.37/3113.94),
+candidate 3011.74 (3011.74/2985.92/3015.60), **-83.78 tok/s (-2.71%)**,
+consistent across all three reps with non-overlapping spreads. The split adds a
+global-memory round-trip (unnormalized rows written to `raw`, re-read by the
+epilogue) plus a second launch; for single-shot prefill the side-stream Z
+projection has already completed by the time GDN runs, so there is no latency to
+hide and the overhead dominates. The overlap only pays under multi-request
+side-stream contention, which the single-shot benchmark does not exercise — this
+matches upstream's own note that the split path is slower below its threshold.
+With no measured win on any benchmarked cell the route was reverted rather than
+kept as unmeasured code (cf. the #1937 SmallGemm rejection above). Revisit only
+if a multi-request serving benchmark shows the overlap winning.
