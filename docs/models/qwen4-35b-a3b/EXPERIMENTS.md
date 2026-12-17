@@ -204,3 +204,77 @@ divergence predates the gate fix — the pre-fix binary already shows 0.82 at
 over the repo's max-error gate (5.03) to passing (4.82). The root cause of
 the fork's batch-vs-reference divergence at depth is still open; it is the
 next quality-axis item.
+
+## Qwen4 UD-Q4_K_XL load + MTP Q5_K sidecar support
+
+**Tried:** loading the documented serving configuration on this host —
+the `UD-Q4_K_XL` trunk plus the on-disk `mtp-Qwen4-35B-A3B-Q5_K.gguf`
+sidecar — at HEAD `c6a84df73`. Both halves failed: the trunk refused to
+load at all (`token_embd.weight has unsupported format IQ4_NL`), and
+after teaching it to load, MTP prefill died with `router selected no
+expert for 504 of 504 token slots: non-finite router logits`. The
+README-documented Q8_0 sidecar is not on disk; the Q5_K sidecar had never
+been validated.
+
+**Chosen:** two load-path fixes in three files.
+
+1. *Embedding format.* The XL GGUF stores `token_embd.weight` as IQ4_NL.
+   The fork's dense list (`Q8_0/Q5_K/Q6_K/BF16/F16/F32`) rejects it, while
+   upstream's qwen4exp binder accepts IQ4_NL embeddings — the fork had
+   diverged. Add an `embedding` list (dense + IQ4_NL) that binds
+   `token_embd` and `output`, and re-encode IQ4_NL → Q8_0 at upload via
+   `CopyKQuantAsQ8_0(DequantizeIQ4_NL)` — the same load-time re-encode
+   pattern already used for Q5_K/Q6_K embeddings. Size the tied output
+   from the resident tensor (`RowBytes(output_.type, cols) * rows`) so
+   `SetDraftVocab` sees the re-encoded stride.
+
+2. *Q5_K MTP sidecar tensors.* The sidecar block is Q5_K (17 tensors).
+   Q5_K attention is not stackable (stacking requires all-Q8_0 parts), so
+   it reaches the individual `Copy` paths, whose kernels have no Q5_K
+   type: the `Dense()` small-GEMM fallback and the F32 HC inject path read
+   raw quantized bytes as garbage. The resulting NaN hidden states reach
+   the sidecar block's MoE router on the post-chunk catch-up pass
+   (`executor.cpp:4066`, prompt-minus-last-token rows: 63 at `-p 64`, 127
+   at `-p 2048` after the 128-aligned skip), which reports the non-finite
+   logits. Re-encode at upload instead: a `DenseCopy` helper (Q5_K with
+   `cols % 256 == 0` → Q8_0) on the nine non-stackable `Layer()` paths and
+   on `SplitMtpProjection`, which gains a block-alignment check; and a new
+   `HcInjectUpload::kDequantQ5_K` case that host-dequantizes Q5_K inject
+   rows to F32. Scoping is safe unconditionally: the XL trunk has no live
+   Q5_K on these paths (fused and individual attention are all Q8_0; its
+   only non-expert Q5_K is the unused built-in `blk.40`), and Flash-Next
+   v31's non-expert tensors are all Q8_0/F32 (its only Q5_K are
+   `blk.2.ffn_{gate,up}_exps`, on the untouched `Experts()` path), so
+   `DenseCopy` is a bit-identical no-op for every model that loads at
+   HEAD — any model with live Q5_K there was already broken.
+
+**Rejected:** applying the `stash@{0}` WIP as-is (it also reverts the
+committed RouterFused/native-Q6_K/WMMA-scorer work and carries unmeasured
+NPU and #1861 changes); the stash's `Experts()` Q6_K→Q8_0 re-encode
+(undoes `6a60361a6`); `DenseCopy` on the stackable paths (never fires).
+
+**Validation (2026-12-17, `build/release/gufo.exe`, greedy `-t 0`,
+UD-Q4_K_XL explicit shard-1 path):**
+
+- The previously failing MTP cells pass: `-p 64 -n 1` (504 slots) and
+  `-p 2048 -n 16` (1016 slots); pp2048 2998 t/s, tg16 81.3 t/s.
+- AR smoke `-p 2048 -n 16 --speculative off`: pp2048 3116 t/s — inside
+  the pre-fix baseline range 3083–3112, no regression.
+- Repo gate in the recorded form (`bench --validate-prefill N -n 0`):
+  512 → 0.538586 / 0.990891 / 3.017, 2048 → 0.671107 / 0.989889 / 3.739,
+  4096 → 0.941133 / 0.981521 / 4.822 — bit-identical to the 2026-12-16b
+  table and passing the repo gate at every depth. Cell-form caveat:
+  `--validate-prefill 64` together with `-p 2048 -n 16` is *not* a
+  recorded cell and reads ~0.91 rmse; the recorded cells are
+  `--validate-prefill N -n 0`.
+- Greedy AR vs MTP, same prompt and seed (`prompt -f ... -n 48 -t 0 -s 42
+  --think off`): byte-identical output.
+- Load: trunk ~10 s; with the MTP sidecar ~19–24 s.
+
+**Caveats:** the IQ4_NL→Q8_0 re-encode is lossy (4-bit → 8-bit requant,
+deterministic per load), like the Q5_K/Q6_K embedding re-encodes already
+on record. The depth-divergence lead above is pre-existing and reproduced
+bit-for-bit here — still open. The Swift Q4_K_XL artifact's IQ3_S
+embedding remains unloadable (out of scope). The `stash@{0}` load/MTP-fix
+content is superseded by this change; its remaining WIP (perf reverts,
+NPU slices, #1861 aging) is untouched.
