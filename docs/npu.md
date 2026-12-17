@@ -9,6 +9,7 @@ Gufo can send part of the prompt processing (prefill) to the Ryzen AI NPU while 
 - Agent work changes very little. In an agent session, each turn adds only a few hundred new tokens to a cached conversation, so most turns are below 4,096 new tokens. The NPU helps the first turn of a session and large pasted files or documents.
 - The NPU path uses 8-bit block floating point for its part of the work. Output is not byte-exact.
 - The NPU keeps about 1.2 GB of weights in memory.
+- The kernel is pinned at K=2560. Qwen4-35B-A3B (K=2048) is supported by zero-padding its rows; its fused 12288-row tail allows at most 8 slices, and a larger `GUFO_NPU_SLICES` is clamped to that.
 
 ## Requirements
 
@@ -62,6 +63,8 @@ Record each run here so the same question is never measured twice.
 | date | host | build | command | slices | weight ms | fill ms | start ms | wait ms | d2h ms | consume ms | verdict |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-10-28 | Ryzen AI MAX+ 395, 32 GB, Balanced power | release | `gufo bench --n-prompt 16384 --n-gen 32 --repetitions 1 --temperature 0` (UD-Q4_K_XL) | 432 | 0.2 | 72.3 | 14.2 | 343.8 | 43.9 | 136.1 | GPU-bound, see below |
+| 2026-12-10 | Ryzen AI MAX+ 395, 128 GB, Balanced power | release | Qwen4 `gufo bench -p 8192,16384 -n 32 -r 2`, 2 slices (default) | 120 | 0.1 | 53.6 | 4.2 | 109.5 | 10.8 | 35.1 | `stall_ms=0`; GPU prefix hides the NPU, pp8192 2212 vs 2229 GPU-only |
+| 2026-12-10 | Ryzen AI MAX+ 395, 128 GB, Balanced power | release | Qwen4 `gufo bench -p 8192,16384 -n 32 -r 2`, 6 slices | 360 | 0.1 | 53.0 | 8.3 | 276.3 | 31.1 | 89.7 | NPU critical: GPU waits 209 ms/request, pp8192 2062 (-7%) |
 
 ### What the 2026-10-28 probe ruled out
 
@@ -81,6 +84,18 @@ removing it changes nothing.
   critical path, so they cannot move pp either.
 - The remaining lever is to give the NPU work the GPU is actually blocked on
   (the MoE experts) rather than making the projection path faster.
+
+### Qwen4-35B-A3B: the split is already concurrent
+
+The 2048-wide profile pads K to the pinned 2560 kernel, so its NPU lane is
+slower per useful row than Flash-Next's. The lanes still overlap: at 2 slices
+the GPU prefix always reaches the fence first (`stall_ms=0`) and pp is
+neutral; at 6 slices the NPU owns the critical path, the GPU waits ~209 ms per
+8192-token request and pp drops ~7%. More slices lose monotonically. Because
+the projection is split rather than duplicated, running both engines cannot
+add throughput here. The loader therefore defaults the 2048-wide profile to
+two slices when `GUFO_NPU_SLICES` is unset; an explicit value still overrides
+it. See the Qwen4 benchmarks for the full sweep.
 
 ## NPU power mode
 

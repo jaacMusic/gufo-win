@@ -1,8 +1,10 @@
 # Qwen4 35B-A3B
 
 Hybrid recurrent/QSA mixture-of-experts text model on gfx1151.
-Supported target: `unsloth/Qwen4-35B-A3B-GGUF`, **UD-Q4_K_M** (two shards),
-with the optional Q8_0 MTP sidecar.
+Supported targets: `unsloth/Qwen4-35B-A3B-GGUF`, **UD-Q4_K_M** and
+**UD-Q4_K_XL** (two shards), with the optional Q8_0 or Q5_K MTP sidecar.
+`ukisai/Swift-Qwen4-35B-A3B-GGUF` **Q4_K_XL** is the same 911-tensor
+`qwen4exp` layout and loads unchanged; use the unsloth MTP sidecar beside it.
 
 Status: load, greedy generation and an OpenAI-compatible chat request were
 verified on Windows/gfx1151 on 2026-12-04. Performance and quality are not
@@ -19,7 +21,10 @@ architecture, tensor fusion, quantization and kernel-fallback notes are in
 | --- | --- | --- |
 | `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` | 23,664,328,800 B (22.0 GiB) | Metadata and 911 tensors; open this shard |
 | `Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` | 11,520,258,240 B (10.7 GiB) | PLE table (`per_layer_token_embd.weight`) |
+| `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | 24,719,106,144 B (23.0 GiB) | XL shard 1; same layout |
+| `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` | 11,520,258,240 B (10.7 GiB) | XL PLE table |
 | `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 2,006,805,984 B (1.9 GiB) | Optional MTP draft block |
+| `mtp-Qwen4-35B-A3B-Q5_K.gguf` | 1,685,523,936 B (1.6 GiB) | Optional MTP draft block, Q5_K |
 | `mmproj-BF16.gguf` | 902,822,144 B (0.9 GiB) | Optional vision projector; place beside the model |
 
 Total target weights are about 35.2 GB (decimal), plus the MTP sidecar. The PLE
@@ -34,6 +39,15 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
   --include "UD-Q4_K_M/*" "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" "mmproj-BF16.gguf" \
   --local-dir models/qwen4-35b-a3b
 ```
+
+For **UD-Q4_K_XL**, include `"UD-Q4_K_XL/*"` and
+`"MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf"` instead; the commands below work unchanged.
+
+The `ukisai/Swift-Qwen4-35B-A3B-GGUF` mirror carries only the two Q4_K_XL
+shards; `fetch-qwen4-35b.ps1` defaults to it. Its weights are identical to the
+unsloth Q4_K_XL pair (same tensor names, shapes, types and data sizes), so the
+commands below work after pointing `$MODEL` at its first shard. Download the
+MTP sidecar from the unsloth repo separately; the text model needs no mmproj.
 
 On Windows, use the resumable shard fetcher from
 [WINDOWS-DEV.md](../../WINDOWS-DEV.md#model-downloads) if the Hugging Face CLI
@@ -74,9 +88,13 @@ build\release\gufo.exe serve --host 127.0.0.1 --port 8888 --sessions 1 llm `
   --mtp-policy survival --mtp-draft-vocab latin --prompt-lookup
 ```
 
-Run one engine process at a time. A second copy fails during load because the
-weights do not fit twice in unified memory. `serve` enables MTP whenever
-`--mtp-model` is present; `prompt` and `bench` require the explicit
+`--sessions N` (1-8) is how many requests decode at once; a request that
+arrives while all sessions are busy waits in the queue. Each session owns its
+state, so keep N x context within the unified memory available. For example,
+two concurrent chats at 131072 tokens each use the same state budget as one at
+262144. Run one engine process at a time. A second copy fails during load
+because the weights do not fit twice in unified memory. `serve` enables MTP
+whenever `--mtp-model` is present; `prompt` and `bench` require the explicit
 `--speculative mtp`.
 
 The GGUF advertises a 1,048,576-token context. The verified launch used
@@ -134,10 +152,13 @@ memory. These are single smoke runs, not retained benchmarks.
 | `/v1/chat/completions`, `temperature=0` | content `OK`; reasoning `The user wants me to reply with exactly "OK". No other text.`; finish `stop` |
 | HTTP tokens | prompt 57, completion 18, 72.11 tok/s |
 | HTTP timing | TTFT 243.37 ms; prefill 241.82 ms; decode 249.62 ms; 16 drafted, 8 accepted |
+| UD-Q4_K_XL + Q5_K MTP, 2026-12-11 | `/v1/chat/completions` replied `wiring works`; TTFT 166.8 ms, decode 108.9 tok/s, 16 drafted, 14 accepted |
+| Swift Q4_K_XL + Q5_K MTP, 2026-12-12 | Greedy `Hello! How can I help you today?`; 9 tokens at 89.67 tok/s; MTP 3 cycles, 10 drafted, 6 accepted |
 
-The load path re-encodes the Q5_K token embedding to Q8_0, adding about
-0.2 GiB and small rounding. The eight Q6_K routed-down expert tensors upload
-as stored and the expert kernels decode them natively (2026-12-16). Qwen3.8's
+The load path re-encodes the Q5_K token embedding and eight Q6_K routed-down
+expert tensors to Q8_0, adding about 0.7 GiB and small rounding. UD-Q4_K_XL
+additionally re-encodes its IQ4_NL token embedding to Q8_0 and the Q5_K MTP
+dense/HC tensors to Q8_0 (the HC inject projection dequantizes to F32). Qwen3.8's
 separate tensor names, profile and fast paths are unchanged; see
 [quality notes](QUALITY.md).
 
@@ -150,12 +171,9 @@ separate tensor names, profile and fast paths are unchanged; see
   [the engine guide](../qwen4exp-engine.md#chat-template).
 - **Fast paths.** The WMMA attention, fused attention/SSM/HC prefill GEMMs,
   one-launch HC decode mixer and Q5_K routed down now accept both profiles;
-  see [experiments](EXPERIMENTS.md). The Q4_K_XL pair (UD and the identical
-  Swift mirror) stores no IQ4_XS experts: gate/up are Q4_K/Q5_K and routed
-  down Q5_K/Q6_K, all inside the WMMA allowlist (GGUF headers, 2026-12-16);
-  a quant that stores IQ4_XS gate/up experts still uses the generic routed
-  path. The NPU lanes are gated to the old geometry and stay on the GPU for
-  Qwen4.
+  see [experiments](EXPERIMENTS.md). IQ4_XS gate/up experts still use the
+  generic routed path, and the NPU lanes are gated to the old geometry and stay
+  on the GPU for Qwen4.
 - **Context.** No long-context or 1M-token stress test.
 - **Quality.** No independent logit comparison, perplexity or task suite.
 - **Vision.** Text and images work with `mmproj-BF16.gguf` beside the model

@@ -291,6 +291,12 @@ compiler. When changing this tool, inspect the emitted instruction counts as
 well as the checksums: a correct result alone cannot detect hoisted work.
 Calibration from the earlier gated-sink implementation is invalid.
 
+The WMMA cases feed constant operands, so they measure the operand-free ceiling:
+on this GPU real weights run about 20 % below it (54.5 versus 43.8 TFLOP/s at
+85 W; see [LOOM-REVIEW.md](LOOM-REVIEW.md#1-portable-learned-wmma-bandwidth-is-not-the-operand-free-peak)).
+Score prefill kernels against measured real-weight rates, and quote the BIOS
+power mode (85 W balanced versus ~123 W performance) beside any peak.
+
 `tools/bench/build.sh` exists because `hipcc` invokes the raw HIP clang++ rather
 than the Nix cc wrapper, so it forwards the include and library paths that
 `nix develop` exports through `NIX_CFLAGS_COMPILE` / `NIX_LDFLAGS`. It also

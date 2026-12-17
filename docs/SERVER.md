@@ -180,7 +180,8 @@ context. The three numbers are compile-time constants in
 [image.hpp](../src/core/image.hpp). `--max-request-bytes` bounds the whole HTTP
 body and defaults to 8 MiB; base64 inflates images by a third, so a request
 reaches that limit before the 80 MiB image budget unless it is raised at launch
-or through `POST /admin/config`.
+or through `POST /admin/config`. The Windows launchers pass 128 MiB when vision
+is enabled, enough for 64 images plus JSON overhead.
 
 Prompt reuse is enabled by default. `cache_prompt: false` on
 `/v1/chat/completions` bypasses both memory and disk lookup for that request;

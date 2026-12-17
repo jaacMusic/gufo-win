@@ -3671,11 +3671,17 @@ Rejected the same sweep's cooperative 4 KB LDS `SmallGemm` (#1937 `bfcd8e8c`):
 the fork's tokens-specialized `kWhole` vector path was faster at every runtime
 shape and full-model AR/MTP regressed about 2%; the route was deleted.
 
+**Reverted 2026-12-17** (`b5dcdd5c4`, the pre-baseline kernel rollback below):
+`RouterFused` and its qualification tests are out of the tree; the decode
+numbers above are historical.
+
 ## Fix 2026-12-16: WMMA wide-prefill attention causal-extent gate (`650126d1`)
 
 The fork's wide-prefill attention gate compared the model-wide mask row stride against the WMMA union's 2048-word capacity. Qwen4-35B-A3B's GGUF declares `context_length = 1048576`, so the stride is 8192 words and `WmmaCausalAttention` (`src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`) refused every masked wide prefill — the fork fell back to per-token attention at 32K-131K tokens while upstream's fused kernel ran. The kernel's actual mask reads are bounded by the launch's causal extent; `mask_words` is only the row stride. The gate now checks the extent (`ceil(ceil((start_pos + n_tokens)/ratio)/32) <= kWmmaMaxMaskWords`) after the geometry check; sessions beyond 262144 tokens are still refused, and an old-gate pass always implies a new-gate pass.
 
-Measured on this host (UD-Q4_K_XL, `-n 16 -r 2`): pp32768 2143.9 -> 3021.0 (+40.9%), pp131072 1661.3 -> 2882.6 (+73.5%), pp2048@d32768 1846.9 -> 2688.9 (+45.6%); pp2048@d0 and tg128 noise. Upstream `5bf9661e` built on the same host: 2999.3 / 2800.1 / 2775.7 — the masked cells land within ~4%. Keep: trace shows `ph-attncore` on all 20 QSA layers (was zero); `--validate-prefill` passes at 512/2048/4096 — the 4096 cell flips from failing the repo gate to passing (max_error 5.03 -> 4.82); the 16-head attention-ops unit tests cover dense/sparse-at-4096/masked (worst 3.3e-4); greedy output is semantically identical. Full record, including the open validate-prefill depth-divergence finding: [REVIEW-20261216b.md](REVIEW-20261216b.md).
+Measured on this host (UD-Q4_K_XL, `-n 16 -r 2`): pp32768 2143.9 -> 3021.0 (+40.9%), pp131072 1661.3 -> 2882.6 (+73.5%), pp2048@d32768 1846.9 -> 2688.9 (+45.6%); pp2048@d0 and tg128 noise. Upstream `5bf9661e` built on the same host: 2999.3 / 2800.1 / 2775.7 — the masked cells land within ~4%. Keep: trace shows `ph-attncore` on all 20 QSA layers (was zero); `--validate-prefill` passes at 512/2048/4096 — the 4096 cell flips from failing the repo gate to passing (max_error 5.03 -> 4.82); the 16-head attention-ops unit tests cover dense/sparse-at-4096/masked (worst 3.3e-4); greedy output is semantically identical. Full record was [REVIEW-20261216b.md], deleted with this rollback; the open validate-prefill depth-divergence finding is carried in [EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat.
+
+**Reverted 2026-12-17** (`b5dcdd5c4`, the pre-baseline kernel rollback below): the gate is back to the mask-stride comparison, so wide masked prefills again fall back to per-token attention; the measurements above are historical.
 
 ## Port 2026-12-17: prefill shortest-remaining-first with aging (#1861 `b20096f40`)
 
@@ -3752,6 +3758,43 @@ matches upstream's own note that the split path is slower below its threshold.
 With no measured win on any benchmarked cell the route was reverted rather than
 kept as unmeasured code (cf. the #1937 SmallGemm rejection above). Revisit only
 if a multi-request serving benchmark shows the overlap winning.
+
+## Revert 2026-12-17: Splice, WMMA wide-prefill and the Dec-16 kernel adds (`b5dcdd5c4`)
+
+The WIP parked in `stash@{0}` ("revert WMMA wide-prefill + Splice", saved
+before the 2026-12-17 perf baseline) was committed as a revert of the tree's
+recent kernel adds, restoring the pre-2026-12-16 state:
+
+- The Splice structured copy in `prompt_lookup.hpp` (`kSplice*` fields,
+  `Splice()`), with its tests.
+- The WMMA wide-prefill block scorer with the #1928 exact-selection repair
+  (`10e3a167`/`095ece239`; pp32768 +0.5%, pp131072 +2.0% over the scalar
+  base): the scalar FP32 scorer is the current state.
+- The WMMA wide-prefill attention causal-extent gate fix (`650126d1`; masked
+  prefill cells +41-74%): wide masked prefills run per-token attention again.
+- `RouterFused` (mikealanni `3a23ee62` port; AR tg128 +0.46%, MTP tg128
+  +0.60%).
+- Native Q6_K routed-down decode (`6a60361a`; pp2048 +4%, MTP tg128 +8%,
+  load 22 s -> 11 s): `Experts()` re-encodes Q6_K -> Q8_0 again.
+- The #1631 BF16/Q5_K/Q6_K mixer re-encode (`WidenBF16Row` path).
+
+33 files, +380/-1678. The same WIP deleted `REVIEW-20261206c.md`,
+`REVIEW-20261216.md` and `REVIEW-20261216b.md` (records of the rolled-back
+work); they survive in git history.
+
+The UD-Q4_K_XL load fix is NOT part of the rollback: `DenseCopy`,
+`HcInjectUpload::kDequantQ5_K` and the IQ4_NL embedding re-encode survive
+(re-verified: the Swift Q4_K_XL trunk + Q5_K MTP sidecar load and generate),
+and `8e00dae92`'s #1861 aging (`src/cli/serve`) was untouched. The WIP also
+carried the NPU Qwen4 slice work, committed with the revert (see `npu.md`).
+
+Verification on the committed tree: `cpu-test` qwen38_flash_next 8/8, full
+`gpu-test` `gufo.exe` build clean, smoke `bench -p 64 -n 8` (pp64 645.68,
+tg8 59.02 tok/s) and a sampled `--think on` prompt run. The open
+validate-prefill depth-divergence lead (rmse 0.54/0.67/0.94 at
+512/2048/4096 vs upstream's 0.55/0.51/0.40) is carried in
+[EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat. The
+rolled-back cells are re-port candidates if a later baseline wants them.
 
 ## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection)
 

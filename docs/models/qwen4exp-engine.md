@@ -60,7 +60,7 @@ SSM value dimension`, and so on).
 | `kernels/rocm/executor.*` | Per-layer GPU execution and fast-path selection |
 | `kernels/rocm/batch.*` | Batched MTP/GDN helpers |
 | `kernels/rocm/kernels.hip.cpp` | Generic and specialized HIP kernels |
-| `kernels/npu/*` | Optional NPU lanes; exact-geometry gated |
+| `kernels/npu/*` | Optional NPU lanes; geometry-gated, Qwen4 pads K=2048 to 2560; 2 slices default, measured neutral to ~7% slower above it |
 
 The loader reads every tensor header before allocating device buffers, so a
 name, shape or format mismatch fails during load with the tensor name.
@@ -99,16 +99,17 @@ model may need to re-encode a format that no production kernel reads.
 
 | Tensor class | Formats accepted by the binder | HIP load behavior |
 | --- | --- | --- |
-| Dense projections | Q8_0, Q5_K, Q6_K, BF16, F16, F32 | Q8_0/Q5_K/BF16/F16/F32 read directly; dense Q6_K is not a production kernel format |
+| Dense projections | Q8_0, Q5_K, Q6_K, BF16, F16, F32 | Q8_0/BF16/F16/F32 read directly; Q5_K re-encodes to Q8_0 (Qwen4 UD-Q4_K_XL MTP block); dense Q6_K is not a production kernel format |
 | Routed experts | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ3_S, IQ4_XS, IQ4_NL | Q6_K down experts re-encode to Q8_0; other formats read directly |
-| Token embedding / output | Q8_0, Q5_K, Q6_K, BF16, F16, F32 | Q5_K/Q6_K re-encode to Q8_0 because the embedding path's `SmallType` is BF16/F16/Q8_0/F32 |
-| HC mixers | Q8_0, Q5_K, BF16, F16, F32 | read directly |
+| Token embedding / output | Q8_0, Q5_K, Q6_K, IQ4_NL, BF16, F16, F32 | Q5_K/Q6_K/IQ4_NL re-encode to Q8_0 because the embedding path's `SmallType` is BF16/F16/Q8_0/F32 |
+| HC mixers | Q8_0, Q5_K, BF16, F16, F32 | Q8_0/BF16/F16/F32 read directly; Q5_K down/up re-encode to Q8_0 and the inject dequantizes to F32 |
 | PLE table | IQ4_NL, Q8_0, BF16 | read directly from the PLE shard |
 | `ssm_conv1d` | F32 | read directly |
 | `ple_conv1d` | F32, F16 | F16 widens to F32 at load (`PleConv` reads F32) |
 
-Qwen4-35B-A3B exercises the new rows: Q5_K token embedding, Q5_K dense/HC
-tensors, Q6_K routed down experts, and F16 `ple_conv1d` (widened exactly to F32
+Qwen4-35B-A3B exercises the new rows: UD-Q4_K_M has a Q5_K token embedding,
+while UD-Q4_K_XL has an IQ4_NL token embedding and Q5_K MTP dense/HC tensors;
+both have Q6_K routed down experts and F16 `ple_conv1d` (widened exactly to F32
 on the host for both the HIP load and the CPU reference). The re-encoding adds
 about 0.7 GiB of device memory and introduces Q8_0 rounding in those tensors;
 it is not bit-identical to a hypothetical Q6_K/Q5_K kernel.
@@ -130,7 +131,7 @@ only the Qwen3.8 geometry and therefore do not run for Qwen4.
 | HC / SSM tiled paths | hidden 2560/2048, rank 320/256, SSM rows 16384/12288 | both profiles |
 | Routed expert fused gate/up | `hidden % 256 == 0`, `expert_ff % 64 == 0` | passes (2048 / 512) |
 | Router top-k | up to 512 experts | passes (256) |
-| NPU lanes | exact old geometry and 24 heads | falls back to GPU |
+| NPU lanes | pinned K=2560 kernel, token block 4096 | both profiles; Qwen4's K=2048 rows are zero-padded, so z slices 4 plus optional qkv slices apply |
 
 Do not extend a fast path before the generic path passes load and generation for
 the new profile. The generic attention fallback is the correctness reference for

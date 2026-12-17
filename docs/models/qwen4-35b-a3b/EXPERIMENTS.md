@@ -37,48 +37,27 @@ Adding Q5_K there would touch every embedding consumer for one tensor. The
 conversion costs about 0.2 GiB and a small amount of rounding. A native Q5_K
 embedding path remains future work if the memory or accuracy becomes material.
 
-## Native Q6_K routed-down experts
+## Q6_K routed-down experts to Q8_0
 
-**Tried first:** re-encode the eight Q6_K `ffn_down_exps` tensors to Q8_0 at
-load, because no production routed kernel read Q6_K (the first smoke test
-failed at `blk.32.ffn_down_exps.weight`). **Chosen 2026-12-16:** decode Q6_K
-natively in the routed kernels and drop the re-encode.
+**Tried:** leave Q6_K for the generic routed kernel. **Chosen:** re-encode the
+eight Q6_K `ffn_down_exps` tensors to Q8_0.
 
-The general routed WMMA kernel grew a Q6_K branch (two code planes per block,
-packed `d` halves, 64-row tiles) plus the MMQ and vector tiers, mirroring the
-Q4_K/Q5_K plumbing; upstream's separate 128-row down kernel was not needed
-because the 64-row and 48-row tiles stay bit-identical at the model shape
-(2048x512). The routed ops test pins the vector tier to F64 dots over the
-q8_1 activations and the tile widths to each other. Same-day A/B: pp2048 +4%,
-MTP tg128 +8%, AR tg128 within noise, load 22 s -> 11 s, and the re-encode's
-~0.5 GiB of device memory and rounding are gone; native logits are the exact
-Q6_K weights. See [benchmarks](BENCHMARKS.md).
+No production routed kernel reads Q6_K; the first smoke test failed at
+`blk.32.ffn_down_exps.weight`. Conversion reuses the existing Q6_K row
+dequantizer with expert-major addressing. Q8_0 is accepted by `WmmaExperts`
+and the generic path. Cost is about 0.5 GiB plus rounding, deterministic per
+load.
 
-## Wide-prefill WMMA block scoring, with exact-selection repair
+A native Q6_K routed decode (`6a60361a`, chosen 2026-12-16: pp2048 +4%, MTP
+tg128 +8%, AR within noise, load 22 s -> 11 s) was reverted 2026-12-17 with
+the Splice/WMMA kernel rollback (`b5dcdd5c4`); the re-encode is the current
+state. See the revert entry in
+[LINUX-PERF-PORT.md](../../LINUX-PERF-PORT.md).
 
-**Tried:** keep the scalar FP32 indexer scorer for wide prefill. **Chosen
-2026-12-16:** port upstream `858548287`'s F16 WMMA block scorer for wide
-prefill (`10e3a167`), then complete it with upstream #1928 (`4ec24c679`)'s
-exact-selection repair, which the ported branch predates.
-
-Upstream measured a bit-exact FP32 LDS-tiled rewrite of the same scorer as a
-regression, so the scalar kernel is compute-bound and F16 queries are the win.
-The WMMA scores are ~5e-3 (relative) from the F32 sums, so shipping the scorer
-without the repair risks silent top-k boundary flips at depth; the repair
-records each key dimension's largest F16 magnitude (`key_max`), bounds every
-score's error from it, and rescores the threshold band exactly with the scalar
-routine — the selection equals the exact scorer's bit for bit, with band
-overflow rescoreing the whole span. The ported branch's tiling is replaced by
-#1928's 32-row workgroups with 128-key LDS-staged chunks, and the gate is
-internal (`n_tokens > 8`), so decode and draft verification (8 rows at the
-default 7 draft tokens) stay on the scalar kernel and decode output is
-bit-identical. Local same-session A/B: the repair keeps every prefill cell at
-or above the scalar base (pp32768 +0.5%, pp131072 +2.0%) and gives back
-≤0.8% of the no-repair port's numbers. `--validate-prefill 512` is identical
-to the base arm (rmse 0.5386, cosine 0.9909) and a greedy 64-token continuation
-is byte-identical to the pre-port binary. The 131072-token prefill completes on
-this tree; upstream's larger wins (pp131072 +5.1%) sit on their faster prefill
-base. See [benchmarks](BENCHMARKS.md).
+A wide-prefill WMMA block scorer with the #1928 exact-selection repair
+(`10e3a167`/`095ece239`, 2026-12-16: pp32768 +0.5%, pp131072 +2.0% over the
+scalar base, `--validate-prefill 512` identical) was reverted with the same
+rollback; the scalar FP32 scorer is the current state.
 
 ## Qwen4 fast paths
 
@@ -155,55 +134,20 @@ No old profile value, tensor name fallback or Qwen35 tokenizer branch was
 removed. The config test still covers the old profile. A full Qwen3.8 run is a
 release check, not a reason to duplicate code paths during the port.
 
-## Router projection and top-k fusion
+## Quality caveat (pre-existing): validate-prefill divergence at depth
 
-**Tried:** port mikealanni `3a23ee62` (`RouterFused`): for 1–8 decode rows the
-router projection and its top-k selection run in one launch, saving one launch
-per layer (40 per token). **Chosen:** retain. The projection and softmax/top-k
-bodies are shared with the existing `SmallGemm`/`RouterTopK` kernels, so logits,
-ids and weights are bit-identical; tests cover F32/F16/BF16, widths 1–8,
-aligned and scalar paths, guards, replay and uncovered-shape rejection. Local
-UD-Q4_K_XL `-p 2048 -n 128`: AR tg128 62.89→63.18 tok/s (+0.46%, 5 reps), MTP
-tg128 78.52→78.99 (+0.60%, 5 reps); depth 8192/32768 within noise; prefill
-unchanged.
-
-**Rejected:** cooperative 4 KB LDS F16/BF16 `SmallGemm` (upstream #1937
-`bfcd8e8c`). The fork's tokens-specialized `kWhole` vector path was faster at
-every runtime shape (e.g. BF16 8192×2048 n=1 42.2 µs vs 49.7 µs), and full-model
-AR/MTP regressed about 2%, so the route was deleted.
-
-## WMMA wide-prefill attention: gate on causal extent, not mask stride
-
-**Tried:** porting upstream's multi-pass wide-prefill attention kernel.
-**Chosen 2026-12-16:** fix the fork's existing WMMA attention gate so wide
-prefills reach it (`650126d19`).
-
-After the block-scorer repair (`095ece239`), wide prefills still ran per-token
-attention: `WmmaCausalAttention` refused every masked launch whose
-`mask_words` exceeded the 2048-word LDS union, but `mask_words` is the
-model-wide mask row stride — 8192 words for this GGUF's 1048576-token
-`context_length` — not the capacity the kernel uses. The union kernel's mask
-reads are bounded by the launch's causal extent, and the union holds at most
-2048 words, so gating on the extent (`ceil(ceil((start_pos + n_tokens) /
-ratio) / 32)`) accepts exactly the launches that fit. An old accepted launch
-is always still accepted; sessions beyond 262144 tokens are still refused.
-
-Traced runs gained `ph-attncore` marks on all 20 QSA layers (previously
-zero); masked prefill cells gained +41–74%, to within 4% of an upstream-base
-`5bf9661e` binary on the same host; unmasked pp2048 and tg128 run different
-code paths and are unchanged. The attention unit tests (16-head Qwen4
-geometry, dense/masked/sparse, worst error 3.3e-4) and the bit-exact
-select-ops test pass unchanged. `--validate-prefill 512` is bit-identical to
-the pre-fix binary (all rows dense at 512). See [benchmarks](BENCHMARKS.md).
-
-**Quality caveat, pre-existing:** `--validate-prefill` rmse against the
-sequential reference grows with depth in this tree (0.54 at 512, 0.67 at 2048,
-0.94 at 4096) while an upstream-base binary shrinks (0.55, 0.51, 0.40). The
-divergence predates the gate fix — the pre-fix binary already shows 0.82 at
-4096 with no sparse-WMMA involvement — and the fix moves the 4096 cell from
-over the repo's max-error gate (5.03) to passing (4.82). The root cause of
-the fork's batch-vs-reference divergence at depth is still open; it is the
-next quality-axis item.
+`--validate-prefill` rmse against the sequential reference grows with depth in
+this tree (0.54 at 512, 0.67 at 2048, 0.94 at 4096) while an upstream-base
+binary shrinks (0.55, 0.51, 0.40). The divergence predates the causal-extent
+gate fix (since reverted with the 2026-12-17 kernel rollback, `b5dcdd5c4`) —
+the pre-fix binary already shows 0.82 at 4096 with no sparse-WMMA involvement —
+and the fix had moved the 4096 cell from over the repo's max-error gate (5.03)
+to passing (4.82). A router projection + top-k fusion (`RouterFused`,
+mikealanni `3a23ee62`, 2026-12-16: AR tg128 +0.46%, MTP tg128 +0.60%) and the
+WMMA wide-prefill attention causal-extent gate (`650126d1`, 2026-12-16: masked
+prefill cells +41-74%) were ported the same day and reverted with the same
+rollback. The root cause of the fork's batch-vs-reference divergence at depth
+is still open; it is the next quality-axis item.
 
 ## Qwen4 UD-Q4_K_XL load + MTP Q5_K sidecar support
 
@@ -252,6 +196,8 @@ been validated.
 committed RouterFused/native-Q6_K/WMMA-scorer work and carries unmeasured
 NPU and #1861 changes); the stash's `Experts()` Q6_K→Q8_0 re-encode
 (undoes `6a60361a6`); `DenseCopy` on the stackable paths (never fires).
+(2026-12-17 update: the WIP was committed as `b5dcdd5c4` — the perf reverts
+and NPU slices are now the tree's state; #1861 aging landed in `8e00dae92`.)
 
 **Validation (2026-12-17, `build/release/gufo.exe`, greedy `-t 0`,
 UD-Q4_K_XL explicit shard-1 path):**
@@ -263,7 +209,9 @@ UD-Q4_K_XL explicit shard-1 path):**
 - Repo gate in the recorded form (`bench --validate-prefill N -n 0`):
   512 → 0.538586 / 0.990891 / 3.017, 2048 → 0.671107 / 0.989889 / 3.739,
   4096 → 0.941133 / 0.981521 / 4.822 — bit-identical to the 2026-12-16b
-  table and passing the repo gate at every depth. Cell-form caveat:
+  table (that review was deleted with the 2026-12-17 rollback; these values
+  are the surviving record) and passing the repo gate at every depth.
+  Cell-form caveat:
   `--validate-prefill 64` together with `-p 2048 -n 16` is *not* a
   recorded cell and reads ~0.91 rmse; the recorded cells are
   `--validate-prefill N -n 0`.
@@ -276,5 +224,22 @@ deterministic per load), like the Q5_K/Q6_K embedding re-encodes already
 on record. The depth-divergence lead above is pre-existing and reproduced
 bit-for-bit here — still open. The Swift Q4_K_XL artifact's IQ3_S
 embedding remains unloadable (out of scope). The `stash@{0}` load/MTP-fix
-content is superseded by this change; its remaining WIP (perf reverts,
-NPU slices, #1861 aging) is untouched.
+content is superseded by this change; its remaining WIP landed 2026-12-17
+(the perf reverts and NPU slices in `b5dcdd5c4`; #1861 aging in
+`8e00dae92`).
+
+## NPU prefill: opt-in, two slices by default
+
+**Tried:** offloading 6 and 8 tail slices of the fused SSM projection to the
+NPU, then 4 and 2. **Chosen:** keep NPU opt-in and default the 2048-wide
+profile to 2 slices when `GUFO_NPU_SLICES` is not set.
+
+The lane already overlaps with the GPU prefix, but the pinned AIE kernel is
+2560 wide and Qwen4 pads 2048, so per useful row it is slower than the GPU.
+At 2 slices the GPU prefix always reaches the fence first (`stall_ms=0`) and
+pp is neutral (2212 vs 2223-2235 on pp8192; 2177 vs 2175-2180 on pp16384).
+At 6 slices the NPU is the critical path: the GPU waits ~209 ms per 8192
+token request and pp drops ~7%; 8 slices lose ~12%. Using both engines does
+not add throughput, because the projection is split, not duplicated, and the
+NPU half is slower. An explicit `GUFO_NPU_SLICES` still overrides the
+default for experiments.
