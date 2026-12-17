@@ -220,21 +220,22 @@ function New-GufoRecord($File, [string]$Repo, [string]$Snapshot, $Header, [int64
     $record.Note = "draft for $base"
   } elseif ($arch -eq "qwen4exp") {
     # Qwen4-35B-A3B (embedding 2048) carries nextn layers in the TARGET too, so
-    # "has nextn" cannot mean "is a draft" there: a qwen4exp file that is not a
-    # Flash-Next draft (embedding 2048) is the Qwen4 A3B target itself.
-    if ($nextn -gt 0 -and $embedding -ne 2048) {
+    # "has nextn" cannot mean "is a draft" there. A standalone MTP repeats the
+    # trunk geometry (block_count 41) but stores only the nextn block's ~32
+    # tensors, unlike the ~900-tensor target.
+    $tensorCount = [int](Get-HeaderValue $Header "gguf.tensor_count" 0)
+    $sidecarOnly = $nextn -gt 0 -and $tensorCount -gt 0 -and $tensorCount -le 64
+    if ($nextn -gt 0 -and ($embedding -ne 2048 -or $sidecarOnly)) {
       $record.Kind = "mtp"
-      $record.Family = "fn"
+      $record.Family = if ($embedding -eq 2048) { "a3b" } else { "fn" }
     } elseif ($embedding -eq 2048) {
-      # a sidecar MTP file has no trunk layers of its own
-      if ($nextn -gt 0 -and [int](Get-HeaderValue $Header "$arch.block_count" 0) -le $nextn) {
-        $record.Kind = "mtp"
-        $record.Family = "a3b"
-      } else {
-        $record.Kind = "target"
-        $record.Family = "a3b"
-        $record.HasMtp = $nextn -gt 0
-      }
+      $record.Kind = "target"
+      $record.Family = "a3b"
+      $record.HasMtp = $nextn -gt 0
+      # Both local copies are the same model; the Swift header says
+      # general.name "Src", so they share one name here.
+      $name = "Qwen4-35B-A3B"
+      $record.Name = $name
     } else {
       $record.Kind = "target"
       $record.Family = "fn"
@@ -279,6 +280,11 @@ function Get-GufoFamilyInfo([string]$Family) {
 # Model id a target is served under: HF cache file -> <repo>:<quant>, else
 # <org from general.repo_url>/<general.name>, else the family default.
 function Get-GufoServedName($Target) {
+  # One model id for every Qwen4-35B-A3B copy: the Swift header carries no
+  # repo_url, so the generic rule would fall back to the family default.
+  if ($Target.Arch -eq "qwen4exp" -and $Target.Family -eq "a3b") {
+    return "unsloth/Qwen4-35B-A3B"
+  }
   $served = (Get-GufoFamilyInfo $Target.Family).ServedName
   if ([string](Get-HeaderValue $Target.Header "general.repo_url" "") -match 'huggingface\.co/([^/]+)') {
     $served = "$($Matches[1])/$($Target.Name)"
@@ -287,19 +293,25 @@ function Get-GufoServedName($Target) {
   $served
 }
 
-# Candidates for a target, best first: same download, then made for this
-# model by name. Any Flash-Next MTP file fits any Flash-Next target; DFlash2
-# drafts and vision sidecars must come with the target or name it, and
-# sidecars must be BF16.
+# Candidates for a target, best first: same download, then inside the target's
+# own folder tree, then made for this model by name. Any Flash-Next MTP file
+# fits any Flash-Next target; DFlash2 drafts and vision sidecars must come with
+# the target or name it, and sidecars must be BF16.
 function Get-GufoCompanions($Target, $All, [string]$Kind) {
   $candidates = @($All | Where-Object {
     $_.Kind -eq $Kind -and $_.MissingShards.Count -eq 0 -and $(
       if ($Kind -eq "mtp") { $_.Family -eq $Target.Family -and $_.Embedding -eq $Target.Embedding }
       else { $_.Embedding -eq $Target.Embedding })
   })
+  # The same sidecar ships with more than one copy of a model (Swift and
+  # unsloth Qwen4 both carry the Q5_K MTP); use the one next to the trunk.
+  $targetDir = Split-Path $Target.Path -Parent
+  $targetRoot = Split-Path $targetDir -Parent
   $scored = foreach ($candidate in $candidates) {
     $score = 0
     if ($Target.Repo -and $candidate.Repo -eq $Target.Repo) { $score += 100 }
+    if ($candidate.Path.StartsWith($targetDir + "\", [StringComparison]::OrdinalIgnoreCase)) { $score += 60 }
+    elseif ($candidate.Path.StartsWith($targetRoot + "\", [StringComparison]::OrdinalIgnoreCase)) { $score += 40 }
     if ($candidate.MatchName -and $Target.MatchName -and
         ($candidate.MatchName.StartsWith($Target.MatchName) -or $Target.MatchName.StartsWith($candidate.MatchName))) { $score += 50 }
     if ($candidate.FileName -match "(?i)shared") { $score += 10 }

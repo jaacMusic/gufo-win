@@ -256,16 +256,25 @@ function Get-TargetPlanBase($Target) {
       } else { $note = "no DFlash2 draft found, so decode is plain (about half the speed): $($info.DraftDownload)" }
     }
     "a3b" {
-      $drafts = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record })
+      $qwen4 = $Target.Arch -eq "qwen4exp"
+      $drafts = @(Get-GufoCompanions $Target $all $(if ($qwen4) { "mtp" } else { "dflash" }) | ForEach-Object { $_.Record })
       $vision = @(Get-GufoCompanions $Target $all "mmproj" | ForEach-Object { $_.Record }) | Select-Object -First 1
       $extras = @("--mtp-policy", "survival", "--mtp-draft-vocab", "latin")
-      if ($Target.HasMtp) {
+      if ($qwen4) {
+        # The target's in-file nextn block still requires --mtp-model.
+        if ($drafts.Count -gt 0) {
+          $modes += @{ Label = "MTP 6 + survival + Latin draft vocab + prompt lookup (fastest measured)"; Draft = $true; Env = @{}
+            Spec = @("--speculative", "mtp", "--mtp-model", "{draft}", "--draft-tokens", "6") + $extras + "--prompt-lookup" }
+          $modes += @{ Label = "MTP 6 + survival + Latin draft vocab"; Draft = $true; Env = @{}
+            Spec = @("--speculative", "mtp", "--mtp-model", "{draft}", "--draft-tokens", "6") + $extras }
+        }
+      } elseif ($Target.HasMtp) {
         $modes += @{ Label = "MTP 6 + survival + Latin draft vocab + prompt lookup (fastest measured)"; Draft = $false; Env = @{}
           Spec = @("--speculative", "mtp", "--draft-tokens", "6") + $extras + "--prompt-lookup" }
         $modes += @{ Label = "MTP 6 + survival + Latin draft vocab"; Draft = $false; Env = @{}
           Spec = @("--speculative", "mtp", "--draft-tokens", "6") + $extras }
       }
-      if ($drafts.Count -gt 0) {
+      if (-not $qwen4 -and $drafts.Count -gt 0) {
         $modes += @{ Label = "DFlash2 7 + survival + Latin draft vocab + prompt lookup"; Draft = $true; Env = @{}
           Spec = @("--speculative", "dflash2", "--dflash-model", "{draft}", "--draft-tokens", "7") + $extras + "--prompt-lookup" }
       }
@@ -399,7 +408,7 @@ $state = @{
   Log = $false
   Extra = ""
 }
-$canSessions = $target.Family -eq "27b"
+$canSessions = $target.Family -eq "27b" -or $target.Arch -eq "qwen4exp"
 $samplerOn = @(
   $(if ($null -ne $target.Sampler.Temperature) { $target.Sampler.Temperature } else { 1.0 }),
   $(if ($null -ne $target.Sampler.TopP) { $target.Sampler.TopP } else { 0.95 }),
@@ -477,7 +486,7 @@ $sampling = if ($state.Think -eq "on") {
   @("--temperature", "0.7", "--top-p", "0.8", "--top-k", "20", "--min-p", "0")
 }
 $server = @("serve", "--host", $state.Host, "--port", "$($state.Port)", "--sessions", "$($state.Sessions)")
-if ($base.Vision) { $server += @("--max-request-bytes", "33554432") }   # base64 images next to a long chat
+if ($base.Vision) { $server += @("--max-request-bytes", "134217728") }   # 64 images: base64 inflates 80 MiB to ~107 MiB
 $llm = @("llm", "--model", $target.Path, "--served-model-name", $info.ServedName,
   "--context", "$($state.Context)", "--max-output-bytes", "8388608", "--think", $state.Think) + $sampling
 $llm += @($mode.Spec | ForEach-Object { if ($_ -eq "{draft}") { $state.Draft.Path } else { $_ } })

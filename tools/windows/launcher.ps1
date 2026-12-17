@@ -33,13 +33,24 @@ param(
   # Scripted runs: full path of one GGUF. It becomes the only menu entry, so
   # `-Keys 1E` starts it whatever its position in the full list.
   [string]$Model = "",
+  # MTP draft head for this launch (gufo --mtp-model). Overrides discovery:
+  # the console pins the model's own MTP\ sidecar, or a file the user picked
+  # when that folder is empty. Empty = the menu/inventory choice.
+  [string]$MtpModel = "",
+  # Run the MTP layers inside the model GGUF instead of a sidecar (drops
+  # --mtp-model). Only models that carry them; Qwen4 needs the sidecar.
+  # Mutually exclusive with -MtpModel.
+  [switch]$MtpInModel,
   # Looped recurrent-depth adapter (gufo --loop-adapter): ckpt_final.safetensors
   # with its JSON sidecar beside it. 0 passes = the checkpoint's num_passes.
   [string]$LoopAdapter = "",
   [ValidateRange(0, 8)] [int]$LoopPasses = 0,
   # Loop4-HC prompt split (gufo --loop-prompt-split): stock pass-0 prefill,
   # loop only on generated tokens.
-  [switch]$LoopPromptSplit
+  [switch]$LoopPromptSplit,
+  # Draft tokens per step for speculative decoding (gufo --draft-tokens).
+  # 0 = the launcher's own per-family defaults (6/7/3). Console-settable.
+  [ValidateRange(0, 64)] [int]$DraftTokens = 0
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "inventory.ps1")
@@ -166,20 +177,14 @@ function Get-Option($Target) {
     "fn" { $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "MTP" } }
     "27b" { $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "DFlash2" } }
     "a3b" {
-      if ($Target.HasMtp) { $draftKind = "MTP" }
+      if ($Target.Arch -eq "qwen4exp") {
+        # The in-file nextn block is not enough: serve requires --mtp-model.
+        $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1
+        if ($draft) { $draftKind = "MTP" }
+      } elseif ($Target.HasMtp) { $draftKind = "MTP" }
       else {
         $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1
         if ($draft) { $draftKind = "DFlash2" }
-      }
-      # Qwen4 A3B: its own MTP sidecar (named after the model) over the in-file layer.
-      # Picked by name under the model's folder whatever the inventory could read
-      # from it; an empty placeholder (0 bytes) is skipped until it is downloaded.
-      if ($Target.Arch -eq "qwen4exp") {
-        $root = Split-Path (Split-Path $Target.Path -Parent) -Parent
-        $mtp = @(Get-ChildItem -LiteralPath $root -Recurse -Depth 2 -Filter "*$($Target.Name)*.gguf" -File -ErrorAction SilentlyContinue |
-          Where-Object { $_.FullName -ne $Target.Path -and $_.Length -gt 0 -and $_.Name -notmatch "-\d{5}-of-\d{5}\.gguf$" } |
-          Sort-Object Length | Select-Object -First 1)
-        if ($mtp) { $draft = [pscustomobject]@{ Path = $mtp[0].FullName; FileName = $mtp[0].Name; Bytes = $mtp[0].Length }; $draftKind = "MTP" }
       }
     }
   }
@@ -197,11 +202,39 @@ function Get-Option($Target) {
     if ((Get-GufoFit (Get-GufoMemoryEstimate $Target $candidate 1 $draft) $memory) -ne "fits" -and $candidate -ne $contexts[0]) { break }
     $context = $candidate
   }
-  [pscustomobject]@{ Target = $Target; Info = $info; Draft = $draft; DraftKind = $draftKind; Vision = $vision
+  [pscustomobject]@{ Target = $Target; Info = $info; Draft = $draft; DraftKind = $draftKind; DraftSelf = $false; Vision = $vision
     Contexts = $contexts; Context = $context; Key = "$($Target.Family)|$($Target.FileName)" }
 }
 
 $options = @($targets | ForEach-Object { Get-Option $_ })
+
+# The console pins the draft head: the model's own MTP\ sidecar, or a file the
+# user browsed when that folder is empty. Override discovery for this launch.
+if ($MtpModel) {
+  if (-not (Test-Path -LiteralPath $MtpModel -PathType Leaf)) {
+    Write-Host "draft head not found: $MtpModel" -ForegroundColor Red; exit 1
+  }
+  $mtpFile = Get-Item -LiteralPath $MtpModel
+  if ($mtpFile.Length -eq 0) { Write-Host "draft head is empty: $MtpModel" -ForegroundColor Red; exit 1 }
+  foreach ($o in $options) {
+    $o.Draft = [pscustomobject]@{ Path = $mtpFile.FullName; FileName = $mtpFile.Name; Bytes = $mtpFile.Length }
+    $o.DraftKind = "MTP"
+  }
+}
+# The console can ask for the MTP layers inside the model GGUF instead of a
+# sidecar. serve still requires --mtp-model, and the nextn block lives in the
+# trunk file itself (a3b/qwen4exp), so name the trunk as the head. fn has none.
+if ($MtpInModel) {
+  if ($MtpModel) { Write-Host "-MtpInModel and -MtpModel are mutually exclusive" -ForegroundColor Red; exit 1 }
+  foreach ($o in $options) {
+    if ($o.Target.Family -ne "a3b" -or -not $o.Target.HasMtp) {
+      Write-Host "no in-model MTP layers: $($o.Target.Name) needs an MTP sidecar" -ForegroundColor Red; exit 1
+    }
+    $o.Draft = $null
+    $o.DraftSelf = $o.Target.Arch -eq "qwen4exp"   # --mtp-model <trunk>
+    $o.DraftKind = "MTP"
+  }
+}
 $gpu = if ($memory.GpuName) { "$($memory.GpuName), $($memory.DedicatedGiB) GB GPU memory" } else { "no Radeon GPU found" }
 
 function Show-Models {
@@ -283,7 +316,7 @@ function New-Plan($o, $f) {
   $hostName = if ($f.Lan) { "0.0.0.0" } else { "127.0.0.1" }
   $server = @("serve", "--host", $hostName, "--port", "$(if ($Port) { $Port } else { 8888 })",
     "--sessions", "$(if ($Sessions) { $Sessions } else { 1 })")
-  if ($f.Vision) { $server += @("--max-request-bytes", "33554432") }   # base64 images next to a long chat
+  if ($f.Vision) { $server += @("--max-request-bytes", "134217728") }   # 64 images: base64 inflates 80 MiB to ~107 MiB
   $llm = @("llm", "--model", $t.Path, "--served-model-name", $o.Info.ServedName, "--context", "$(if ($Context) { $Context } else { $f.Context })",
     "--max-output-bytes", "8388608", "--think", $(if ($f.Think) { "on" } else { "off" })) + $sampling
   if ($script:ReasoningEffort -and $exeHelp -match '--reasoning-effort') { $llm += @("--reasoning-effort", $script:ReasoningEffort) }
@@ -293,20 +326,22 @@ function New-Plan($o, $f) {
   $vars = [ordered]@{}
   $labels = @()
   if ($f.Spec -and $o.DraftKind) {
+    $dt = if ($script:DraftTokens) { "$script:DraftTokens" }   # else per-family defaults below
     $rest = @()
     switch ($family) {
-      "fn" { $llm += @("--speculative", "mtp", "--mtp-model", $o.Draft.Path) }
+      "fn" { $llm += @("--speculative", "mtp", "--mtp-model", $o.Draft.Path); if ($dt -and $exeHelp -match '--draft-tokens') { $llm += @("--draft-tokens", $dt) } }
       "27b" {
         $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path)
         # DFlash2 keeps its 3-draft cap; lookup copies run up to 7.
-        if ($f.Lookup) { $llm += @("--draft-tokens", "7"); $vars["GUFO_QWEN27_LOOKUP"] = "3" } else { $llm += @("--draft-tokens", "3") }
+        if ($f.Lookup) { $llm += @("--draft-tokens", $(if ($dt) { $dt } else { "7" })); $vars["GUFO_QWEN27_LOOKUP"] = "3" } else { $llm += @("--draft-tokens", $(if ($dt) { $dt } else { "3" })) }
       }
       "a3b" {
         if ($o.DraftKind -eq "MTP") {
-          $llm += @("--speculative", "mtp", "--draft-tokens", "6")
-          if ($o.Draft) { $llm += @("--mtp-model", $o.Draft.Path) }
+          $llm += @("--speculative", "mtp", "--draft-tokens", $(if ($dt) { $dt } else { "6" }))
+          if ($o.DraftSelf) { $llm += @("--mtp-model", $o.Target.Path) }
+          elseif ($o.Draft) { $llm += @("--mtp-model", $o.Draft.Path) }
         }
-        else { $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path, "--draft-tokens", "7", "--min-draft-tokens", "1") }
+        else { $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path, "--draft-tokens", $(if ($dt) { $dt } else { "7" }), "--min-draft-tokens", "1") }
       }
     }
     $labels += $o.DraftKind

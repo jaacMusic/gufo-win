@@ -166,9 +166,9 @@ if ($Draft -ne "off" -and $Mode -eq "serve") {
 }
 
 if ($Mode -eq "serve") {
-  # 32 MiB requests: base64 images next to a long conversation.
+  # 128 MiB requests: 64 images at 80 MiB encoded inflate to ~107 MiB in base64.
   $arguments = @("serve", "--host", $BindHost, "--port", "$Port", "--sessions", "$Sessions",
-    "--max-request-bytes", "33554432",
+    "--max-request-bytes", "134217728",
     "llm", "--model", $model, "--served-model-name", $ServedName,
     "--context", "$Context", "--max-output-bytes", "8388608",
     "--think", $Think) + $sampling + $speculative

@@ -1,4 +1,4 @@
-# Resumable, parallel download of unsloth/Qwen4-35B-A3B-GGUF (qwen4exp) for gufo.
+# Resumable, parallel download of ukisai/Swift-Qwen4-35B-A3B-GGUF for gufo.
 #
 # Each file is pulled as independent 1 MiB byte ranges under <Dest>\.parts with
 # $Workers curl processes at once, so a rerun fetches only the missing or short
@@ -7,20 +7,25 @@
 # An exclusive lock keeps it to one run, which lets Task Scheduler keep
 # relaunching it after a drop, a reboot or a killed shell.
 param(
-  [string]$Quant = 'UD-Q4_K_M',
-  [string]$Revision = '85a51187d937d87d799be9a10fa30732ee31432c',
-  [string]$Dest = "$env:USERPROFILE\models\qwen4-35b-a3b",
+  [string]$Quant = 'Q4_K_XL',
+  [string]$Revision = '660ec6cb76afef682697c24d03c331ee2d9c0d05',
+  [string]$Dest = "$env:USERPROFILE\models\qwen4-35b-a3b-swift",
   [int]$Workers = 16
 )
 $ErrorActionPreference = 'Stop'
-$Repo = 'unsloth/Qwen4-35B-A3B-GGUF'
+$Repo = 'ukisai/Swift-Qwen4-35B-A3B-GGUF'
 $chunk = [int64]1MB    # Int64: [math]::Min must not pick the Int32 overload on 20 GB files. One dropped range costs at most 1 MB.
 
 New-Item -ItemType Directory -Force $Dest | Out-Null
 $partsRoot = Join-Path $Dest '.parts'
 New-Item -ItemType Directory -Force $partsRoot | Out-Null
 try { $lock = [IO.File]::Open((Join-Path $partsRoot 'fetch.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
-catch { Write-Host 'another fetch is already running'; exit 0 }
+catch {
+  # A live instance owns the parts; say so on screen and in the log, since detached runs have no console.
+  Write-Host "another fetch is already running, exiting" -ForegroundColor Yellow
+  Add-Content -Path (Join-Path $partsRoot 'fetch.log') -Value ("{0}  another fetch is already running, exiting" -f (Get-Date).ToString('HH:mm:ss'))
+  exit 0
+}
 
 function Say($m, $color = 'Gray') {
   $line = "{0}  {1}" -f (Get-Date).ToString('HH:mm:ss'), $m
@@ -29,7 +34,7 @@ function Say($m, $color = 'Gray') {
   Add-Content -Path (Join-Path $partsRoot 'fetch.log') -Value $line
 }
 # A detached run has no console: failures must reach the log, and exit 1 tells Task Scheduler to relaunch.
-trap { Write-Host ''; Say "FAILED: $($_.Exception.Message)" Red; exit 1 }
+trap { Write-Host ''; Say "FAILED: $($_.Exception.Message)" Red; Add-Content -Path (Join-Path $partsRoot 'fetch.log') -Value $_.ScriptStackTrace -ErrorAction SilentlyContinue; exit 1 }
 $t0 = Get-Date
 
 # Sleep would silently pause a multi-hour transfer; hold the system awake while
@@ -41,7 +46,7 @@ $null = $power::SetThreadExecutionState(0x80000001)
 $api = "https://huggingface.co/api/models/$Repo/revision/$Revision`?blobs=true"
 try { $listing = (Invoke-RestMethod -Uri $api -TimeoutSec 60).siblings }
 catch { throw "Hub rejected $Repo@$Revision (repo moved or offline?): $($_.Exception.Message)" }
-$targets = @($listing | Where-Object { $_.rfilename -like "$Quant/*" -or $_.rfilename -eq 'mmproj-BF16.gguf' } |
+$targets = @($listing | Where-Object { $_.rfilename -like "$Quant/*" } |
   ForEach-Object { [pscustomobject]@{ n = $_.rfilename; size = [int64]$_.size; sha = if ($_.lfs) { if ($_.lfs.sha256) { $_.lfs.sha256 } else { $_.lfs.oid } } else { $null } } })
 if ($targets.Count -eq 0) { throw "no file in $Repo@$Revision matches: $Quant/*" }
 $grand = ($targets | Measure-Object size -Sum).Sum
@@ -64,7 +69,8 @@ function Stop-ProcessTree($p) {
 }
 
 function Bar($done, $total) {
-  $n = [int](30 * [math]::Min($done, $total) / $total)
+  # Both as double: an Int32 progress value beside an Int64 size makes Min pick its Int32 overload.
+  $n = [int](30 * [math]::Min([double]$done, [double]$total) / $total)
   Write-Host ('#' * $n) -ForegroundColor Green -NoNewline
   Write-Host ((('-' * (30 - $n)) + ' ')) -ForegroundColor DarkGray -NoNewline
 }
@@ -74,13 +80,24 @@ foreach ($s in $targets) {
   $idx++
   $final = Join-Path $Dest $s.n
   $marker = Join-Path $partsRoot ($s.n + '.ok')
-  if ((Test-Path $marker) -and (Test-Path $final) -and (Get-Item $final).Length -eq $s.size) {
+  $stamp = if ($s.sha) { $s.sha } else { "$($s.size)" }
+  # Sizes can match across requants, so the digest decides. A file already on disk without a
+  # marker (other tool, older layout, killed during verification) is hashed once instead of refetched.
+  $ok = (Test-Path $marker) -and (((Get-Content $marker -Raw) -replace '\s', '') -eq $stamp)
+  if (-not $ok -and (Test-Path $final) -and (Get-Item $final).Length -eq $s.size) {
+    Say "[$idx/$($targets.Count)] hashing existing $($s.n)" DarkGray
+    $ok = if ($s.sha) { (Get-FileHash -Algorithm SHA256 $final).Hash.ToLower() -eq $s.sha } else { $true }
+    if ($ok) { Set-Content -Path $marker -Value $stamp }
+    else { Say "[$idx/$($targets.Count)] stale $($s.n), fetching again" Yellow }
+  }
+  if ($ok) {
     Say "[$idx/$($targets.Count)] skip $($s.n) (already assembled)" DarkGray
     $doneAll += $s.size
     continue
   }
 
-  $partsDir = Join-Path $partsRoot $s.n
+  # Digest-tagged so a rerun after a requant starts from clean ranges instead of reassembling stale ones.
+  $partsDir = Join-Path $partsRoot ($s.n + '.' + $stamp.Substring(0, [math]::Min(12, $stamp.Length)))
   New-Item -ItemType Directory -Force $partsDir | Out-Null
   New-Item -ItemType Directory -Force (Split-Path $final) | Out-Null
   $count = [int][math]::Ceiling($s.size / $chunk)
@@ -140,12 +157,15 @@ foreach ($s in $targets) {
       $eta = if ($speed -gt 0.05) { [TimeSpan]::FromSeconds(($s.size - $total) / ($speed * 1MB)) } else { [TimeSpan]::Zero }
       $etaText = if ($speed -gt 0.05) { '{0:d\:hh\:mm\:ss}' -f $eta } else { '--:--:--' }
       # One line that overwrites itself; it must fit the window or the wrap leaves a new line every second.
-      Write-Host "`r" -NoNewline
-      Bar $total $s.size
-      $text = "{0,3:P0}  {1,6:N2}/{2,6:N2} GB  {3,6:N1} MB/s  eta {4}  [{5}/{6}] {7}" -f ($total / $s.size), ($total / 1GB), ($s.size / 1GB), $speed, $etaText, $idx, $targets.Count, (Split-Path $s.n -Leaf)
-      $room = [math]::Max(([Console]::WindowWidth - 53), 60)
-      $text = $text.PadRight($room)
-      Write-Host $text.Substring(0, $room) -NoNewline
+      # Detached runs have no console: WindowWidth throws "handle is invalid".
+      if (-not [Console]::IsOutputRedirected) {
+        Write-Host "`r" -NoNewline
+        Bar $total $s.size
+        $text = "{0,3:P0}  {1,6:N2}/{2,6:N2} GB  {3,6:N1} MB/s  eta {4}  [{5}/{6}] {7}" -f ($total / $s.size), ($total / 1GB), ($s.size / 1GB), $speed, $etaText, $idx, $targets.Count, (Split-Path $s.n -Leaf)
+        $room = [math]::Max(([Console]::WindowWidth - 53), 60)
+        $text = $text.PadRight($room)
+        Write-Host $text.Substring(0, $room) -NoNewline
+      }
     }
   }
   Write-Host ''

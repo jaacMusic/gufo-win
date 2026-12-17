@@ -63,7 +63,9 @@ __device__ unsigned ThreadIndex() {
 }
 
 // Distinct seeds keep all four dependency chains live. Uniform matrix inputs
-// give exact integer-valued reference results for every output component.
+// give exact integer-valued reference results for every output component, but
+// they are constants, so this is the operand-free ceiling: real weights run
+// about 20 % below it (docs/LOOM-REVIEW.md).
 __global__ void PeakWmmaI8(std::uint32_t* sink, int reps) {
   const i32x4 a = {0x01010101, 0x01010101, 0x01010101, 0x01010101};
   const i32x4 b = a;
@@ -90,6 +92,7 @@ __global__ void PeakWmmaI8(std::uint32_t* sink, int reps) {
 
 template<bool Bf16>
 __global__ void PeakWmmaFloat(std::uint32_t* sink, int reps) {
+  // Constants: the operand-free ceiling (see the comment above).
   using Input = std::conditional_t<Bf16, bf16x16, f16x16>;
   Input a;
   Input b;
