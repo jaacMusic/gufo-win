@@ -3911,7 +3911,11 @@ The remaining open levers are all substantial, not quick ports:
   the post-Splice tree.
 - **Qwen4 generic layers** (~20% of prefill) — the biggest lever overall, but
   hard kernel work, blocked on Q6_K-down/IQ4_XS in the WMMA fetch plan.
-- **#1829** paired HC combine — already ported (`9765b2d6`), never measured;
-  measuring needs a without-the-port A/B build.
+- ~~#1829~~ paired HC combine — **measured 2026-12-17** (isolated with
+  `git revert -n 9765b2d6`, A/B on Swift Q4_K_XL `-p 2048 -n 64 -r 2`):
+  with-port pp2048 3021.51 ± 50.19 / tg64 63.76, without-port 3046.47 ± 10.19
+  / 63.76. Prefill inside noise (the gamma/inject cache sharing is swamped by
+  the attention/FFN matmuls), decode identical (n_tokens=1, the idle half is a
+  no-op). **Port kept** — neutral, no regression signal to justify removing it.
 - #1894 (memory-pressure only), #1872 (non-English quality, 22 files), #1855
   (25-file feature build) — low value or not ports.
