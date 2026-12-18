@@ -3909,14 +3909,21 @@ The remaining open levers are all substantial, not quick ports:
 - ~~#1814~~ — **ported 2026-12-17** (`75517e279`; entry above). The Splice
   keep-vs-revert question was resolved by the rollback: the port landed on
   the post-Splice tree.
-- **Qwen4 generic layers** — Dec-8 said "~20% of prefill, 16 layers blocked on
-  Q6_K-down/IQ4_XS" (REVIEW-20261208). The native-Q6_K re-land (`1ba1416cc`)
-  added `kQ6_K` to the `WmmaExperts` down whitelist (executor.cpp:3499), so
-  Q6_K-down layers are WMMA-eligible now; the remaining blocker is **IQ4_XS
-  gate/up** (~8 layers, 0-7) — the lever is likely about half the Dec-8
-  estimate. Re-measure the generic penalty on this tree to confirm. Unlock =
-  IQ4_XS fetch/decode rewrite (hard, LDS-heavy) or requantise to Q4_K/Q5_K
-  (quality/VRAM trade-off).
+- **Qwen4 generic layers** — Dec-8's "~20% of prefill, 16 layers blocked on
+  Q6_K-down/IQ4_XS" (REVIEW-20261208) was measured on UD-Q4_K_M. Resolved
+  2026-12-17: the native-Q6_K re-land (`1ba1416cc`) added `kQ6_K` to the
+  `WmmaExperts` down whitelist (executor.cpp:3499), and counting the Swift
+  Q4_K_XL GGUF per-layer types (both shards) gives **WMMA=41 / generic=0** —
+  no IQ4_XS anywhere, hidden=2048, expert_ff=512 (the `expert_ff%256==0` Q6_K
+  guard passes). Force-generic on Swift (`return false` at the top of
+  `WmmaExperts`, `-p 2048 -n 128 -r 2`) costs pp2048 3109.52 → 2315.52 =
+  **25.5%**, decode unchanged — but that is the *total* WMMA-path value across
+  all 41 layers, **not** an unlockable-layer lever (Swift has none). The lever
+  is **UD-Q4_K_M-specific** (its blk.0-7 are IQ4_XS gate/up, ~8 residual
+  generic layers post-re-land); unlocking them needs an IQ4_XS fetch/decode
+  rewrite (hard, LDS-heavy) or requantise to Q4_K/Q5_K (quality/VRAM trade-off).
+  On the Swift benchmark artifact there is nothing to unlock — further prefill
+  gain needs faster WMMA kernels.
 - ~~#1829~~ paired HC combine — **measured 2026-12-17** (isolated with
   `git revert -n 9765b2d6`, A/B on Swift Q4_K_XL `-p 2048 -n 64 -r 2`):
   with-port pp2048 3021.51 ± 50.19 / tg64 63.76, without-port 3046.47 ± 10.19
