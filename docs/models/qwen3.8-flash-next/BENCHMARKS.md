@@ -571,3 +571,40 @@ estimate falls below `kMtpSurvivalFloor`. A verified row costs ~5 ms against
 harness, 0.25 vs 0.40, three reps each: 52.1 / 53.5 / 52.3 vs 51.0 / 53.3 /
 52.2 median tok/s - flat. The extra proposals below 0.40 are mostly rejected,
 so they only add verifier rows. Gate stays 0.40.
+
+## Release deltas, October 2026 (v0.1.0 -> v0.3.0)
+
+Historical record, moved here from the root README so the front page stays
+short.
+
+v0.2.0 landed per-stream scratch arenas for the mmq kernels, K-order BF16
+indexer projections, and occupancy-priced sampled MTP drafts, with greedy
+output byte-identical to the previous release. Interleaved A/B versus v0.1.0
+(`gufo bench -p 2048 -n 128 -r 1`, MTP):
+
+| metric | v0.1.0 | v0.2.0 | delta |
+| --- | ---: | ---: | ---: |
+| MTP tg128, depth 0 | 34.76 tok/s | 38.95 | **+12%** |
+| MTP tg128, depth 32768 | 75.62 tok/s | 79.27 | **+4.8%** |
+| MTP pp2048, depth 0 | 1588.89 tok/s | 1598.69 | +0.6% |
+| AR pp2048 / tg128 | 1619-1632 / 30.1-30.5 | 1636-1645 / 30.4-30.5 | neutral |
+| Sampled serving, 2 users, temp 1.0 | 34.53 tok/s | 36.48 | **+5.6%** |
+
+Draft acceptance was identical (63%) in the sampled A/B, so the decode gains
+are the ported fixes, not sampling luck.
+
+v0.3.0 (October 26) added Q4_1 decode weight copies - large dense Q8_0
+projections decode from a least-squares-refit Q4_1 copy - and MTP prompt
+lookup on by default. Long-context sweep, same protocol as above:
+
+| metric | v0.2.0 | v0.3.0 | delta |
+| --- | ---: | ---: | ---: |
+| MTP tg128, 8K context | 45.66 tok/s | 57.16 | **+25%** |
+| MTP tg128, 32K context | 78.81 tok/s | 96.79 | **+23%** |
+| MTP tg128, 131K context | 75.03 tok/s | 92.47 | **+23%** |
+| MTP tg128, 256K context | 72.10 tok/s | 87.71 | **+22%** |
+| AR tg128, 8K / 256K context | 28.51 / 24.21 tok/s | 33.52 / 27.35 | +18% / +13% |
+| pp2048, 8K context | 1,626.37 tok/s | 1,637.48 | +0.7% |
+
+The Q4_1 copies change decode numerics; `GUFO_DECODE_COPY=off` restores the
+exact Q8_0 path.
