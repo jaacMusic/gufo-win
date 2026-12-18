@@ -88,6 +88,15 @@ with the strict FP32 exact-reduction check) pass on the re-landed tree.
 
 ## Reviewed and not taken
 
+- **Fused GDN decode** (`46350c82`, upstream AR +0.6%): one
+  `GdnDecodeFusedKernel` (conv + norms + recurrence + epilogue as four block
+  ranges gated by `FusedDone`/`FusedWait`). Rejected on A/B — the last-exiter
+  clear lacked the `threadIdx.x == 0` guard its sibling fused kernels carry, so
+  the exit counter over-counted, `done[2]` cleared mid-storm, and lagging
+  epilogue blocks spun forever: the tg128 bench deadlocked after pp2048
+  finished. No measurable gain regardless (tg128 63.31 vs the re-landed 63.73,
+  inside the ~2% session spread). The `*Body` refactor, fused kernel and
+  `CheckFusedDecode` test were reverted.
 - **Native Q6_K output head** (+3% upstream): the UD-Q4_K_M output head is
   Q8_0, so the path would never run.
 - **F16 SSM output-projection route** (+0.6-0.9% upstream): needs an
