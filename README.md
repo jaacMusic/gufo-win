@@ -33,6 +33,12 @@ verbatim (drafts accepted 100%). Realistic mixed-prompt MTP decode at depth is
 with error bars and settings:
 [context sweep](docs/models/qwen3.8-flash-next/bench-context.html).
 
+That sweep is the last long-context one taken on this model (November 8) and has
+not been re-run on the current binary. December 2026 work is measured
+separately: Qwen4-35B-A3B is now confirmed here ([below](#qwen4-35b-a3b)), and
+Flash-Next warm follow-up turns fell from 291–320 ms to 131–157 ms
+([release notes](release-0.8.0-notes.md)).
+
 Against Bubo 0.1.1 (haloforge-labs release binary, same model snapshot, same
 `bench` calls through `tools/windows/bench-flash-next-context.ps1`, greedy,
 two repetitions, 2026-11-01):
@@ -80,9 +86,10 @@ near-tie and the two sequences drift onto different text.
 
 ## Models and benchmarks
 
-**Confirmed on this machine:** Qwen3.8-Flash-Next (adaptive MTP, images) —
-that is the model measured below. [docs/models](docs/models/README.md) and
-[docs/WINDOWS.md](docs/WINDOWS.md) also list Qwen3.8-27B (DFlash2) and
+**Confirmed on this machine:** Qwen3.8-Flash-Next (adaptive MTP, images) and
+Qwen4-35B-A3B (adaptive MTP) — those are the two models measured below.
+[docs/models](docs/models/README.md) and [docs/WINDOWS.md](docs/WINDOWS.md) also
+list Qwen3.8-27B (DFlash2) and
 Qwen3.6-35B-A3B as servable; they may be available in other builds or repos,
 but we cannot confirm that with measurements of our own. DeepSeek V4 Flash
 and the audio/video/image pipelines are documented but not validated on
@@ -193,6 +200,43 @@ survival stopping, the Latin draft vocabulary, prompt lookup and temperature
 1.0, which direct `gufo bench` cannot set. Measure served rates over HTTP with
 `tools/serving/gufo-serving-bench.py`.
 
+### Qwen4 35B-A3B
+
+Full guides: [model guide](docs/models/qwen4-35b-a3b/README.md) ·
+[benchmarks](docs/models/qwen4-35b-a3b/BENCHMARKS.md).
+
+| Model | Inference modes | Hugging Face weights |
+| --- | --- | --- |
+| Qwen4 35B-A3B | Q4, AR, MTP | Unsloth [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_M) · [MTP Q8_0](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187d937d87d799be9a10fa30732ee31432c/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf) |
+
+A hybrid recurrent (GDN) / QSA mixture-of-experts text model on the same
+`qwen4exp` executor as Flash-Next: 40 trunk layers (30 linear, 10 full
+attention), 256 experts with 8 active, about 35.2 GB across the two shards plus
+the MTP sidecar. Point the server at the first shard. The GGUF advertises a
+1,048,576-token context; 262,144 is the verified launch and longer contexts
+were not tested.
+
+Confirmed on this machine (Windows 11, `gfx1151`, 128 GB unified, 96 GB carve),
+2026-12-04 smoke runs: loads in 13.4 s, greedy and chat replies correct, HTTP
+decode 72.11 tok/s at TTFT 243.37 ms. UD-Q4_K_XL with the Q5_K MTP sidecar
+reached 108.9 tok/s chat decode at TTFT 166.8 ms (2026-12-11).
+
+Retained bench (`gufo bench -p 2048 -n 128 -r 2`, greedy, UD-Q4_K_M plus the
+Q8_0 MTP sidecar, adaptive drafts):
+
+| Depth | Prefill (tok/s) | AR decode (tok/s) | MTP decode (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 0 | 2,743 | 61.6 | 71.9 |
+| 8,192 | 1,982 | 58.6 | — |
+| 32,768 | 1,809 | 54.8 | — |
+
+MTP at depth is left out because the repeated bench filler is accepted almost
+every draft (176–183 tok/s), and run-to-run spread is wider than the error
+bars. NPU prefill stays off for this model: its K=2048 rows pad to the pinned
+2560 kernel, so even two slices do not beat the GPU. Not validated here:
+long-context and 1M-token stress, an independent logit or quality comparison,
+and tool calling.
+
 ## Goals
 
 What this fork is about, in one list:
@@ -221,9 +265,9 @@ What this fork is about, in one list:
 1. Reserve dedicated GPU memory for the model you want (AMD Software >
    Performance > Tuning > Variable Graphics Memory): **96 GB** runs
    Qwen3.8-Flash-Next at the full 256K context and decode speed.
-2. Download `gufo-windows-0.1.0.zip` from
-   [Releases](https://github.com/jaacMusic/gufo-win/releases/tag/v0.1.0) and
-   unpack it. `gufo.exe` carries its ROCm, vcpkg and VC++ runtimes; it needs
+2. Download the newest `gufo-windows-<date>.zip` from
+   [Releases](https://github.com/pixmaate/gufo/releases) and unpack it.
+   `gufo.exe` carries its ROCm, vcpkg and VC++ runtimes; it needs
    only a Strix Halo machine, a current AMD driver and the models. Its
    `README.txt` lists the downloads. Prefer building yourself? See
    [Build from source](#build-from-source).
@@ -321,6 +365,7 @@ Text LLM server (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`).
 | `--reasoning-effort <LEVEL>` | auto | Default effort: auto, minimal, low, medium, high, xhigh, or max |
 | `--preserve-thinking <MODE>` | auto | Replay prior reasoning: on, off, or auto |
 | `--speculative <MODE>` | off | HTTP draft backend: dspark, dflash2, mtp, or off |
+| `--spec-mode <MODE>` | off | Speculative mode: off, or target to keep the MTP state resident without drafting (Flash-Next) |
 | `--dflash-model <PATH>` | none | Path to Qwen DFlash2 GGUF file |
 | `--draft-policy <POLICY>` | adaptive | DFlash2 block length: fixed or adaptive |
 | `--dspark-model <PATH>` | none | Path to DeepSeek V4 Flash DSpark support GGUF file |
@@ -330,7 +375,11 @@ Text LLM server (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`).
 | `--mtp-policy <POLICY>` | length | Qwen3.8-Flash-Next sampled draft length: length (acceptance-history controller) or survival (stop on the draft head's confidence) |
 | `--mtp-draft-vocab <VOCAB>` | full | Qwen3.8-Flash-Next draft head vocabulary: full, or latin (special and ASCII/Latin-script text tokens; half the output head per draft step) |
 | `--mtp-relaxed <P>` | 0 (exact) | Qwen3.8-Flash-Next sampled verification (LOSSY): keep a draft the exact test would reject when the target gives it probability >= P; greedy, penalty and logit_bias requests stay exact |
+| `--mtp-head-proxy <MODE>` | on | Qwen3.8-Flash-Next draft head screening: rank the output head from a resident Q2_K copy and rescore the near-best rows exactly (~3x smaller head read per draft step) |
 | `--prompt-lookup` | on | Qwen3.8-Flash-Next: after an MTP draft, propose the tokens that followed a 12+ token match earlier in the conversation |
+| `--loop-adapter <PATH>` | none | Qwen3.8-Flash-Next: looped recurrent-depth overlay (ckpt_final.safetensors) |
+| `--loop-passes <N>` | 0 = checkpoint default | Loops through the recurrent core |
+| `--loop-prompt-split` | off | Loop4-HC: prefill runs the stock path only, looping only on generated tokens |
 | `--prefill-chunk <N>` | none | Deprecated and ignored: prompts beside decoders are split by layers |
 | `--max-pending <N>` | 16 | Maximum queued generation requests |
 | `--max-pending-per-client <N>` | 4 | Maximum queued requests per client IP |
@@ -407,56 +456,16 @@ MiniMax H3 text-to-video (`/v1/video/generations`).
 | `-v`, `--verbose` | off | Verbose logging |
 | `-h`, `--help` | n/a | Print help |
 
-### `gufo serve images`
+### `gufo serve image`
 
 Qwen-Image-2.1 (`/v1/images/generations`, `/v1/images/edits`).
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-m`, `--model <PATH>` | required | Path to GGUF model file (required) |
-| `--mmproj <PATH>` | auto (beside `--model`) | Qwen BF16 vision sidecar (auto-discovered beside model) |
-| `--served-model-name <ID>` | model file name | Model identifier exposed by the OpenAI API |
-| `-c`, `--context <N>` | 0 = model native context | Context tokens per session |
-| `--prefill-batch <N>` | 8192 | Prompt tokens per Flash-Next prefill pass |
-| `-n`, `--max-tokens <N>` | -1 = until EOS or context full | Default new-token limit |
-| `-t`, `--temperature <T>` | 0.0 | Randomness scale; 0.0 selects greedy argmax |
-| `--top-k <K>` | 0 = disabled | Keep only the K highest-logit tokens |
-| `--top-p <P>` | 1.0 = disabled | Keep the smallest token set whose cumulative probability reaches P |
-| `--min-p <P>` | 0.0 = disabled | Keep tokens with probability at least P times the best token |
-| `--min-keep <N>` | 0 | Minimum candidates retained by enabled sampling filters |
-| `-s`, `--seed <N>` | -1 = random | RNG seed for reproducible generation |
-| `--repeat-penalty <N>` | 1.0 = disabled | Multiplicative penalty for recently used tokens |
-| `--repeat-last-n <N>` | 64; 0 = disabled | Trailing token window used by repetition penalties |
-| `--frequency-penalty <N>` | 0.0 = disabled | Penalty multiplied by each token's generated occurrence count |
-| `--presence-penalty <N>` | 0.0 = disabled | One-time penalty for tokens already generated in this response |
-| `--think <MODE>` | model template | Default reasoning mode: on, off, or auto |
-| `--reasoning-effort <LEVEL>` | auto | Default effort: auto, minimal, low, medium, high, xhigh, or max |
-| `--preserve-thinking <MODE>` | auto | Replay prior reasoning: on, off, or auto |
-| `--speculative <MODE>` | off | HTTP draft backend: dspark, dflash2, mtp, or off |
-| `--dflash-model <PATH>` | none | Path to Qwen DFlash2 GGUF file |
-| `--draft-policy <POLICY>` | adaptive | DFlash2 block length: fixed or adaptive |
-| `--dspark-model <PATH>` | none | Path to DeepSeek V4 Flash DSpark support GGUF file |
-| `--mtp-model <PATH>` | none | Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf sidecar) |
-| `-d`, `--draft-tokens <N>` | 7 | Maximum speculative draft tokens evaluated per step |
-| `--min-draft-tokens <N>` | 1 | Adaptive draft floor |
-| `--mtp-policy <POLICY>` | length | Qwen3.8-Flash-Next sampled draft length: length (acceptance-history controller) or survival (stop on the draft head's confidence) |
-| `--mtp-draft-vocab <VOCAB>` | full | Qwen3.8-Flash-Next draft head vocabulary: full, or latin (special and ASCII/Latin-script text tokens; half the output head per draft step) |
-| `--mtp-relaxed <P>` | 0 (exact) | Qwen3.8-Flash-Next sampled verification (LOSSY): keep a draft the exact test would reject when the target gives it probability >= P; greedy, penalty and logit_bias requests stay exact |
-| `--prompt-lookup` | on | Qwen3.8-Flash-Next: after an MTP draft, propose the tokens that followed a 12+ token match earlier in the conversation |
-| `--prefill-chunk <N>` | none | Deprecated and ignored: prompts beside decoders are split by layers |
-| `--max-pending <N>` | 16 | Maximum queued generation requests |
-| `--max-pending-per-client <N>` | 4 | Maximum queued requests per client IP |
-| `--request-timeout-ms <MS>` | 0 | Queue plus generation timeout; 0 disables it |
-| `--max-output-bytes <N>` | 1048576 | Maximum generated bytes per request |
-| `--max-buffered-output-bytes <N>` | 65536 | Maximum queued stream bytes per request |
-| `--max-buffered-output-total <N>` | 262144 | Maximum queued stream bytes across requests |
-| `--cache-disk <DIR>` | off | Opt-in restart-safe continuation cache directory |
-| `--cache-disk-bytes <N>` | 8589934592 | Retained disk-cache byte budget |
-| `--cache-disk-staging-bytes <N>` | 0 = auto, at most 1 GiB and a quarter of the snapshot budget | RAM limit for queued snapshots and each disk read |
-| `--cache-ram-gb <N>` | none | Snapshot budget in GiB (0 = automatic, 75% of total RAM minus current usage) |
+| `-m`, `--model <DIR>` | required | Qwen-Image-2.1 safetensors directory |
+| `--served-model-name <NAME>` | model file name | Public API model ID |
 | `-i`, `--host <IP>` | 127.0.0.1 | Bind address |
 | `-p`, `--port <N>` | 8080 | Port to listen on |
-| `-j`, `--sessions <N>` | 1 | Preallocated GPU request sessions |
 | `--max-connections <N>` | 16 | Maximum simultaneous HTTP connections |
 | `--max-request-bytes <N>` | 8388608 | Maximum HTTP request body bytes |
 | `--api-key <KEY>` | none | API key |
@@ -493,11 +502,15 @@ One-shot prompt, then exit.
 | `--reasoning-effort <LEVEL>` | auto | Effort: auto, minimal, low, medium, high, xhigh, or max |
 | `--preserve-thinking <MODE>` | auto | Replay prior reasoning: on, off, or auto |
 | `--speculative <MODE>` | off | Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off |
+| `--spec-mode <MODE>` | off | Speculative mode: off, or target to keep the MTP state resident without drafting |
 | `--dflash-model <PATH>` | none | Path to Qwen DFlash2 GGUF file |
 | `--draft-policy <POLICY>` | adaptive | DFlash2 block length: fixed or adaptive |
 | `--dspark-model <PATH>` | none | Path to the DeepSeek V4 Flash DSpark support GGUF file |
 | `--mtp-model <PATH>` | none | Path to quantized Qwen MTP draft head GGUF file |
 | `--prompt-lookup` | on | Copy repeated context into MTP drafts |
+| `--loop-adapter <PATH>` | none | Looped recurrent-depth overlay (ckpt_final.safetensors) |
+| `--loop-passes <N>` | 0 = checkpoint default | Loops through the recurrent core |
+| `--loop-prompt-split` | off | Loop4-HC: prefill runs the stock path only, looping only on generated tokens |
 | `-d`, `--draft-tokens <N>` | 7 | Maximum speculative draft tokens evaluated per step |
 | `--min-draft-tokens <N>` | 1 | Adaptive draft floor |
 | `--cpu` | off | Force CPU OpenMP execution fallback instead of GPU ROCm |
@@ -530,11 +543,15 @@ Interactive terminal conversation.
 | `--reasoning-effort <LEVEL>` | auto | Effort: auto, minimal, low, medium, high, xhigh, or max |
 | `--preserve-thinking <MODE>` | auto | Replay prior reasoning: on, off, or auto |
 | `--speculative <MODE>` | off | Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off |
+| `--spec-mode <MODE>` | off | Speculative mode: off, or target to keep the MTP state resident without drafting |
 | `--dflash-model <PATH>` | none | Path to Qwen DFlash2 GGUF file |
 | `--draft-policy <POLICY>` | adaptive | DFlash2 block length: fixed or adaptive |
 | `--dspark-model <PATH>` | none | Path to the DeepSeek V4 Flash DSpark support GGUF file |
 | `--mtp-model <PATH>` | none | Path to quantized Qwen MTP draft head GGUF file |
 | `--prompt-lookup` | on | Copy repeated context into MTP drafts |
+| `--loop-adapter <PATH>` | none | Looped recurrent-depth overlay (ckpt_final.safetensors) |
+| `--loop-passes <N>` | 0 = checkpoint default | Loops through the recurrent core |
+| `--loop-prompt-split` | off | Loop4-HC: prefill runs the stock path only, looping only on generated tokens |
 | `-d`, `--draft-tokens <N>` | 7 | Maximum speculative draft tokens evaluated per step |
 | `--min-draft-tokens <N>` | 1 | Adaptive draft floor |
 | `--cpu` | off | Force CPU OpenMP execution fallback instead of GPU ROCm |
@@ -558,10 +575,14 @@ Prompt-processing and token-generation benchmark.
 | `--logit-out <PREFIX>` | none | Output prefix for --logit-eval (PREFIX-s<i>.bin) |
 | `--logit-schedules <W:W,...>` | 1:1,2,3,4,5,6,7,8 | Verify-width cycles for --logit-eval, one output per schedule ; a 'p' prefix (p8) uses the prefill arithmetic |
 | `--speculative <MODE>` | off | Draft backend: dflash2, mtp, dspark, or off |
+| `--spec-mode <MODE>` | off | Speculative mode: off, or target to keep the MTP state resident without drafting |
 | `--dflash-model <PATH>` | none | Path to Qwen DFlash2 GGUF file |
 | `--draft-policy <POLICY>` | adaptive | DFlash2 block length: fixed or adaptive |
 | `--dspark-model <PATH>` | none | DeepSeek V4 Flash DSpark support GGUF |
 | `--mtp-model <PATH>` | none | Path to quantized Qwen MTP draft head GGUF file |
+| `--loop-adapter <PATH>` | none | Qwen3.8-Flash-Next: looped recurrent-depth overlay (ckpt_final.safetensors) |
+| `--loop-passes <N>` | 0 = checkpoint default | Loops through the recurrent core |
+| `--loop-prompt-split` | off | Loop4-HC: prefill runs the stock path only, looping only on generated tokens |
 | `--draft-tokens <N>` | 7 | Maximum speculative draft tokens per verification step |
 | `--min-draft-tokens <N>` | 1 | Adaptive draft floor |
 | `--temperature <T>` | 0.0 | Randomness scale; 0.0 selects greedy argmax |
@@ -585,6 +606,7 @@ Evaluate an OpenAI-compatible server.
 | --- | --- | --- |
 | `--base-url <URL>` | http://127.0.0.1:8080/v1 | OpenAI-compatible API root |
 | `--questions <N>` | 75 | Run the first N pinned cases |
+| `--max-completion-tokens <N>` | 16000 | Requested completion budget per case |
 | `--greedy` | off | Send temperature: 0 (otherwise omit temperature) |
 | `--output <PATH>` | none | Write the sanitized machine-readable JSON result |
 | `-h`, `--help` | n/a | Print help |
