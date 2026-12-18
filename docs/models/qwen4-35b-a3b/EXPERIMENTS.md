@@ -81,6 +81,19 @@ one; that is not a Qwen4-specific gap.
   speedup, so the loader stays sidecar-only.
 - **MTP draft vocabulary 65,536** and **unrolled Q6_K head GEMV**: rejected
   upstream; not repeated.
+- **GDN/Z overlap** (upstream #1928 `4ec24c67`, `GdnOutput::kRaw` +
+  `GdnRawEpilogueKernel`): ported byte-identically — the split and fused
+  paths agree exactly at 2048 and 2047 rows — then rejected as neutral on
+  the fork. The wide-prefill Z tiles are already queued on the side stream
+  inside `DenseF16SsmGemm`, so the convolution hides the Z GEMM and the
+  fused kernel's `z_ready` wait is nearly free; the split only adds a raw
+  round-trip (~100 MiB per GDN layer) and one launch per layer. Adjacent
+  interleaved pair: pp2048 2896.70±16.33 -> 2888.20±8.62 (-0.29%,
+  overlapping bars); a third candidate run gave 2931.71±31.85 and the MTP
+  control arm, which cannot reach the split path, swings -0.8%/+0.5% in
+  both directions. Every GDN cost scales with rows, so no chunk size flips
+  it. The port's route-selection test (sentinel raw buffer proves which
+  path ran) is preserved in the session notes, not the tree.
 
 ## Tokenizer `qwen4`
 

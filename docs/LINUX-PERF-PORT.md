@@ -3722,9 +3722,13 @@ Full triage and boundary table: [REVIEW-20261212.md](REVIEW-20261212.md).
    (Flash-Next k=2560 excluded upstream, 0.97-1.04x). Medium cost: adapt the
    +148-line kernel and its ops tests.
 2. **gufo #1928 `4ec24c67` — qwen4exp prefill subset** (high value, high
-   cost, dedicated session). Port: (a) GDN/Z overlap (`GdnOutput::kRaw` +
-   `GdnRawEpilogueKernel`, byte-identical upstream, passes >=2048 tokens);
-   (d) deferred `hipMemRelease` off the critical path + per-width wide
+   cost, dedicated session). Port: ~~(a) GDN/Z overlap~~ **(a) done and
+   rejected on the fork (2026-12-18)**: byte-identical port (split vs fused
+   exact at 2048/2047 rows) benched neutral — adjacent pair pp2048
+   2896.70±16.33 -> 2888.20±8.62 (-0.29%, overlapping bars); our Z tiles
+   already ride the side stream inside `DenseF16SsmGemm`, so conv hides them
+   and the split only pays the raw round-trip (qwen4 EXPERIMENTS "Reviewed
+   and not taken"). (d) deferred `hipMemRelease` off the critical path + per-width wide
    scratch sets (their 8.8k prompt: 2.46 GiB/30ms vs 3.81 GiB/46ms, ~16ms
    TTFT); (e) indexer WMMA scoring (`SelectScoreWmmaKernel`, ~2.3s of
    8k@64K selection) **with** their exact-selection repair (per-dim max|key|

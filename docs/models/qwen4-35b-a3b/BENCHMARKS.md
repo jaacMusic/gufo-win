@@ -42,6 +42,27 @@ repeating the prompt, greedy decoding copies the repetition, and almost every
 draft is accepted (176-183 tok/s at 8K/32K). That measures the filler, not the
 model.
 
+## Post-revert baseline: UD-Q4_K_XL (2026-12-18)
+
+The active artifact is the two-shard `UD-Q4_K_XL` set (README); the table above
+is the older `UD-Q4_K_M` and the two are not comparable. `gufo bench -p 2048
+-n 128 -r 5 --temperature 0`, greedy, `build/release/gufo.exe` at revert
+commit `d41ff4123`, MTP arm on the `Q5_K` sidecar:
+
+| Arm | pp2048 | tg128 | Load |
+| --- | --- | --- | --- |
+| AR | 2953.3 ± 20.9 / 2896.7 ± 16.3 | 62.4 ± 0.8 / 61.3 ± 0.3 | 22.4 / 23.0 s |
+| MTP | 2830.7 ± 14.4 | 77.6 ± 0.8 | 20.8 s |
+
+Session spread is ~2% at pp2048, larger than the printed bars; only the
+adjacent interleaved pair (2896.7 vs 2888.2, used for the GDN/Z verdict below)
+is decision-grade. Load includes the Q6_K -> Q8_0 expert re-encode (0.92 GiB
+of copies) that the reverted Dec-16/17 batch had removed. Upstream's
+`UD-Q4_K_XL` pp2048 rows are ~2841-2880, so the fork is level with upstream at
+depth 0 on this artifact class. The GDN/Z overlap port (#1928a) was benched
+against this baseline and rejected as neutral; see
+[experiments](EXPERIMENTS.md).
+
 ## NPU prefill
 
 `gufo bench -p 8192,16384 -n 32 -r 2`, no speculation, `GUFO_NPU_GUARD=off`
