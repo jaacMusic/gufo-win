@@ -3734,7 +3734,20 @@ Full triage and boundary table: [REVIEW-20261212.md](REVIEW-20261212.md).
    8k@64K selection) **with** their exact-selection repair (per-dim max|key|
    + delta bound + band rescore) - the F16 product alone flips 0.03% of
    selections. Skip: DFlash2 batching/scratch (no DFlash2 here); their
-   `scratch_arena` infra does not exist here, so (d) needs our own design.
+   `scratch_arena` infra does not exist here, so (d) is N/A on the fork (scoped 2026-12-18): no `hipMemMap`/`Unmap` anywhere,
+    row scratch is allocated once resident in `Executor::Create`, nothing on
+    the prefill critical path is released per pass; building #952's
+    demand-mapping arena just to defer a release would ADD cost back for zero
+    TTFT gain.
+  - **gufo #2002 `f69d26c8b`** (lossless 12.25-bit C12 projection copies) —
+    **scoped not-worth-it (2026-12-18)**: the claimed +8.1%@1.7K/+4.0%@7.2K
+    Q4-prefill gain is stale (rows predate five upstream commits, never
+    re-measured); the fork has no BF16/F16 projections to compress (Q4 trunk
+    is Q8_0 at 8.5 bits/weight, denser than C12's 12.25), the shared-expert
+    overlap it extends already exists, and the fork (pp2048 2996) is already
+    faster than upstream-with-#2002 (2841-2880). Only target (padded
+    activation stride) already rejected in spirit; expected ~0. See qwen4
+    EXPERIMENTS "Reviewed and not taken".
 3. ~~MBufo tokenization memo~~ — **dead on verification**: the fork already
    has the suffix-only prefix memo (`PromptTokenCache`,
    `src/cli/serve/prompt_token_cache.hpp`, wired at

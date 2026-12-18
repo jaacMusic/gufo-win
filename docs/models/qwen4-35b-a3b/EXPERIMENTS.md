@@ -97,6 +97,21 @@ with the strict FP32 exact-reduction check) pass on the re-landed tree.
   finished. No measurable gain regardless (tg128 63.31 vs the re-landed 63.73,
   inside the ~2% session spread). The `*Body` refactor, fused kernel and
   `CheckFusedDecode` test were reverted.
+- **gufo #1928(d) deferred `hipMemRelease` + per-width wide scratch sets**
+  (upstream ~16ms TTFT on an 8.8k prompt): scoped N/A for this fork. The
+  saving exists only because upstream's #952 demand-mapped arena maps and
+  unmaps scratch pages per pass; this tree has no `hipMemMap`/`hipMemUnmap`
+  anywhere — row scratch is allocated once, resident, in `Executor::Create`
+  and fed in chunks, so there is no prefill-critical-path release to defer.
+  Adopting it would mean building the whole #952 arena for zero TTFT benefit.
+- **gufo #2002 lossless 12.25-bit (C12) projection copies** (upstream claims
+  +8.1% @1.7K / +4.0% @7.2K Q4 prefill): scoped not-worth-it. The gain is
+  stale (its rows predate five upstream commits and Q4 prefill was never
+  re-measured); this fork has no BF16/F16 projections to compress — its Q4
+  trunk is Q8_0 at 8.5 bits/weight, already denser than C12's 12.25 — and the
+  shared-expert overlap it extends already exists here. The fork's pp2048
+  (2996) is already faster than upstream-with-#2002 (2841-2880), so there is
+  no headroom to recover.
 - **Native Q6_K output head** (+3% upstream): the UD-Q4_K_M output head is
   Q8_0, so the path would never run.
 - **F16 SSM output-projection route** (+0.6-0.9% upstream): needs an
