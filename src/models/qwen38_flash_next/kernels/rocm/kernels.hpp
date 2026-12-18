@@ -116,6 +116,7 @@ enum class WeightType : std::uint32_t {
   kQ8_0 = 8,
   kQ4_K = 12,
   kQ5_K = 13,
+  kQ6_K = 14,
   kBF16 = 30,
 };
 
@@ -408,9 +409,9 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// projection's F32 output over the same rows) turns it into
 /// silu(gate) * result.
 /// `tile_rows` is the token rows per tile the map was built with: 16 or 48,
-/// or 64 for Q5_1/Q8_0.
-/// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
-/// and tile widths return false.
+/// or 64 for Q5_1/Q8_0/Q6_K.
+/// Q4_K, Q5_K and Q6_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other
+/// types and tile widths return false.
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
@@ -581,9 +582,14 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
 /// writes a visibility bitmap (`mask_words` uint32 per query, bit b = block
 /// b visible). Every block is visible when the count fits the budget.
 /// Queries retain F32 precision; pooled cache keys are F16. Scores
-/// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats.
+/// still accumulate in FP32. `scores` holds n_tokens * max_blocks floats
+/// plus kSelectScoreExtraFloats (the matrix-core path's key magnitudes);
+/// the selection equals the exact F32 scorer's for every batch width;
+/// blocks past max_blocks are neither scored nor selected, whatever the
+/// device position (`mask_words` * 32 must cover max_blocks).
 /// `live_blocks`, when nonzero, bounds the complete blocks of the last
 /// query (eager launches only: a captured graph must cover max_blocks).
+inline constexpr std::size_t kSelectScoreExtraFloats = 128;
 void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   float* scores, std::uint32_t n_tokens,
                   const std::uint32_t* start_pos, std::uint32_t first_token,
@@ -645,6 +651,15 @@ void MoeSkipTail(std::int32_t* ids, float* weights, const std::uint32_t* counts,
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, hipStream_t stream);
+/// Bytes of the zeroed device state RouterFused's `state` points to.
+std::size_t RouterFusedStateBytes();
+/// One to eight rows of the router projection and its top-k in one launch;
+/// logits are [tokens][m] with the first n_experts columns softmaxed.
+/// False (nothing launched) when the shape or weight type is not covered.
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                 std::int32_t* ids, float* weights, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream);
 
 /// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
 ///           + sigmoid(gate[t * gate_stride]) * shared[t][i].

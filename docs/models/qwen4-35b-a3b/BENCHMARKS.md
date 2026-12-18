@@ -63,6 +63,33 @@ depth 0 on this artifact class. The GDN/Z overlap port (#1928a) was benched
 against this baseline and rejected as neutral; see
 [experiments](EXPERIMENTS.md).
 
+## Re-landed batch: UD-Q4_K_XL (2026-12-18)
+
+The Dec-16/17 batch (native Q6_K routed experts, WMMA wide-prefill scorer with
+causal-extent gate, router fusion) was re-landed on top of the revert; the
+Splice structured-copy change (#1814) stays out. Same commands as above plus a
+long-prompt arm (`-p 32768 -n 16 -r 1`, greedy); the baseline column reuses the
+sessions above:
+
+| Arm | Metric | Baseline | Re-landed | Δ |
+| --- | --- | --- | --- | --- |
+| AR d0 | pp2048 | 2953.3 ± 20.9 / 2896.7 ± 16.3 | 2995.7 ± 52.5 | +1.4% / +3.4% |
+| AR d0 | tg128 | 62.4 ± 0.8 / 61.3 ± 0.3 | 61.9 ± 1.3 | flat |
+| AR d0 | load | 22.4 s | 9.6 s | -57% |
+| MTP d0 | pp2048 | 2830.7 ± 14.4 | 2971.3 ± 33.0 | +5.0% |
+| MTP d0 | tg128 | 77.6 ± 0.8 | 79.8 ± 4.1 | +2.9% |
+| MTP d0 | load | 20.8 s | 16.7 s | -20% |
+| AR 32K | pp32768 | 2150.0 | 2989.6 | +39.1% |
+| AR 32K | tg16 | 59.6 | 60.4 | +1.3% |
+| AR 32K | load | 20.5 s | 11.6 s | -43% |
+
+The load drop is native Q6_K routed experts: the Q6_K -> Q8_0 expert re-encode
+the baseline performed is gone. pp32768 reproduces the causal-extent-gate gain
+recorded for the original batch (2143.9 -> 3021.0 there). The MTP pp2048 error
+bars do not overlap the baseline; the originally recorded MTP tg128 84.8 was
+not reproduced on this host (79.8 ± 4.1). AR pp2048 and both decode rates are
+within the ~2% session spread noted above.
+
 ## NPU prefill
 
 `gufo bench -p 8192,16384 -n 32 -r 2`, no speculation, `GUFO_NPU_GUARD=off`

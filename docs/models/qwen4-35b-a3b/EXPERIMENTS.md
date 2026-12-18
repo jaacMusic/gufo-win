@@ -69,6 +69,23 @@ Decode now beats upstream's published Qwen4 numbers at depth 0 and 8192.
 Prefill is still behind at depth because the sparse indexer path is the general
 one; that is not a Qwen4-specific gap.
 
+## Re-landed Dec-16/17 batch (2026-12-18)
+
+**Tried:** reverting the batch (router fusion, WMMA wide-prefill scorer with
+causal-extent gate, native Q6_K routed experts) to re-establish a clean
+baseline after the Splice pull.
+**Chosen:** re-land the batch on top of the revert; the Splice structured-copy
+change (#1814) stays out — it is a quality feature, not a perf one, and is a
+separate decision.
+
+Measured on `UD-Q4_K_XL` (table in [benchmarks](BENCHMARKS.md)): load 22.4 s
+-> 9.6 s from native Q6_K routed experts; pp32768 2150.0 -> 2989.6 (+39.1%)
+from the causal-extent gate; MTP pp2048 2830.7 -> 2971.3 (+5.0%, non-overlapping
+bars). AR pp2048 (+1.4-3.4%) and both decode rates are flat within the ~2%
+session spread; the router-fusion decode gain is below this host's noise floor.
+The batch's operator suites (`moe_ids_ops`, `routed_wmma_ops`, `select_ops`
+with the strict FP32 exact-reduction check) pass on the re-landed tree.
+
 ## Reviewed and not taken
 
 - **Native Q6_K output head** (+3% upstream): the UD-Q4_K_M output head is

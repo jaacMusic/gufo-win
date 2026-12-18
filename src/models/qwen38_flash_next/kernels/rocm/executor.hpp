@@ -1009,7 +1009,8 @@ private:
   [[nodiscard]] bool CopyStockLoopCaches(Session& session, std::uint32_t n,
                                          std::uint32_t start_pos,
                                          std::string* error_msg) const;
-  void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused's counters (zeroed)
+  void* hc_fused_state_{nullptr};      ///< HcMixQ8Fused's counters (zeroed)
+  void* router_fused_state_{nullptr};  ///< RouterFused's counters (zeroed)
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

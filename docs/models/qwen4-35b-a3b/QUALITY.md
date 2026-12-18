@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B quality
 
 Status: **unqualified**. This page records what was actually checked, not a
-capability score. Measurements are from 2026-12-04 on Windows/gfx1151.
+capability score. Measurements are from 2026-12-04 on Windows/gfx1151, plus
+re-landed-batch operator checks from 2026-12-18.
 
 ## Checks performed
 
@@ -9,6 +10,9 @@ capability score. Measurements are from 2026-12-04 on Windows/gfx1151.
 | --- | --- | --- |
 | `qwen38_flash_next_config_test` | Qwen3.8 profile and Qwen4 metadata profile | pass |
 | `qwen_tokenizer_test` | Qwen35 and Qwen4 pre-tokenizer, `ignore_merges` | pass |
+| `qwen38_flash_next_moe_ids_ops` | router-fused expert selection (re-landed batch) | pass, 2026-12-18 |
+| `qwen38_flash_next_routed_wmma_ops` | native Q6_K routed-expert vectors | pass, 2026-12-18 |
+| `qwen38_flash_next_select_ops` | strict FP32 exact-reduction score selection | pass, 2026-12-18 |
 | Load | two-shard Q4_K_M + Q8_0 MTP sidecar | pass, 13.41 s |
 | Greedy prompt | `Say hello in one short sentence.` | `Hello! It is nice to meet you.` |
 | OpenAI chat | `temperature=0`, `max_tokens=32`, `Reply with exactly: OK` | content `OK`, finish `stop` |
@@ -30,18 +34,23 @@ quality.
 - Vision; this artifact has no projector and only text was tested.
 - Multi-session or concurrent HTTP behavior.
 - MTP acceptance stability across prompts, temperatures or seeds.
+- End-to-end golden parity between the native Q6_K routed experts and the
+  previous Q8_0 re-encode path; the batch's operator tests pass and the
+  numerics legitimately differ.
 
 ## Numerical notes
 
-Two load-time conversions are used because the production HIP paths do not read
-the source formats:
+One load-time conversion remains because the production HIP paths do not read
+the source format:
 
 - Q5_K `token_embd.weight` becomes Q8_0 (the embedding path's `SmallType`
   supports BF16/F16/Q8_0/F32).
-- Q6_K `ffn_down_exps.weight` in eight layers becomes Q8_0.
 
-Both add rounding and about 0.7 GiB of device memory. They are deterministic,
-but neither is bit-identical to a native Q5_K/Q6_K kernel. Fused tensor views
+The Q5_K re-encode adds rounding and about 0.2 GiB of device memory. It is
+deterministic but not bit-identical to a native Q5_K kernel. The Q6_K -> Q8_0
+routed-expert re-encode recorded on 2026-12-04 was removed when the Dec-16/17
+batch was re-landed: the routed kernels now decode Q6_K natively, so expert
+outputs legitimately differ from the old re-encode path. Fused tensor views
 (`Rows`) do not copy or requantize data, so the HC, QKV/gate and beta/alpha
 splits are exact sub-ranges.
 
