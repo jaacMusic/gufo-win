@@ -3890,7 +3890,10 @@ stores the embedding as IQ4_NL and its weight layout differs. Smoke bench on
 Swift Q4_K_XL after the native Q6_K re-land: load 27.6 s -> 16.15 s, tg8
 59.02 -> 63.61 tok/s; pp2048 3103.77 ± 7.36 (inside the historical
 3083-3116 range), pp64 611.41 ± 0.68 versus a single-rep 645.68 before (an
-unrecorded cell; small-prefill tradeoff or noise).
+unrecorded cell; small-prefill tradeoff or noise). Re-checked post-re-land
+with `bench -p 64 -n 8 -r 3`: 616.75 ± 5.59 (tg8 63.67 ± 0.59) — stable at
+this level; the dip versus the single-rep 645.68 pre-re-land smoke is not
+established (confounded baselines), so no action was taken.
 
 ## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection, post-revert, post-#1814, post-re-land)
 
