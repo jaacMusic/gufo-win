@@ -3909,13 +3909,23 @@ The remaining open levers are all substantial, not quick ports:
 - ~~#1814~~ — **ported 2026-12-17** (`75517e279`; entry above). The Splice
   keep-vs-revert question was resolved by the rollback: the port landed on
   the post-Splice tree.
-- **Qwen4 generic layers** (~20% of prefill) — the biggest lever overall, but
-  hard kernel work, blocked on Q6_K-down/IQ4_XS in the WMMA fetch plan.
+- **Qwen4 generic layers** — Dec-8 said "~20% of prefill, 16 layers blocked on
+  Q6_K-down/IQ4_XS" (REVIEW-20261208). The native-Q6_K re-land (`1ba1416cc`)
+  added `kQ6_K` to the `WmmaExperts` down whitelist (executor.cpp:3499), so
+  Q6_K-down layers are WMMA-eligible now; the remaining blocker is **IQ4_XS
+  gate/up** (~8 layers, 0-7) — the lever is likely about half the Dec-8
+  estimate. Re-measure the generic penalty on this tree to confirm. Unlock =
+  IQ4_XS fetch/decode rewrite (hard, LDS-heavy) or requantise to Q4_K/Q5_K
+  (quality/VRAM trade-off).
 - ~~#1829~~ paired HC combine — **measured 2026-12-17** (isolated with
   `git revert -n 9765b2d6`, A/B on Swift Q4_K_XL `-p 2048 -n 64 -r 2`):
   with-port pp2048 3021.51 ± 50.19 / tg64 63.76, without-port 3046.47 ± 10.19
   / 63.76. Prefill inside noise (the gamma/inject cache sharing is swamped by
   the attention/FFN matmuls), decode identical (n_tokens=1, the idle half is a
-  no-op). **Port kept** — neutral, no regression signal to justify removing it.
+  no-op). Re-measured under MTP speculative decode (`--speculative mtp`,
+  `-p 2048 -n 64 -r 2`): tg64 172.55 ± 3.76 with-port vs 172.85 ± 3.73 without
+  — identical, so the pair does not help the n_tokens>1 verification path
+  either. **Port kept** — neutral across plain and MTP, no regression signal
+  to justify removing it.
 - #1894 (memory-pressure only), #1872 (non-English quality, 22 files), #1855
   (25-file feature build) — low value or not ports.
