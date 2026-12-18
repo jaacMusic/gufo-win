@@ -1225,18 +1225,15 @@ __global__ void NarrowKernel(const float* x, T* out, std::size_t count) {
 constexpr unsigned kSmallGemmRows = 4;
 template<WeightType type, unsigned tokens, bool grouped = false,
          bool kWhole = false>
-__device__ __forceinline__ void SmallGemmBody(std::uint32_t bx,
-                                              std::uint32_t by, const void* w,
-                                              const float* x, float* out,
-                                              std::uint32_t m,
-                                              std::uint32_t k) {
+__global__ void SmallGemmKernel(const void* w, const float* x, float* out,
+                                std::uint32_t m, std::uint32_t k) {
   if constexpr (grouped) {
-    x += std::size_t{by} * tokens * k;
-    out += std::size_t{by} * tokens * m;
+    x += std::size_t{blockIdx.y} * tokens * k;
+    out += std::size_t{blockIdx.y} * tokens * m;
   }
   const std::uint32_t lane = threadIdx.x % warpSize;
   const std::uint32_t row =
-      bx * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= m) {
     return;
   }
@@ -1334,14 +1331,6 @@ __device__ __forceinline__ void SmallGemmBody(std::uint32_t bx,
       out[static_cast<std::size_t>(j) * m + row] = total;
     }
   }
-}
-
-template<WeightType type, unsigned tokens, bool grouped = false,
-         bool kWhole = false>
-__global__ void SmallGemmKernel(const void* w, const float* x, float* out,
-                                std::uint32_t m, std::uint32_t k) {
-  SmallGemmBody<type, tokens, grouped, kWhole>(blockIdx.x, blockIdx.y, w, x,
-                                               out, m, k);
 }
 
 __global__ void PleGateKernel(const float* key_n, const float* query_n,
@@ -2894,60 +2883,6 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   return cvt.f;
 }
 
-/// SelectScoreKernel's score of key block `b` for one query row (kSelectHeads
-/// x kSelectDim F32 values). SelectMarkKernel<.., true> rescores boundary
-/// blocks with the same function, so both produce bitwise the same sums.
-__device__ __forceinline__ float SelectScoreBlock(const float* row_query,
-                                                  const __half* blocks,
-                                                  std::uint32_t b) {
-#pragma clang fp reassociate(off)
-  // Load both stored halves together. Unpacking preserves their exact F32
-  // values while avoiding a separate narrow memory load for each component.
-  std::uint32_t key[kSelectDim / 2];
-#pragma unroll
-  for (unsigned i = 0; i < kSelectDim / 2; ++i)
-    key[i] = reinterpret_cast<const std::uint32_t*>(
-        blocks)[std::size_t{b} * kSelectDim / 2 + i];
-  float total = 0.0F;
-#if __clang_major__ >= 23
-  // Newer LLVM versions hoist queries from all four unrolled heads,
-  // overflowing the scalar register file. LLVM 23 also spills into private
-  // memory. Keep one head live without changing the FMA or reduction order.
-#pragma unroll 1
-#else
-#pragma unroll
-#endif
-  for (unsigned h = 0; h < kSelectHeads; ++h) {
-    __builtin_amdgcn_sched_barrier(0);
-    const auto* query = row_query + std::size_t{h} * kSelectDim;
-    float partial[32];
-#pragma unroll
-    for (unsigned lane = 0; lane < 32; ++lane) {
-      float dot = 0.0F;
-#pragma unroll
-      for (unsigned i = 0; i < 4; ++i) {
-        const auto bits = static_cast<unsigned short>(
-            key[(lane + i * 32) / 2] >> ((lane & 1) * 16));
-        dot = fmaf(query[lane + i * 32], __half2float(__ushort_as_half(bits)),
-                   dot);
-      }
-      partial[lane] = dot;
-      // Bound query-load hoisting: keeping all 128 scalar values live spills
-      // registers on gfx1151. Scheduling groups retain every FMA and sum.
-      if ((lane + 1) % 16 == 0)
-        __builtin_amdgcn_sched_barrier(0);
-    }
-#pragma unroll
-    for (unsigned delta = 16; delta; delta >>= 1) {
-#pragma unroll
-      for (unsigned lane = 0; lane < delta; ++lane)
-        partial[lane] += partial[lane + delta];
-    }
-    total += fmaxf(partial[0], 0.0F);
-  }
-  return total;
-}
-
 __global__ void SelectScoreKernel(const float* q, const __half* blocks,
                                   float* scores, std::uint32_t n_tokens,
                                   const std::uint32_t* start_pos,
@@ -2962,324 +2897,43 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
   // past max_blocks has no score slot in this row.
   if (t0 >= n_tokens || complete <= budget || b >= complete || b >= max_blocks)
     return;
-  const float total = SelectScoreBlock(
-      q + std::size_t{t0} * kSelectHeads * kSelectDim, blocks, b);
-  scores[std::size_t{t0} * max_blocks + b] = total;
-}
-
-// Indexer scores on the matrix cores, for prompt passes (SelectBlocks picks it
-// above 8 rows; decode and draft verification keep SelectScoreKernel). A
-// workgroup takes 32 rows (8 waves x 16 query rows: 4 rows x 4 heads) and
-// sweeps up to kSelChunks x 128 key blocks staged through LDS. Queries enter as
-// one f16 product, accumulated in f32: within about 5e-3 (relative) of
-// SelectScoreKernel's F32 sums, not bit-identical (blocks at the top-k boundary
-// can swap). Each row's arithmetic is the same however rows are grouped into
-// launches. SelectMarkKernel<.., true> restores the exact selection: the last
-// row tile also records each key dimension's largest magnitude (F16 bits) in
-// key_max, which bounds every score's error (see kSelErrAcc).
-constexpr std::uint32_t kSelTok = 32;
-constexpr std::uint32_t kSelKeys = 128;
-constexpr std::uint32_t kSelKStride = kSelectDim + 8;
-constexpr std::uint32_t kSelChunks = 8;
-
-__global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
-    const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
-    const std::uint32_t* start_pos, std::uint32_t first_token,
-    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
-    std::uint32_t grid_blocks, std::uint32_t* key_max) {
-  __shared__ __attribute__((aligned(16))) __half k_lds[kSelKeys * kSelKStride];
-  __shared__ std::uint32_t dim_max[kSelectDim];
-  // The last row tile stages every key any row of this launch scores.
-  const bool track_max = blockIdx.x + 1 == gridDim.x;
-  if (track_max && threadIdx.x < kSelectDim)
-    dim_max[threadIdx.x] = 0;
-  const std::uint32_t tid = threadIdx.x;
-  const std::uint32_t lane = tid & 31U;
-  const std::uint32_t wave = tid >> 5U;
-  const std::uint32_t sub = lane & 15U;
-  const std::uint32_t half_id = lane >> 4U;
-  const std::uint32_t tok0 = blockIdx.x * kSelTok;
-  const std::uint32_t start = *start_pos + first_token;
-  // A fragment: lane sub holds query row sub = (token sub / 4, head sub % 4).
-  const std::uint32_t row_tok = tok0 + wave * 4U + sub / 4U;
-  const bool row_live = row_tok < n_tokens;
-  const float* q_row =
-      q + ((static_cast<std::size_t>(row_live ? row_tok : 0) * kSelectHeads) +
-           (sub % 4U)) *
-              kSelectDim;
-  v16h qh[kSelectDim / 16];
+  float key[kSelectDim];
 #pragma unroll
-  for (std::uint32_t ks = 0; ks < kSelectDim / 16; ++ks) {
-#pragma unroll
-    for (std::uint32_t j = 0; j < 16; j += 4) {
-      const float4 v =
-          row_live ? *reinterpret_cast<const float4*>(q_row + (ks * 16) + j)
-                   : float4{0, 0, 0, 0};
-      const float f[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-      for (std::uint32_t u = 0; u < 4; ++u) {
-        qh[ks][j + u] = static_cast<_Float16>(f[u]);
-      }
-    }
-  }
-  const std::uint32_t last_tok = min(tok0 + kSelTok, n_tokens) - 1U;
-  const std::uint32_t limit =
-      min(min((start + last_tok + 1U) / ratio, max_blocks), grid_blocks);
-  const std::uint32_t key_base = blockIdx.y * kSelKeys * kSelChunks;
-  for (std::uint32_t c = 0; c < kSelChunks; ++c) {
-    const std::uint32_t k0 = key_base + (c * kSelKeys);
-    if (k0 >= limit)
-      break;  // uniform over the workgroup
-    __syncthreads();
-    for (std::uint32_t i = tid; i < kSelKeys * (kSelectDim / 8); i += 256) {
-      const std::uint32_t kb = i / (kSelectDim / 8);
-      const std::uint32_t part = i % (kSelectDim / 8);
-      uint4 v = {0, 0, 0, 0};
-      if (k0 + kb < limit)
-        v = reinterpret_cast<const uint4*>(
-            blocks + (static_cast<std::size_t>(k0 + kb) * kSelectDim))[part];
-      *reinterpret_cast<uint4*>(&k_lds[(kb * kSelKStride) + (part * 8)]) = v;
-      if (track_max) {
-        // F16 magnitude bits order like their values (NaN above infinity).
-        const std::uint32_t w[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-        for (std::uint32_t j = 0; j < 4; ++j) {
-          atomicMax(&dim_max[(part * 8) + (2 * j)], w[j] & 0x7FFFU);
-          atomicMax(&dim_max[(part * 8) + (2 * j) + 1], (w[j] >> 16) & 0x7FFFU);
-        }
-      }
-    }
-    __syncthreads();
+  for (unsigned i = 0; i < kSelectDim; ++i)
+    key[i] = __half2float(blocks[std::size_t{b} * kSelectDim + i]);
+  float total = 0.0F;
+#if __clang_major__ >= 23
+  // Newer LLVM versions hoist queries from all four unrolled heads,
+  // overflowing the scalar register file. LLVM 23 also spills into private
+  // memory. Keep one head live without changing the FMA or reduction order.
 #pragma unroll 1
-    for (std::uint32_t ct = 0; ct < kSelKeys / 16; ++ct) {
-      v8f acc = {};
-      const __half* kr = k_lds + (((ct * 16) + sub) * kSelKStride);
+#else
 #pragma unroll
-      for (std::uint32_t ks = 0; ks < kSelectDim / 16; ++ks) {
-        const v16h kf = LoadFrag(kr + (ks * 16));
-        acc = Wmma(qh[ks], kf, acc);
-      }
-      // D fragment: acc[i] is row 2i + half_id, column sub. Token t holds
-      // rows 4t..4t+3 (its four heads): two in each half of the wave.
-      const std::uint32_t b = k0 + (ct * 16) + sub;
+#endif
+  for (unsigned h = 0; h < kSelectHeads; ++h) {
+    const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
+    float partial[32];
 #pragma unroll
-      for (std::uint32_t t = 0; t < 4; ++t) {
-        float part_sum =
-            fmaxf(acc[2 * t], 0.0F) + fmaxf(acc[(2 * t) + 1], 0.0F);
-        part_sum += __shfl_xor(part_sum, 16, 32);
-        const std::uint32_t tok = tok0 + (wave * 4U) + t;
-        if (half_id == 0 && tok < n_tokens) {
-          const std::uint32_t complete = (start + tok + 1U) / ratio;
-          if (complete > budget && b < complete && b < max_blocks)
-            scores[(static_cast<std::size_t>(tok) * max_blocks) + b] = part_sum;
-        }
-      }
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      float dot = 0.0F;
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i)
+        dot = fmaf(query[lane + i * 32], key[lane + i * 32], dot);
+      partial[lane] = dot;
+      // Bound query-load hoisting: keeping all 128 scalar values live spills
+      // registers on gfx1151. Scheduling groups retain every FMA and sum.
+      if ((lane + 1) % 16 == 0)
+        __builtin_amdgcn_sched_barrier(0);
     }
-  }
-  if (track_max) {
-    __syncthreads();
-    if (threadIdx.x < kSelectDim)
-      atomicMax(&key_max[threadIdx.x], dim_max[threadIdx.x]);
-  }
-}
-
-// Error bound of SelectScoreWmmaKernel against SelectScoreKernel, per head:
-// |wmma - exact| <= sum_i (|q_i - f16(q_i)| + kSelErrAcc |q_i| + kSelErrAbs)
-// kmax_i, where kmax_i bounds key dimension i. The first term is the F16
-// query's own rounding; F16 x F16 products are exact in F32; each side's F32
-// accumulation of 128 products, its head ReLU and the four-head sum add below
-// 160 * 2^-24 relative even if the matrix cores truncate, under 270 * 2^-24.
-// kSelErrAcc = 2^-15 keeps a margin over both.
-constexpr float kSelErrAcc = 1.0F / 32768.0F;
-constexpr float kSelErrAbs = 1.0F / 16777216.0F;
-// Rows whose boundary band exceeds this many blocks rescore it in place and
-// rank the whole row again.
-constexpr std::uint32_t kSelBand = 1024;
-// F16 queries overflow at 65520; rows reaching this magnitude rescore exactly.
-constexpr float kSelQueryLimit = 65504.0F;
-
-// Query rows staged for SelectScoreHead: one padding float per head keeps the
-// four heads read together on distinct LDS banks.
-constexpr std::uint32_t kSelQueryStride = kSelectDim + 1;
-
-/// One head's ReLU term of SelectScoreBlock, with bitwise the same F32
-/// operations: summing the four heads' terms onto 0 in head order reproduces
-/// SelectScoreBlock's total. The pairwise tree (partial[l] += partial[l + d]
-/// for d = 16 .. 1) is evaluated depth first, so few partial sums are live:
-/// SelectMarkKernel keeps its occupancy.
-__device__ __forceinline__ float SelectScoreHead(const float* query,
-                                                 const __half* key) {
-#pragma clang fp reassociate(off)
-  const auto leaf = [&](unsigned lane) {
-    float dot = 0.0F;
 #pragma unroll
-    for (unsigned i = 0; i < 4; ++i)
-      dot = fmaf(query[lane + i * 32], __half2float(key[lane + i * 32]), dot);
-    return dot;
-  };
-  const auto s16 = [&](unsigned l) { return leaf(l) + leaf(l + 16); };
-  const auto s8 = [&](unsigned l) {
-    const float a = s16(l);
-    __builtin_amdgcn_sched_barrier(0);
-    const float b = s16(l + 8);
-    __builtin_amdgcn_sched_barrier(0);
-    return a + b;
-  };
-  const auto s4 = [&](unsigned l) {
-    const float a = s8(l);
-    __builtin_amdgcn_sched_barrier(0);
-    const float b = s8(l + 4);
-    __builtin_amdgcn_sched_barrier(0);
-    return a + b;
-  };
-  const float s2_0 = s4(0) + s4(2);
-  const float s2_1 = s4(1) + s4(3);
-  return fmaxf(s2_0 + s2_1, 0.0F);
-}
-
-/// Per-thread share of a row's score error bound (see kSelErrAcc), reduced
-/// per wave into wave_sums; infinite for rows the matrix cores cannot score.
-/// Also stages the row's queries for SelectScoreHead. Issued before the
-/// threshold search so its loads overlap it.
-template<std::uint32_t kBlock>
-__device__ void StageRowBound(const float* row_q, const std::uint32_t* key_max,
-                              float* query, float* wave_sums) {
-  float bound = 0.0F;
-  for (std::uint32_t i = threadIdx.x; i < kSelectHeads * kSelectDim;
-       i += kBlock) {
-    const float value = row_q[i];
-    query[(i / kSelectDim * kSelQueryStride) + (i % kSelectDim)] = value;
-    const float a = fabsf(value);
-    // The F16 query's own rounding error, then the accumulation terms.
-    const float rounding =
-        fabsf(value - static_cast<float>(static_cast<_Float16>(value)));
-    const std::uint32_t bits = key_max[i % kSelectDim];
-    const float k_mag =
-        bits >= 0x7C00U
-            ? INFINITY
-            : __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
-    bound += a < kSelQueryLimit
-                 ? (rounding + (kSelErrAcc * a) + kSelErrAbs) * k_mag
-                 : INFINITY;
-  }
+    for (unsigned delta = 16; delta; delta >>= 1) {
 #pragma unroll
-  for (int offset = 16; offset != 0; offset >>= 1)
-    bound += XorLane(bound, offset);
-  if ((threadIdx.x & 31U) == 0)
-    wave_sums[threadIdx.x >> 5U] = bound;
-}
-
-/// SelectMarkKernel<.., true>'s band repair for one row (see there). Writes
-/// the mask words and returns true, or, when the band exceeds kSelBand blocks,
-/// stores the band's exact scores, clears the words and returns false.
-template<std::uint32_t kBlock>
-__device__ bool RepairSelection(std::uint32_t* words, float* row_scores,
-                                const float* query, const __half* blocks,
-                                std::uint32_t complete, std::uint32_t budget,
-                                std::uint32_t threshold, std::uint32_t* band,
-                                float* band_score, float* wave_sums,
-                                std::uint32_t* band_count,
-                                std::uint32_t* high_count, bool aligned) {
-  // StageRowBound's wave sums; the threshold search synchronized since.
-  float bound = 0.0F;
-  for (std::uint32_t w = 0; w < kBlock / 32; ++w)
-    bound += wave_sums[w];
-  // Twice the per-score bound, widened for the bound's own F32 rounding.
-  const float width = 2.0F * 1.001F * bound;
-  const float center = __uint_as_float(threshold);
-  float lo = center - width;
-  float hi = center + width;
-  if (!(width <= 3.0e38F)) {
-    lo = -INFINITY;
-    hi = INFINITY;
+      for (unsigned lane = 0; lane < delta; ++lane)
+        partial[lane] += partial[lane + delta];
+    }
+    total += fmaxf(partial[0], 0.0F);
   }
-  std::uint32_t highs = 0;
-  const auto classify = [&](float v, std::uint32_t b, std::uint32_t& bits) {
-    if (v > hi) {
-      bits |= 1U << (b % 32);
-    } else if (v >= lo) {
-      const std::uint32_t slot = atomicAdd(band_count, 1U);
-      if (slot < kSelBand)
-        band[slot] = b;
-    }
-  };
-  for (std::uint32_t w = threadIdx.x; w * 32 < complete; w += kBlock) {
-    const std::uint32_t b0 = w * 32;
-    std::uint32_t bits = 0;
-    if (b0 + 31 < complete && aligned) {
-      float4 v[8];
-#pragma unroll
-      for (std::uint32_t j = 0; j < 8; ++j)
-        v[j] = reinterpret_cast<const float4*>(row_scores + b0)[j];
-#pragma unroll
-      for (std::uint32_t j = 0; j < 8; ++j) {
-        classify(v[j].x, b0 + (4 * j), bits);
-        classify(v[j].y, b0 + (4 * j) + 1, bits);
-        classify(v[j].z, b0 + (4 * j) + 2, bits);
-        classify(v[j].w, b0 + (4 * j) + 3, bits);
-      }
-    } else {
-      for (std::uint32_t j = 0; j < 32 && b0 + j < complete; ++j)
-        classify(row_scores[b0 + j], b0 + j, bits);
-    }
-    words[w] = bits;
-    highs += __popc(bits);
-  }
-  if (highs != 0)
-    atomicAdd(high_count, highs);
-  __syncthreads();
-  const std::uint32_t m = *band_count;
-  if (m <= kSelBand) {
-    // Four lanes per block, one head each, summed in head order.
-    const std::uint32_t head = threadIdx.x % kSelectHeads;
-    const std::uint32_t group = threadIdx.x & ~(kSelectHeads - 1);
-    for (std::uint32_t i0 = 0; i0 < m; i0 += kBlock / kSelectHeads) {
-      const std::uint32_t i = i0 + (threadIdx.x / kSelectHeads);
-      const std::uint32_t b = band[min(i, m - 1)];
-      const float term =
-          SelectScoreHead(query + (head * kSelQueryStride),
-                          blocks + (std::size_t{b} * kSelectDim));
-      float total = 0.0F;
-#pragma unroll
-      for (std::uint32_t h = 0; h < kSelectHeads; ++h)
-        total += __shfl(term, static_cast<int>((group + h) & 31U), 32);
-      if (head == 0 && i < m) {
-        band_score[i] = total;
-        row_scores[b] = total;
-      }
-    }
-    __syncthreads();
-    // Fewer than `budget` scores exceed the threshold, so rank >= 1 remains.
-    const std::uint32_t rank_limit = budget - *high_count;
-    for (std::uint32_t i = threadIdx.x; i < m; i += kBlock) {
-      const float s = band_score[i];
-      const std::uint32_t b = band[i];
-      std::uint32_t rank = 0;
-      for (std::uint32_t j = 0; j < m; ++j) {
-        const float other = band_score[j];
-        rank += (other > s || (other == s && band[j] < b)) ? 1U : 0U;
-      }
-      if (rank < rank_limit)
-        atomicOr(&words[b / 32], 1U << (b % 32));
-    }
-    return true;
-  }
-  for (std::uint32_t b = threadIdx.x; b < complete; b += kBlock) {
-    const float v = row_scores[b];
-    if (v >= lo && v <= hi) {
-      float total = 0.0F;
-      for (std::uint32_t h = 0; h < kSelectHeads; ++h)
-        total += SelectScoreHead(query + (h * kSelQueryStride),
-                                 blocks + (std::size_t{b} * kSelectDim));
-      row_scores[b] = total;
-    }
-  }
-  __threadfence_block();
-  __syncthreads();
-  for (std::uint32_t w = threadIdx.x; w * 32 < complete; w += kBlock)
-    words[w] = 0;
-  __syncthreads();
-  return false;
+  scores[std::size_t{t0} * max_blocks + b] = total;
 }
 
 /// Locate a descending histogram rank cooperatively over kBins bins with a
@@ -3335,34 +2989,24 @@ __device__ void FindHistogramThreshold(const std::uint32_t* histogram,
 /// Exact top-k over non-negative score bits. A sample chooses a histogram
 /// window; a clipped threshold falls back to the full key range. At most
 /// 4096 candidates are refined in LDS; larger bins use the original scores.
+/// Exact top-k over non-negative score bits. A sample chooses a histogram
+/// window; a clipped threshold falls back to the full key range. At most
+/// 4096 candidates are refined in LDS; larger bins use the original scores.
 /// Every score participates, and the final mask keeps lowest-index ties.
 /// Narrow batches use 1,024 threads per row: a single row's passes over its
 /// scores are bound by how much one block keeps in flight.
-/// kRepair ranks SelectScoreWmmaKernel's scores, then rescores with
-/// SelectScoreBlock every block within twice the error bound of the
-/// threshold. Blocks above that band are in the exact top-k and blocks below
-/// it are out, so ranking the band by exact score (lowest index first among
-/// ties) reproduces SelectScoreKernel's selection bit for bit. Band scores are
-/// written back, so the stored scores rank to the returned mask.
-template<std::uint32_t kBlock, bool kRepair = false>
+template<std::uint32_t kBlock>
 __launch_bounds__(kBlock) __global__
-    void SelectMarkKernel(std::uint32_t* mask, float* scores,
+    void SelectMarkKernel(std::uint32_t* mask, const float* scores,
                           const std::uint32_t* start_pos,
                           std::uint32_t first_token, std::uint32_t ratio,
                           std::uint32_t budget, std::uint32_t mask_words,
-                          std::uint32_t max_blocks, const float* q = nullptr,
-                          const __half* blocks = nullptr,
-                          const std::uint32_t* key_max = nullptr) {
+                          std::uint32_t max_blocks) {
   __shared__ std::uint32_t candidates[4096];
   __shared__ std::uint32_t hist[256];
   __shared__ std::uint32_t candidate_count;
   __shared__ std::uint32_t wave_ties[kBlock / 32];
   __shared__ std::uint32_t state[3];  // threshold, remaining, bin count
-  __shared__ std::uint32_t band_count;
-  __shared__ std::uint32_t high_count;
-  __shared__ float band_score[kRepair ? kSelBand : 1];
-  __shared__ float wave_sums[kBlock / 32];
-  __shared__ float row_query[kRepair ? kSelectHeads * kSelQueryStride : 1];
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t pos = *start_pos + first_token + t;
   // Only max_blocks scores exist per row (see SelectScoreKernel).
@@ -3380,137 +3024,111 @@ __launch_bounds__(kBlock) __global__
   const std::uint32_t wave = threadIdx.x >> 5;
   // Short rows already fit the original histogram cheaply.
   const bool windowed = complete >= 4096;
-  std::uint32_t threshold = 0;
-  std::uint32_t remaining = 0;
-  const auto find_threshold = [&] {
-    __syncthreads();  // a second search reuses the shared state
-    std::uint32_t maximum = 0;
-    if (windowed) {
-      maximum = threadIdx.x < min(complete, kThreads) ? sc[threadIdx.x] : 0u;
+  std::uint32_t maximum = 0;
+  if (windowed) {
+    maximum = threadIdx.x < min(complete, kThreads) ? sc[threadIdx.x] : 0u;
 #pragma unroll
-      for (unsigned offset = 16; offset > 0; offset /= 2)
-        maximum = max(maximum, XorLane(maximum, offset));
-      if (lane == 0)
-        wave_ties[wave] = maximum;
-      __syncthreads();
-      for (unsigned w = 0; w < kBlock / 32; ++w)
-        maximum = max(maximum, wave_ties[w]);
-    }
-    // Finer bins reduce contention among scores with similar exponents.
-    // The sample only places the window: clipped tails are still counted.
-    unsigned prefix_bits = windowed ? 14 : 20;
-    unsigned base =
-        (maximum >> prefix_bits) > 2047 ? (maximum >> prefix_bits) - 2047 : 0;
-    if (threadIdx.x == 0)
-      candidate_count = 0;
-    // Visit every score of the row. Aligned rows give each thread four
-    // 16-byte loads per step, issued before any of them is used.
-    const auto for_each_score = [&](auto&& visit) {
-      constexpr std::uint32_t kLoads = 4;
-      constexpr std::uint32_t kStep = kLoads * 4;
-      for (std::uint32_t b = threadIdx.x * kStep; b < complete;
-           b += blockDim.x * kStep) {
-        if (b + kStep - 1 < complete && max_blocks % 4 == 0) {
-          uint4 v[kLoads];
+    for (unsigned offset = 16; offset > 0; offset /= 2)
+      maximum = max(maximum, XorLane(maximum, offset));
+    if (lane == 0)
+      wave_ties[wave] = maximum;
+    __syncthreads();
+    for (unsigned w = 0; w < kBlock / 32; ++w)
+      maximum = max(maximum, wave_ties[w]);
+  }
+  // Finer bins reduce contention among scores with similar exponents.
+  // The sample only places the window: clipped tails are still counted.
+  unsigned prefix_bits = windowed ? 14 : 20;
+  unsigned base =
+      (maximum >> prefix_bits) > 2047 ? (maximum >> prefix_bits) - 2047 : 0;
+  if (threadIdx.x == 0)
+    candidate_count = 0;
+  // Visit every score of the row. Aligned rows give each thread four
+  // 16-byte loads per step, issued before any of them is used.
+  const auto for_each_score = [&](auto&& visit) {
+    constexpr std::uint32_t kLoads = 4;
+    constexpr std::uint32_t kStep = kLoads * 4;
+    for (std::uint32_t b = threadIdx.x * kStep; b < complete;
+         b += blockDim.x * kStep) {
+      if (b + kStep - 1 < complete && max_blocks % 4 == 0) {
+        uint4 v[kLoads];
 #pragma unroll
-          for (std::uint32_t j = 0; j < kLoads; ++j)
-            v[j] = *reinterpret_cast<const uint4*>(sc + b + (j * 4));
+        for (std::uint32_t j = 0; j < kLoads; ++j)
+          v[j] = *reinterpret_cast<const uint4*>(sc + b + (j * 4));
 #pragma unroll
-          for (std::uint32_t j = 0; j < kLoads; ++j) {
-            visit(v[j].x);
-            visit(v[j].y);
-            visit(v[j].z);
-            visit(v[j].w);
-          }
-        } else {
-          for (std::uint32_t j = 0; j < kStep && b + j < complete; ++j)
-            visit(sc[b + j]);
+        for (std::uint32_t j = 0; j < kLoads; ++j) {
+          visit(v[j].x);
+          visit(v[j].y);
+          visit(v[j].z);
+          visit(v[j].w);
         }
-      }
-    };
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
-      for (unsigned i = threadIdx.x; i < 4096; i += blockDim.x)
-        candidates[i] = 0;
-      __syncthreads();
-      const auto bin = [&](std::uint32_t value) {
-        const auto key = value >> prefix_bits;
-        return key > base ? min(key - base, 4095u) : 0u;
-      };
-      for_each_score(
-          [&](std::uint32_t v) { atomicAdd(&candidates[bin(v)], 1u); });
-      __syncthreads();
-      FindHistogramThreshold<4096, kBlock>(candidates, budget, wave_ties,
-                                           state);
-      if (!windowed || attempt != 0 ||
-          (state[0] != 4095 && (state[0] != 0 || base == 0)))
-        break;
-      // A clipped threshold needs a histogram over the full 32-bit keys.
-      prefix_bits = 20;
-      base = 0;
-    }
-    std::uint32_t prefix = (base + state[0]) << prefix_bits;
-    remaining = state[1];
-    // Reuse the first histogram as a bounded candidate list. If its bin is
-    // larger, later radix passes read the original scores instead.
-    const bool compact = state[2] <= 4096 && remaining != state[2];
-    const std::uint32_t input_count = compact ? state[2] : complete;
-    if (compact) {
-      // Candidate order is irrelevant: only their values are refined.
-      const auto keep = [&](std::uint32_t v) {
-        if ((v & (~0u << prefix_bits)) == prefix)
-          candidates[atomicAdd(&candidate_count, 1u)] = v;
-      };
-      for_each_score(keep);
-      __syncthreads();
-    }
-    // A whole bin can be accepted as soon as its count fills the remaining
-    // budget. Otherwise refine the remaining bits, at most eight per pass.
-    for (unsigned bits = prefix_bits; bits > 0 && remaining != state[2];) {
-      const unsigned digit_bits = min(bits, 8u);
-      const std::uint32_t prefix_mask = ~0u << bits;
-      bits -= digit_bits;
-      const std::uint32_t radix_mask = (1u << digit_bits) - 1;
-      if (threadIdx.x < 256)
-        hist[threadIdx.x] = 0;
-      __syncthreads();
-      const auto count_digit = [&](std::uint32_t v) {
-        if ((v & prefix_mask) == prefix)
-          atomicAdd(&hist[(v >> bits) & radix_mask], 1u);
-      };
-      if (compact) {
-        for (std::uint32_t b = threadIdx.x; b < input_count; b += blockDim.x)
-          count_digit(candidates[b]);
       } else {
-        for_each_score(count_digit);
+        for (std::uint32_t j = 0; j < kStep && b + j < complete; ++j)
+          visit(sc[b + j]);
       }
-      __syncthreads();
-      FindHistogramThreshold<256, kBlock>(hist, remaining, wave_ties, state);
-      prefix |= state[0] << bits;
-      remaining = state[1];
-      __syncthreads();
     }
-    threshold = prefix;
   };
-  if constexpr (kRepair) {
-    StageRowBound<kBlock>(q + std::size_t{t} * kSelectHeads * kSelectDim,
-                          key_max, row_query, wave_sums);
-    if (threadIdx.x == 0) {
-      band_count = 0;
-      high_count = 0;
-    }
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    for (unsigned i = threadIdx.x; i < 4096; i += blockDim.x)
+      candidates[i] = 0;
+    __syncthreads();
+    const auto bin = [&](std::uint32_t value) {
+      const auto key = value >> prefix_bits;
+      return key > base ? min(key - base, 4095u) : 0u;
+    };
+    for_each_score(
+        [&](std::uint32_t v) { atomicAdd(&candidates[bin(v)], 1u); });
+    __syncthreads();
+    FindHistogramThreshold<4096, kBlock>(candidates, budget, wave_ties, state);
+    if (!windowed || attempt != 0 ||
+        (state[0] != 4095 && (state[0] != 0 || base == 0)))
+      break;
+    // A clipped threshold needs a histogram over the full 32-bit keys.
+    prefix_bits = 20;
+    base = 0;
   }
-  find_threshold();
-  if constexpr (kRepair) {
-    if (RepairSelection<kBlock>(words, scores + std::size_t{t} * max_blocks,
-
-                                row_query, blocks, complete, budget, threshold,
-                                candidates, band_score, wave_sums, &band_count,
-                                &high_count, max_blocks % 4 == 0)) {
-      return;
-    }
-    // The band overflowed: its exact scores are stored, rank them again.
-    find_threshold();
+  std::uint32_t prefix = (base + state[0]) << prefix_bits;
+  std::uint32_t remaining = state[1];
+  // Reuse the first histogram as a bounded candidate list. If its bin is
+  // larger, later radix passes read the original scores instead.
+  const bool compact = state[2] <= 4096 && remaining != state[2];
+  const std::uint32_t input_count = compact ? state[2] : complete;
+  if (compact) {
+    // Candidate order is irrelevant: only their values are refined.
+    const auto keep = [&](std::uint32_t v) {
+      if ((v & (~0u << prefix_bits)) == prefix)
+        candidates[atomicAdd(&candidate_count, 1u)] = v;
+    };
+    for_each_score(keep);
+    __syncthreads();
   }
+  // A whole bin can be accepted as soon as its count fills the remaining
+  // budget. Otherwise refine the remaining bits, at most eight per pass.
+  for (unsigned bits = prefix_bits; bits > 0 && remaining != state[2];) {
+    const unsigned digit_bits = min(bits, 8u);
+    const std::uint32_t prefix_mask = ~0u << bits;
+    bits -= digit_bits;
+    const std::uint32_t radix_mask = (1u << digit_bits) - 1;
+    if (threadIdx.x < 256)
+      hist[threadIdx.x] = 0;
+    __syncthreads();
+    const auto count_digit = [&](std::uint32_t v) {
+      if ((v & prefix_mask) == prefix)
+        atomicAdd(&hist[(v >> bits) & radix_mask], 1u);
+    };
+    if (compact) {
+      for (std::uint32_t b = threadIdx.x; b < input_count; b += blockDim.x)
+        count_digit(candidates[b]);
+    } else {
+      for_each_score(count_digit);
+    }
+    __syncthreads();
+    FindHistogramThreshold<256, kBlock>(hist, remaining, wave_ties, state);
+    prefix |= state[0] << bits;
+    remaining = state[1];
+    __syncthreads();
+  }
+  const std::uint32_t threshold = prefix;
   // Blocks strictly above the threshold are in; the first `remaining` ties
   // in index order fill the budget. Ties are ranked with a wave ballot and
   // a per-chunk scan over the eight waves.
@@ -3967,10 +3585,14 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
 template<unsigned MaxExperts>
-__device__ __forceinline__ void RouterTopKBody(
-    std::uint32_t t, const float* logits, std::uint32_t stride,
-    std::int32_t* ids, float* weights, std::uint32_t n_experts, std::uint32_t k,
-    float* probs, float* shared, std::uint32_t* chosen, float* chosen_p) {
+__global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
+                                 std::int32_t* ids, float* weights,
+                                 std::uint32_t n_experts, std::uint32_t k) {
+  __shared__ float probs[1024];
+  __shared__ float shared[32];
+  __shared__ std::uint32_t chosen[32];
+  __shared__ float chosen_p[32];
+  const std::uint32_t t = blockIdx.x;
   const float* src = logits + static_cast<std::size_t>(t) * stride;
   float local_max = -INFINITY;
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -4038,18 +3660,6 @@ __device__ __forceinline__ void RouterTopKBody(
       weights[t * k + slot] = chosen_p[slot] / sum;
     }
   }
-}
-
-template<unsigned MaxExperts>
-__global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
-                                 std::int32_t* ids, float* weights,
-                                 std::uint32_t n_experts, std::uint32_t k) {
-  __shared__ float probs[1024];
-  __shared__ float shared[32];
-  __shared__ std::uint32_t chosen[32];
-  __shared__ float chosen_p[32];
-  RouterTopKBody<MaxExperts>(blockIdx.x, logits, stride, ids, weights,
-                             n_experts, k, probs, shared, chosen, chosen_p);
 }
 
 /// grid (tokens, dim chunks of kThreads).
@@ -5550,40 +5160,11 @@ constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 /// block_q5_K: the Q4_K header, 32 high-bit bytes (bit s of byte j is the
 /// fifth bit of element j of K block s), then the Q4_K nibble layout.
 constexpr std::size_t kQ5KBlockBytes = 176;
-/// block_q6_K: ql[128], qh[64], scales[16], d (half).
-constexpr std::size_t kQ6KBlockBytes = 210;
-
-/// Q6_K K block `b` (0..7) of a superblock, 16-element half `part`:
-/// codes 0..63 packed four per word.
-__device__ __forceinline__ void Q6KCodes(const std::uint8_t* sb, int b,
-                                         int part, std::uint32_t (&codes)[4]) {
-  const int n = b / 4;
-  const int q = b % 4;
-  std::uint32_t ql[4];
-  std::uint32_t qh[4];
-  __builtin_memcpy(ql, sb + 64 * n + 32 * (q % 2) + 16 * part, 16);
-  __builtin_memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
-  const unsigned lo_shift = 4U * static_cast<unsigned>(q / 2);
-  const unsigned hi_shift = 2U * static_cast<unsigned>(q);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    codes[i] = ((ql[i] >> lo_shift) & 0x0F0F0F0FU) |
-               (((qh[i] >> hi_shift) & 0x03030303U) << 4U);
-  }
-}
-
-__device__ __forceinline__ float Q6KScale(const std::uint8_t* sb, int g) {
-  const auto sc = static_cast<std::int8_t>(sb[192 + g]);
-  std::uint16_t d;
-  __builtin_memcpy(&d, sb + 208, 2);
-  return __half2float(__ushort_as_half(d)) * static_cast<float>(sc);
-}
 
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
-         : kType == WeightType::kQ6_K ? (k / 256) * kQ6KBlockBytes
          : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
                                       : (k / 32) * sizeof(Q8_0Block);
 }
@@ -5636,12 +5217,11 @@ __launch_bounds__(256) __global__
   constexpr int kWaveRowTiles = BM / 128;  // 16-row tiles per wave
   constexpr bool kQ5 = kType == WeightType::kQ5_1;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
-  constexpr bool kQ6K = kType == WeightType::kQ6_K;
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
   constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
-  // two nibble blocks are two, Q8_0's or Q6_K's two blocks per K32 are four.
-  constexpr int kChunks = (kQ8 || kQ6K) ? 2 * BK : BK;
+  // two nibble blocks are two, Q8_0's two byte blocks are four.
+  constexpr int kChunks = kQ8 ? 2 * BK : BK;
 
   // LDS plan (bytes): the code plane holds BM rows x kChunks 16-byte chunks
   // with the chunks of nearby rows permuted so a fragment read (one row per
@@ -5650,7 +5230,7 @@ __launch_bounds__(256) __global__
   // contiguous bytes; the epilogue reuses it all.
   constexpr int kCodeBytes = BM * kChunks * 16;
   constexpr int kHighBytes = (kQ5 || kQ5K) ? BK * BM * 4 : 0;
-  constexpr int kScaleBytes = (kQ6K ? 2 * BK : BK) * BM * 4;
+  constexpr int kScaleBytes = BK * BM * 4;
   // One slot of padding per activation quarter plane: the eight chunks of
   // a token then land on eight bank groups when they are written.
   constexpr int kActStride = BN + 1;
@@ -5771,22 +5351,6 @@ __launch_bounds__(256) __global__
         f_dm[u] = *reinterpret_cast<const std::uint16_t*>(blk);
         __builtin_memcpy(&f_codes[u], blk + 2, 16);
         __builtin_memcpy(&f_codes_hi[u], blk + 18, 16);
-      } else if constexpr (kQ6K) {
-        const int b0 = kb0 % 8;
-        const auto* sb =
-            f_ptr[u] + static_cast<std::size_t>(kb0 / 8) * kQ6KBlockBytes;
-        std::uint32_t c0[4];
-        std::uint32_t c1[4];
-        Q6KCodes(sb, b0, f_c, c0);
-        Q6KCodes(sb, b0 + 1, f_c, c1);
-        f_codes[u] = make_uint4(c0[0], c0[1], c0[2], c0[3]);
-        f_codes_hi[u] = make_uint4(c1[0], c1[1], c1[2], c1[3]);
-        const int b1 = b0 + 1;
-        const float s0 =
-            f_live[u] ? Q6KScale(sb, 8 * (b0 / 4) + 2 * (b0 % 4) + f_c) : 0.0F;
-        const float s1 =
-            f_live[u] ? Q6KScale(sb, 8 * (b1 / 4) + 2 * (b1 % 4) + f_c) : 0.0F;
-        f_dm[u] = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(s0, s1));
       } else {
         constexpr int kBlockChunks = kQ5K ? 11 : 9;
         constexpr int kCodeChunk = kQ5K ? 3 : 1;
@@ -5861,9 +5425,6 @@ __launch_bounds__(256) __global__
         s_codes[swizzle(row, 2 * f_c)] = f_codes[u];
         s_codes[swizzle(row, (2 * f_c) + 1)] = f_codes_hi[u];
         scale_bias = f_live[u] ? f_dm[u] : 0U;  // half2 (d, 0)
-      } else if constexpr (kQ6K) {
-        s_codes[swizzle(row, f_c)] = f_codes[u];
-        s_codes[swizzle(row, 2 + f_c)] = f_codes_hi[u];
       } else {
         s_codes[swizzle(row, f_c)] = f_codes[u];
       }
@@ -5871,14 +5432,6 @@ __launch_bounds__(256) __global__
         s_high[(f_c * BM) + row] = f_high[u];
       }
       if constexpr (kQ8) {
-      } else if constexpr (kQ6K) {
-        const __half2 dm = __builtin_bit_cast(__half2, f_dm[u]);
-        const float d0 = f_live[u] ? __low2float(dm) : 0.0F;
-        const float d1 = f_live[u] ? __high2float(dm) : 0.0F;
-        s_scale[(f_c * BM) + row] =
-            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(d0, 0.0F));
-        s_scale[((2 + f_c) * BM) + row] =
-            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(d1, 0.0F));
       } else if constexpr (kQ5) {
         s_high[(f_c * BM) + row] = f_high[u];
         const __half2 dm = __builtin_bit_cast(__half2, f_dm[u]);
@@ -5907,9 +5460,7 @@ __launch_bounds__(256) __global__
         scale_bias = __builtin_bit_cast(std::uint32_t,
                                         __floats2half2_rn(scale, -offset));
       }
-      if constexpr (!kQ6K) {
-        s_scale[(f_c * BM) + row] = scale_bias;
-      }
+      s_scale[(f_c * BM) + row] = scale_bias;
     }
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i) {
@@ -5928,11 +5479,11 @@ __launch_bounds__(256) __global__
     }
   }
 
-  constexpr float kCodeMagic = kQ8 ? -1152.0F : kQ6K ? -1056.0F : -1024.0F;
-  const __half2 magic = __floats2half2_rn(kCodeMagic, kCodeMagic);
+  const __half2 magic =
+      __floats2half2_rn(kQ8 ? -1152.0F : -1024.0F, kQ8 ? -1152.0F : -1024.0F);
   const auto compute_stage = [&]() {
     uint4 raw[kWaveRowTiles][BK];
-    if constexpr (!kQ8 && !kQ6K) {
+    if constexpr (!kQ8) {
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
@@ -5949,9 +5500,8 @@ __launch_bounds__(256) __global__
 #pragma unroll
       for (int u = 0; u < kWaveRowTiles; ++u) {
         const int row = (wave_id * 16) + (u * 128) + sub_lane;
-        const int scale_slot = kQ6K ? (2 * kb) : kb;
         const __half2 sb =
-            __builtin_bit_cast(__half2, s_scale[(scale_slot * BM) + row]);
+            __builtin_bit_cast(__half2, s_scale[(kb * BM) + row]);
         const __half2 scale2 = __low2half2(sb);
         const __half2 bias2 = __high2half2(sb);
         std::uint32_t nib[8];
@@ -5981,17 +5531,6 @@ __launch_bounds__(256) __global__
             nib[4 + i] = ((words[i] >> 4U) & 0x0F0F0F0FU) |
                          SpreadHighBits((high >> (16 + 4 * i)) & 0xFU);
           }
-        } else if constexpr (kQ6K) {
-          // Q6_K: the two 16-byte part chunks of K block kb hold the 0..63
-          // codes for elements 0-15 and 16-31.
-          const uint4 c0 = s_codes[swizzle(row, 2 * kb)];
-          const uint4 c1 = s_codes[swizzle(row, (2 * kb) + 1)];
-          const std::uint32_t words[8] = {c0.x, c0.y, c0.z, c0.w,
-                                          c1.x, c1.y, c1.z, c1.w};
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            nib[i] = words[i];
-          }
         } else {
           // Q4_K / Q5_K: elements 0-15 of K block kb0 + kb are the low
           // (kb = 0) or high (kb = 1) nibbles of chunk 0, elements 16-31
@@ -6010,25 +5549,9 @@ __launch_bounds__(256) __global__
           }
         }
         __half2 h[16];
-        if constexpr (kQ6K) {
-          const __half2 sb_hi =
-              __builtin_bit_cast(__half2, s_scale[((2 * kb + 1) * BM) + row]);
-          const __half2 scale2_hi = __low2half2(sb_hi);
-          const __half2 bias2_hi = __high2half2(sb_hi);
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
-          }
-#pragma unroll
-          for (int i = 4; i < 8; ++i) {
-            CodesToHalves(nib[i], magic, scale2_hi, bias2_hi, h[2 * i],
-                          h[2 * i + 1]);
-          }
-        } else {
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
-          }
+        for (int i = 0; i < 8; ++i) {
+          CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
         }
         __builtin_memcpy(&a_lo[u], &h[0], 32);
         __builtin_memcpy(&a_hi[u], &h[8], 32);
@@ -7510,12 +7033,6 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
                          out_half, m, k, nullptr);
       return true;
-    case WeightType::kQ6_K:
-      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ6_K, kBM, BN, kBK>),
-                         grid, dim3(kThreads), 0, stream, w, x, tiles,
-                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k, nullptr);
-      return true;
     default:
       return false;
   }
@@ -7528,10 +7045,7 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   const std::size_t block_elems =
-      (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
-       type == WeightType::kQ6_K)
-          ? 256
-          : 64;
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
@@ -9078,37 +8592,17 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   // launch passes its live range, sparing the empty workgroups.
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
-  // Prompt passes (more than 8 rows) score on the matrix cores; decode and
-  // draft verification keep SelectScoreKernel.
-  if (n_tokens > 8) {
-    auto* key_max = reinterpret_cast<std::uint32_t*>(
-        scores + (static_cast<std::size_t>(n_tokens) * max_blocks));
-    (void)hipMemsetAsync(key_max, 0, kSelectDim * sizeof(std::uint32_t),
-                         stream);
-    const dim3 wgrid(
-        (n_tokens + kSelTok - 1) / kSelTok,
-        (grid_blocks + (kSelKeys * kSelChunks) - 1) / (kSelKeys * kSelChunks));
-    hipLaunchKernelGGL(SelectScoreWmmaKernel, wgrid, dim3(256), 0, stream, q,
-                       blocks, scores, n_tokens, start_pos, first_token, ratio,
-                       budget, max_blocks, grid_blocks, key_max);
-    hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_tokens),
-                       dim3(kThreads), 0, stream, mask, scores, start_pos,
-                       first_token, ratio, budget, mask_words, max_blocks, q,
-                       blocks, key_max);
-    return;
-  } else {
-    const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
-                       blocks, scores, n_tokens, start_pos, first_token, ratio,
-                       budget, max_blocks);
-  }
+  const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
+                     blocks, scores, n_tokens, start_pos, first_token, ratio,
+                     budget, max_blocks);
   constexpr std::uint32_t kNarrowMarkThreads = 1024;
   const auto mark = n_tokens <= 4 ? SelectMarkKernel<kNarrowMarkThreads>
                                   : SelectMarkKernel<kThreads>;
   hipLaunchKernelGGL(mark, dim3(n_tokens),
                      dim3(n_tokens <= 4 ? kNarrowMarkThreads : kThreads), 0,
                      stream, mask, scores, start_pos, first_token, ratio,
-                     budget, mask_words, max_blocks, nullptr, nullptr, nullptr);
+                     budget, mask_words, max_blocks);
 }
 
 void Attention(const float* q, const __half* k_cache, const __half* v_cache,
@@ -9200,15 +8694,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          bool last_only) {
   // Flash-Next packs 24 query heads, Qwen4-35B-A3B 16, over two KV heads.
   if ((heads != 24 && heads != 16) || kv_heads != kWmmaKvHeads ||
-      d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0) {
-    return false;
-  }
-  // mask_words is the model-wide mask stride; the union kernel's capacity is
-  // bounded by this launch's causal extent, so a long-context model's stride
-  // must not refuse the launch while the session's extent still fits.
-  const std::uint32_t extent_words =
-      ((start_pos + n_tokens + ratio - 1) / ratio + 31) / 32;
-  if (mask != nullptr && extent_words > kWmmaMaxMaskWords) {
+      d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0 ||
+      (mask != nullptr && mask_words > kWmmaMaxMaskWords)) {
     return false;
   }
   if (heads == 24) {
@@ -9239,131 +8726,6 @@ void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
   } else {
     hipLaunchKernelGGL((RouterTopKKernel<1024>), dim3(n_tokens), dim3(kThreads),
                        0, stream, logits, stride, ids, weights, n_experts, k);
-  }
-}
-
-/// Counters of RouterFusedKernel, zero between launches.
-struct RouterFusedState {
-  unsigned done;    ///< projection blocks finished
-  unsigned exited;  ///< selection blocks finished
-};
-
-/// A decode pass's router in one launch: SmallGemmKernel's rows (eight per
-/// block) and then RouterTopKKernel's block per token, which waits for every
-/// logit row. Each wave and block keeps its kernel's arithmetic.
-template<WeightType type, unsigned tokens, bool kWhole>
-__launch_bounds__(kThreads) __global__
-    void RouterFusedKernel(const void* w, const float* x, float* logits,
-                           std::uint32_t m, std::uint32_t k, std::int32_t* ids,
-                           float* weights, std::uint32_t n_experts,
-                           std::uint32_t top_k, RouterFusedState* st) {
-  __shared__ float probs[1024];
-  __shared__ float shared[32];
-  __shared__ std::uint32_t chosen[32];
-  __shared__ float chosen_p[32];
-  constexpr std::uint32_t kRows = kThreads / 32;
-  const std::uint32_t gemm_blocks = (m + kRows - 1) / kRows;
-  if (blockIdx.x < gemm_blocks) {
-    SmallGemmBody<type, tokens, false, kWhole>(blockIdx.x, 0, w, x, logits, m,
-                                               k);
-    FusedDone(&st->done);
-    return;
-  }
-  FusedWait(&st->done, gemm_blocks);
-  RouterTopKBody<512>(blockIdx.x - gemm_blocks, logits, m, ids, weights,
-                      n_experts, top_k, probs, shared, chosen, chosen_p);
-  __syncthreads();
-  if (threadIdx.x == 0 &&
-      __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
-                             __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {
-    FusedClear(&st->done);
-    FusedClear(&st->exited);
-  }
-}
-
-std::size_t RouterFusedStateBytes() {
-  return sizeof(RouterFusedState);
-}
-
-namespace {
-
-template<WeightType type, unsigned tokens>
-void LaunchRouterFused(const void* w, const float* x, float* logits,
-                       std::uint32_t m, std::uint32_t k, std::int32_t* ids,
-                       float* weights, std::uint32_t n_experts,
-                       std::uint32_t top_k, void* state, hipStream_t stream) {
-  constexpr std::uint32_t kRows = kThreads / 32;
-  const bool whole = (reinterpret_cast<std::uintptr_t>(w) |
-                      reinterpret_cast<std::uintptr_t>(x)) %
-                             16 ==
-                         0 &&
-                     k % (32 * 4 * 4) == 0;
-  const dim3 grid((m + kRows - 1) / kRows + tokens);
-  const auto st = static_cast<RouterFusedState*>(state);
-  if (whole) {
-    hipLaunchKernelGGL((RouterFusedKernel<type, tokens, true>), grid,
-                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
-                       weights, n_experts, top_k, st);
-  } else {
-    hipLaunchKernelGGL((RouterFusedKernel<type, tokens, false>), grid,
-                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
-                       weights, n_experts, top_k, st);
-  }
-}
-
-template<WeightType type>
-void RouterFusedForType(const void* w, const float* x, float* logits,
-                        std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
-                        std::int32_t* ids, float* weights,
-                        std::uint32_t n_experts, std::uint32_t top_k,
-                        void* state, hipStream_t stream) {
-  switch (tokens) {
-#define GUFO_ROUTER_FUSED(n)                                            \
-  case n:                                                               \
-    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
-                                      n_experts, top_k, state, stream)
-    GUFO_ROUTER_FUSED(1);
-    GUFO_ROUTER_FUSED(2);
-    GUFO_ROUTER_FUSED(3);
-    GUFO_ROUTER_FUSED(4);
-    GUFO_ROUTER_FUSED(5);
-    GUFO_ROUTER_FUSED(6);
-    GUFO_ROUTER_FUSED(7);
-    GUFO_ROUTER_FUSED(8);
-#undef GUFO_ROUTER_FUSED
-    default:
-      throw std::logic_error("fused router requires 1-8 token rows");
-  }
-}
-
-}  // namespace
-
-bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
-                 std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
-                 std::int32_t* ids, float* weights, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, hipStream_t stream) {
-  if (state == nullptr || tokens == 0 || tokens > 8 || n_experts > 512 ||
-      top_k > 32 || m <= n_experts) {
-    return false;
-  }
-  switch (type) {
-    case WeightType::kF32:
-      RouterFusedForType<WeightType::kF32>(w, x, logits, tokens, m, k, ids,
-                                           weights, n_experts, top_k, state,
-                                           stream);
-      return true;
-    case WeightType::kF16:
-      RouterFusedForType<WeightType::kF16>(w, x, logits, tokens, m, k, ids,
-                                           weights, n_experts, top_k, state,
-                                           stream);
-      return true;
-    case WeightType::kBF16:
-      RouterFusedForType<WeightType::kBF16>(w, x, logits, tokens, m, k, ids,
-                                            weights, n_experts, top_k, state,
-                                            stream);
-      return true;
-    default:
-      return false;
   }
 }
 

@@ -10,12 +10,25 @@ Boundaries for every tracked repo live in [REVIEW-SOURCES.md](REVIEW-SOURCES.md)
 read the **Closed — do not re-review** table in
 [REVIEW-20261210c.md](REVIEW-20261210c.md) first so no verdict is derived twice.
 
-Open ports from the 2026-12-10 (c) sweep, highest first: #1876 (take with
-#1814), #1894, #1872 (Qwen4 non-English draft groups), #1855 (new runner
-capability, not a port). Already taken: prefill shortest-remaining-first with
-aging (#1861, ported 2026-12-17 - short-request TTFT ~3x, aggregate +4.6%);
-hipBLASLt plan/enqueue races (#1865 + #1899) - see the port entries at the end
-of this file.
+Open ports from the 2026-12-12 sweep, highest first: gufo #1937 (SmallGemm
+4KB-LDS F16 fast path, Qwen4 decode/verify), gufo #1928 subset (GDN/Z
+overlap, deferred `hipMemRelease` + wide scratch sets, indexer WMMA scoring
+with exact-selection repair — dedicated session). The 2026-12-13 sweep adds
+one conditional item, gufo #2002: the full lossless C12 copy is a Qwen4
+Q8-only win (+12.7% AR, +13.2% DFlash2, +12.5% MTP), so that path stays
+closed, but upstream reports **Q4 prefill +8.1% at 1.7K / +4.0% at 7.2K**.
+Those rows predate five upstream perf commits and may overlap the PR's other
+prefill slices, so isolate and re-measure before porting; see the conditional
+section at the end. gufo #2018 is multi-session batching, not a single-stream
+port; see [REVIEW-20261213.md](REVIEW-20261213.md). The MBufo tokenization
+memo candidate died on verification: the fork already has the suffix-only
+prefix memo (`PromptTokenCache`), see [REVIEW-20261212.md](REVIEW-20261212.md)
+§4. Still open from 2026-12-10 (c):
+#1876 (take with #1814), #1894, #1872 (Qwen4 non-English draft groups),
+#1855 (new runner capability, not a port). Already taken: hipBLASLt
+plan/enqueue races (#1865 + #1899) and prefill shortest-remaining-first with
+aging (#1861, upstream TTFT 67.0 -> 48.2 s mean on 3x64K) - see the port
+entries at the end of this file.
 
 No plan-mode restrictions apply now. Measure every kernel change with the same
 TheRock ROCm 10.0.0 / clang 23 toolchain used for the Windows build.
@@ -43,12 +56,15 @@ that trade-off is revisited explicitly.
 
 - Upstream: <https://github.com/gufo-org/gufo>
 - Review clone: `%TEMP%\opencode\gufo-upstream` (bare clone works; fetch +
-  `git show <sha>`). Last swept upstream `f6346864` (2026-11-18) on 2026-11-18:
-  no new upstream commits since `8c332a02`; open-PR triage in the 2026-11-18
-  section below (893 rejected: 960-commit infrastructure gap),
+  `git show <sha>`). Last swept upstream `56b540a4` (2026-12-13):
+  see [REVIEW-20261213.md](REVIEW-20261213.md) for the boundary table and
+  verdicts; earlier: `c6a7cb38` (2026-12-12) in
+  [REVIEW-20261212.md](REVIEW-20261212.md), and `f6346864` (2026-11-18)
+  with open-PR triage in the
+  2026-11-18 section below (893 rejected: 960-commit infrastructure gap),
   see "Upstream sweep 2026-10-30"
 - Local base: upstream `fee9d2a` (PR #314 fix)
-- Local Windows HEAD at review: `c85aada`
+- Local Windows HEAD at review: `110cb0cf` (2026-12-12)
 - Local fork already has Windows-specific work in
   [WINDOWS.md](WINDOWS.md): copy kernels, recorded rollback, flag waits,
   fast sampling, fused HC down, hot-first upload, and 128 n-gram readers.
@@ -3657,285 +3673,86 @@ batch 32, 12 rounds, zeroed operands, output must stay zero) and
 this repro shape. No perf or numerics change: the lock is held only around the
 enqueue, the tuner only during its own measurements.
 
-## Port 2026-12-16: router projection + top-k fusion (mikealanni 3a23ee62)
+## Port 2026-12-10: prefill shortest-remaining-first with aging (#1861)
 
-`RouterFused` runs a decode pass's router projection and top-k selection (1–8
-token rows) as one launch instead of two, saving one launch per layer. It
-reuses the fork's `SmallGemm` and `RouterTopK` bodies, so logits, ids and
-weights stay bit-identical; tests cover F32/F16/BF16, aligned and scalar
-paths, guards, replay and uncovered-shape rejection. Local Qwen4 UD-Q4_K_XL
-`-p 2048 -n 128 -r 5`: AR tg128 62.89→63.18 tok/s (+0.46%), MTP tg128
-78.52→78.99 (+0.60%); prefill unchanged, depth 8192/32768 within noise.
+Upstream replaced the prefill turn-taking (a request that just ran one chunk was
+reordered behind an arrival, `last_prefill_request_id`) with a policy that ranks
+every resident prompt: one a single unit finishes first (shortest first), then
+any prompt that has watched others prefill `kPrefillAging` (2) times its own
+remaining tokens (earliest arrival first), then the shortest remaining prompt.
+Ties go to the earlier arrival. Only the order changes, never how a unit is
+sized.
 
-Rejected the same sweep's cooperative 4 KB LDS `SmallGemm` (#1937 `bfcd8e8c`):
-the fork's tokens-specialized `kWhole` vector path was faster at every runtime
-shape and full-model AR/MTP regressed about 2%; the route was deleted.
+Here the policy lives inline in `src/cli/serve/text_generation_scheduler.cpp`
+(`NextPrefill`, `Remaining`) because this fork has no `Policy` class; the "one
+unit" test is the same `prefill_policy.decode_active_tokens` the scheduler
+already used for short peers. `ScheduledRequest::prefill_mark` records the
+global `prefilled_tokens` at admission, and the waited share is derived as
+`prefilled_tokens - prefill_mark - own prefill_tokens`, so no per-request
+bookkeeping is added for peers' work. The turn-keeping insertion in `Admit`
+became a plain `push_back`, and `ShareQueuedPrefixes` now takes the index the
+policy chose instead of assuming the front is resident.
 
-**Reverted 2026-12-17** (`b5dcdd5c4`, the pre-baseline kernel rollback below):
-`RouterFused` and its qualification tests are out of the tree; the decode
-numbers above are historical.
+Measured upstream (gfx1151, Qwen4 UD-Q4_K_XL + MTP, `--sessions 8 --context
+81920 --speculative mtp`, 3 concurrent 64K prompts): TTFT 65.4/67.1/68.5 s ->
+22.5/48.2/73.9 s, mean 67.0 -> 48.2, mean done 73.6 -> 68.7 s, but the last
+request of the cohort ends 4.5-5.1% later. That is the trade: mean time to
+first token drops because prompts finish instead of round-robining.
 
-**Re-landed 2026-12-17** (`6ae985455`): the fusion and its qualification tests
-are back in the tree; the decode numbers above are current again.
+Verification: `cmake --build --preset release` and
+`ninja -C build\gpu-test text_generation_scheduler_test` link clean, suite
+prints `All text generation scheduler tests passed`. Tests updated to the new
+order: `TestLongPrefillsKeepWideFairTurns` ->
+`TestEqualLongPrefillsGoInArrivalOrder`, a new
+`TestLongPrefillAgesPastShorterArrivals` (an 18-token prompt outranks 5-token
+arrivals once they prefill 20 tokens, twice its remaining 10), and
+`TestShortArrivalBehindWaitingPrefill` now expects the short newcomer first.
+Not measured locally yet.
 
-## Fix 2026-12-16: WMMA wide-prefill attention causal-extent gate (`650126d1`)
+## Open ports from the 2026-12-12 sweep (not yet ported)
 
-The fork's wide-prefill attention gate compared the model-wide mask row stride against the WMMA union's 2048-word capacity. Qwen4-35B-A3B's GGUF declares `context_length = 1048576`, so the stride is 8192 words and `WmmaCausalAttention` (`src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp`) refused every masked wide prefill — the fork fell back to per-token attention at 32K-131K tokens while upstream's fused kernel ran. The kernel's actual mask reads are bounded by the launch's causal extent; `mask_words` is only the row stride. The gate now checks the extent (`ceil(ceil((start_pos + n_tokens)/ratio)/32) <= kWmmaMaxMaskWords`) after the geometry check; sessions beyond 262144 tokens are still refused, and an old-gate pass always implies a new-gate pass.
+Full triage and boundary table: [REVIEW-20261212.md](REVIEW-20261212.md).
 
-Measured on this host (UD-Q4_K_XL, `-n 16 -r 2`): pp32768 2143.9 -> 3021.0 (+40.9%), pp131072 1661.3 -> 2882.6 (+73.5%), pp2048@d32768 1846.9 -> 2688.9 (+45.6%); pp2048@d0 and tg128 noise. Upstream `5bf9661e` built on the same host: 2999.3 / 2800.1 / 2775.7 — the masked cells land within ~4%. Keep: trace shows `ph-attncore` on all 20 QSA layers (was zero); `--validate-prefill` passes at 512/2048/4096 — the 4096 cell flips from failing the repo gate to passing (max_error 5.03 -> 4.82); the 16-head attention-ops unit tests cover dense/sparse-at-4096/masked (worst 3.3e-4); greedy output is semantically identical. Full record was [REVIEW-20261216b.md], deleted with this rollback; the open validate-prefill depth-divergence finding is carried in [EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat.
+1. **gufo #1937 `bfcd8e8c` — SmallGemm cooperative 4KB-LDS F16 fast path**
+   (top). 0-ULP bitwise identical upstream; cold-L2 1.38x-3.32x on the wide
+   Qwen4 F16 shapes; VGPR 105 -> 44-55, occupancy 12 -> 16 waves/SIMD. Our
+   counterpart: `SmallGemmKernel`
+   (`src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp:1228`,
+   `kSmallGemmRows=4`), launched by `LaunchSmallGemm` (:8013). Qwen4-only win
+   (Flash-Next k=2560 excluded upstream, 0.97-1.04x). Medium cost: adapt the
+   +148-line kernel and its ops tests.
+2. **gufo #1928 `4ec24c67` — qwen4exp prefill subset** (high value, high
+   cost, dedicated session). Port: (a) GDN/Z overlap (`GdnOutput::kRaw` +
+   `GdnRawEpilogueKernel`, byte-identical upstream, passes >=2048 tokens);
+   (d) deferred `hipMemRelease` off the critical path + per-width wide
+   scratch sets (their 8.8k prompt: 2.46 GiB/30ms vs 3.81 GiB/46ms, ~16ms
+   TTFT); (e) indexer WMMA scoring (`SelectScoreWmmaKernel`, ~2.3s of
+   8k@64K selection) **with** their exact-selection repair (per-dim max|key|
+   + delta bound + band rescore) - the F16 product alone flips 0.03% of
+   selections. Skip: DFlash2 batching/scratch (no DFlash2 here); their
+   `scratch_arena` infra does not exist here, so (d) needs our own design.
+3. ~~MBufo tokenization memo~~ — **dead on verification**: the fork already
+   has the suffix-only prefix memo (`PromptTokenCache`,
+   `src/cli/serve/prompt_token_cache.hpp`, wired at
+   `inference_backend.cpp:975/2480/2488`), which covers the multi-turn case
+   MBufo measured. Only MBufo's LRU-64 exact-match memo is new; too narrow
+   (identical-prompt replay across interleaved sessions). See
+   [REVIEW-20261212.md](REVIEW-20261212.md) §4.
 
-**Reverted 2026-12-17** (`b5dcdd5c4`, the pre-baseline kernel rollback below): the gate is back to the mask-stride comparison, so wide masked prefills again fall back to per-token attention; the measurements above are historical.
+## Conditional port from the 2026-12-13 sweep (measure first)
 
-**Re-landed 2026-12-17** (`265c816c0`): the causal-extent gate is back; the measurements above are current again.
+**gufo #2002 `f69d26c8` — Q4 prefill slices of the lossless C12 work.**
+Upstream reports Qwen4 Q4 prefill +8.1% at 1.7K and +4.0% at 7.2K, but those
+rows predate five upstream perf commits and may overlap this PR's other
+prefill slices (shared-expert side stream, padded attention output rows).
+A full port costs 20 files, +1,798/-187 lines
+and +2.2 GiB, and Q4 decode gains only +0.9-1.6%, so do not port it as-is.
+Isolate the prefill slices, re-run the Qwen4 Q4 prefill A/B on current
+upstream, and port only what survives; skip the C12 decode GEMV and Q8 paths.
+Our BF16-storing tree (`device_model.cpp:121`) would decode C12 to BF16 exactly.
+A live-server check on this host (Swift Q4_K_XL, MTP) measured 2,560 / 2,315 /
+2,217 prompt tok/s at 2.1K / 8.2K / 14.6K tokens, below upstream's pre-C12
+3,246 / 3,546 / 3,425; the fork's prefill gap is larger than the 4-8% C12
+offers, so it is not the first port. Full triage:
+[REVIEW-20261213.md](REVIEW-20261213.md) §1.
 
-## Port 2026-12-17: prefill shortest-remaining-first with aging (#1861 `b20096f40`)
-
-Upstream `b20096f40` reorders waiting prefills by remaining tokens instead of
-arrival, with an aging escape so a long prompt cannot starve. The fork has no
-`src/runtime/sched`, so the 2-file mapping applies:
-`src/cli/serve/text_generation_scheduler.cpp` gains `kPrefillAging = 2`, a
-`prefill_mark` admission stamp, `Remaining()`, and `NextPrefill()` ranking —
-(0) remaining <= `decode_active_tokens` shortest-first (the unit finishes),
-(1) aged (`waited >= 2 * remaining`) earliest-arrival-first, (2)
-shortest-remaining — with ties to the earlier id; a `prefilled_tokens` counter
-replaces `last_prefill_request_id` and the insert-before-last-served admission.
-Upstream's 5-file diff maps 1:1 (the two `runtime/sched/policy` files have no
-fork counterpart).
-
-Gates: `text_generation_scheduler_test` passes (`TestEqualLongPrefillsGoInArrivalOrder`
-renamed, new `TestLongPrefillAgesPastShorterArrivals`, updated
-`TestShortArrivalBehindWaitingPrefill` — a short newcomer now prefills first).
-Pure scheduling — no numerics, no kernel change.
-
-A/B (this host, UD-Q4_K_XL, `serve llm -j 4 -c 32768`, serving_bench distinct
-cohort C=4 — two ~9-23K-token doc prompts plus two ~100-token prompts, `-t 0`,
-`--max-tokens 32 --no-cache-prompt`, warmup + 3 measured rounds, 2x
-interleaved baseline/candidate in one sitting; server-observed TTFT):
-
-| case | baseline TTFT | candidate TTFT | queue base -> cand |
-|---|---|---|---|
-| short-a (104 tok) | 972-5257 ms | 354-430 ms | 0.5-4131 -> 0.9-158 ms |
-| short-b (100 tok) | 1344-5197 ms | 354-369 ms | 0.9-4131 -> 0.9-139 ms |
-| long-b (11.7K tok) | 4827-13892 ms | 4850-10813 ms | ~130 -> 130-158 ms |
-| long-a (22.9K tok) | 13663-14047 ms | 13525-13587 ms | 136-4131 -> 20-108 ms |
-
-Aggregate output 2350-2365 -> 2411-2425 tok/s (+4.6%); request wall p50
-14186/14300 -> 14065/13921 ms, p95 14942/14984 -> 14505/14436 ms. Server ITL
-p50 233-287 -> 360-364 ms is the expected trade: short requests now decode
-during the long prompts' prefill. Long-a TTFT is the total-prefill-work cohort
-floor in both binaries since it schedules last. Upstream's shape (3x64K, mean
-TTFT 67.0 -> 48.2 s) accepted a +4.5-5.1% last-completer regression; this
-cohort's request wall improved instead. Keep.
-
-Notes: client-observed TTFT/ITL were null in every sample (the harness records
-no "useful" SSE events from the fork server — observability gap worth a
-follow-up; the server-observed metric is the scheduler-relevant one anyway).
-All completions were empty strings (the 32-token cap was consumed by thinking
-deltas on raw-doc prompts), so the completion-hash comparison is vacuous;
-quality evidence is the unit tests plus the pure-scheduling nature.
-
-## Rejected 2026-12-17: GDN/Z overlap for wide prefill (#1928(a) subset of `4ec24c67`)
-
-Upstream `4ec24c679` splits the GatedDeltaNet wide-prefill kernel so the serial
-recurrence runs beside the side-stream Z projection: `GdnOutput::kRaw` writes
-unnormalized rows to the `raw` scratch, a new `GdnRawEpilogueKernel` applies the
-RMSNorm/sigmoid gate once the Z rows arrive, and the `GatedDeltaNet` row-split
-branch takes this path for `n_tokens >= 2048` (`kGdnRawMinTokens`). Ported
-locally (kernels.hip.cpp, +87/-4; the fork already had the Z side stream, the
-`z_ready` event and the `raw` scratch) with the upstream `checkpoint` and
-`out_half_stride` args dropped to match the fork kernel signatures.
-
-Correctness fully passed: `--validate-prefill` 512 unchanged (fused path, below
-threshold) and 2048/4096 bit-identical to the pre-port baseline (rmse
-0.671107/0.941133, cosine 0.989889/0.981521, max 3.73873/4.82237), greedy haiku
-byte-identical. The split path is numerically neutral, as upstream claims.
-
-Rejected on performance. Interleaved A/B on this host (UD-Q4_K_XL, pp8192 -n 16,
-3 base/cand reps, median): baseline 3095.52 tok/s (3095.52/3068.37/3113.94),
-candidate 3011.74 (3011.74/2985.92/3015.60), **-83.78 tok/s (-2.71%)**,
-consistent across all three reps with non-overlapping spreads. The split adds a
-global-memory round-trip (unnormalized rows written to `raw`, re-read by the
-epilogue) plus a second launch; for single-shot prefill the side-stream Z
-projection has already completed by the time GDN runs, so there is no latency to
-hide and the overhead dominates. The overlap only pays under multi-request
-side-stream contention, which the single-shot benchmark does not exercise — this
-matches upstream's own note that the split path is slower below its threshold.
-With no measured win on any benchmarked cell the route was reverted rather than
-kept as unmeasured code (cf. the #1937 SmallGemm rejection above). Revisit only
-if a multi-request serving benchmark shows the overlap winning.
-
-## Revert 2026-12-17: Splice, WMMA wide-prefill and the Dec-16 kernel adds (`b5dcdd5c4`)
-
-The WIP parked in `stash@{0}` ("revert WMMA wide-prefill + Splice", saved
-before the 2026-12-17 perf baseline) was committed as a revert of the tree's
-recent kernel adds, restoring the pre-2026-12-16 state:
-
-- The Splice structured copy in `prompt_lookup.hpp` (`kSplice*` fields,
-  `Splice()`), with its tests.
-- The WMMA wide-prefill block scorer with the #1928 exact-selection repair
-  (`10e3a167`/`095ece239`; pp32768 +0.5%, pp131072 +2.0% over the scalar
-  base): the scalar FP32 scorer is the current state.
-- The WMMA wide-prefill attention causal-extent gate fix (`650126d1`; masked
-  prefill cells +41-74%): wide masked prefills run per-token attention again.
-- `RouterFused` (mikealanni `3a23ee62` port; AR tg128 +0.46%, MTP tg128
-  +0.60%).
-- Native Q6_K routed-down decode (`6a60361a`; pp2048 +4%, MTP tg128 +8%,
-  load 22 s -> 11 s): `Experts()` re-encodes Q6_K -> Q8_0 again.
-- The #1631 BF16/Q5_K/Q6_K mixer re-encode (`WidenBF16Row` path).
-
-33 files, +380/-1678. The same WIP deleted `REVIEW-20261206c.md`,
-`REVIEW-20261216.md` and `REVIEW-20261216b.md` (records of the rolled-back
-work); they survive in git history.
-
-The UD-Q4_K_XL load fix is NOT part of the rollback: `DenseCopy`,
-`HcInjectUpload::kDequantQ5_K` and the IQ4_NL embedding re-encode survive
-(re-verified: the Swift Q4_K_XL trunk + Q5_K MTP sidecar load and generate),
-and `8e00dae92`'s #1861 aging (`src/cli/serve`) was untouched. The WIP also
-carried the NPU Qwen4 slice work, committed with the revert (see `npu.md`).
-
-Verification on the committed tree: `cpu-test` qwen38_flash_next 8/8, full
-`gpu-test` `gufo.exe` build clean, smoke `bench -p 64 -n 8` (pp64 645.68,
-tg8 59.02 tok/s) and a sampled `--think on` prompt run. The open
-validate-prefill depth-divergence lead (rmse 0.54/0.67/0.94 at
-512/2048/4096 vs upstream's 0.55/0.51/0.40) is carried in
-[EXPERIMENTS.md](models/qwen4-35b-a3b/EXPERIMENTS.md)'s quality caveat. The
-four items with recorded wins were re-landed on 2026-12-17 (five commits —
-the scorer and its exact-selection repair land separately; entry below);
-Splice and the #1631 mixer re-encode stay out, and the current tree loads and
-runs without them (the load fix's `DenseCopy`/`kDequantQ5_K` paths cover the
-mixer formats the XL artifact needs).
-
-## Port 2026-12-17: index closed reasoning blocks for sampled prompt lookup (upstream `f21082a9` #1814, `75517e279`)
-
-Upstream `f21082a92`: on thinking models, a sampled request's own
-`<think>...</think>` block, once closed, is immutable and often contains
-verbatim code/JSON that the final answer re-emits. Sampled requests normally
-index only their starting prompt for prompt lookup; after the close token
-commits, also index the closed reasoning span (strictly before `</think>`,
-the live answer still excluded) so the answer's wide speculative steps can
-copy those spans under the exact target distribution. Upstream measured TTFT
--39.2% and decode +12.5% (sampled, len 512, their host/models).
-
-Fork mapping: the qwen4exp engine is `src/models/qwen38_flash_next/`
-(engine.hpp + engine.cpp + the prompt-lookup test, +138/-1). `Model` caches
-`</think>` (`ThinkEndToken`) at load; `Session::SampledLookupSourceEnd()`
-scans for the close from the request start and resets on Reset/Sync/
-RestorePayload; `PrepareDecode`'s sampled branch extends the index with
-`tokens_.first(source_end)` once a closed block exists, instead of the
-prompt-only default. Greedy keeps indexing the full history and autoregressive
-requests do not draft, so neither path changes; the verifier is untouched, so
-the target distribution stays exact. Adaptations: the fork's `PromptLookup`
-is non-template (`PromptLookup::kNoState`), and `AppendLookup` differs from
-upstream's (untouched). The upstream deepseek41flash half is N/A — the fork's
-`deepseek_v4_flash` has no prompt lookup. The triage's Splice blocker
-(REVIEW-20261210b:81-86) was resolved by the revert above: the port landed
-on the post-Splice tree.
-
-Tests: `CheckClosedReasoningSources` (adapted from upstream) in
-`qwen38_flash_next_prompt_lookup_test`; cpu-test qwen38_flash_next 8/8; full
-gpu-test build.
-
-A/B (this host, Swift Q4_K_XL trunk + Q5_K MTP sidecar, `gufo prompt
---speculative mtp --think on -t 0.7 -n 2048`, seeds 42/43; prompt: derive
-`fib_sum(n)`, then re-emit the reasoning's function code + JSON verbatim in
-the answer; baseline = the `b5dcdd5c4` build, candidate = `75517e279` build,
-candidate arm first then baseline after a rebuild, one session):
-
-| seed | arm | tokens | tok/s | cycles | draft acc | lookup proposed/accepted | tok/cycle |
-|---|---|---|---|---|---|---|---|
-| 42 | baseline | 1914 | 68.80 | 713 | 74.4% | 24/20 | 2.684 |
-| 42 | candidate | 1961 | 69.74 | 701 | 75.3% | 181/148 | 2.797 |
-| 43 | baseline | 1781 | 68.01 | 637 | 73.7% | 22/18 | 2.796 |
-| 43 | candidate | 1739 | 68.66 | 598 | 74.9% | 152/133 | 2.908 |
-
-Decode +1.0-1.4% and tokens/cycle +4.0-4.2%, consistent across both seeds;
-the closed-reasoning index proposes 7-8x more lookup spans (181/152 vs 24/22)
-at similar acceptance (82-88%). Whole-run tok/s is diluted by the reasoning
-phase (about two thirds of the tokens), where both arms index identically;
-the gain sits in the answer phase. Upstream's larger percentages come from
-workloads with a higher re-emit ratio. Keep.
-
-## Re-land 2026-12-17: the Dec-16 kernel wins return (`6ae985455`, `1ba1416cc`, `08a91a061`, `3945e4808`, `265c816c0`)
-
-The rollback above restored the pre-2026-12-16 state, but its items carried
-measured wins recorded above and in
-[BENCHMARKS.md](models/qwen4-35b-a3b/BENCHMARKS.md). They were re-landed as
-the original commits — the cherry-picks applied cleanly to the reverted tree,
-with the doc conflicts resolved to the post-surgery records:
-
-- `6ae985455` — RouterFused (re-land of `b9fce66d8`): AR tg128 +0.46%,
-  MTP tg128 +0.60%.
-- `1ba1416cc` — native Q6_K routed-down experts (re-land of `6a60361a`):
-  pp2048 +4.2%, MTP tg128 +7.6%, load 22 s -> 11 s.
-- `08a91a061` + `3945e4808` — the F16 WMMA wide-prefill block scorer and the
-  #1928 exact-selection repair (re-lands of `10e3a167`/`095ece239`):
-  pp32768 +0.5%, pp131072 +2.0%, selection bit-exact.
-- `265c816c0` — the causal-extent gate (re-land of `650126d1`): masked
-  wide-prefill cells +41-74%.
-
-Splice and the #1631 mixer re-encode stay out (deliberate removals; the load
-fix's `DenseCopy`/`kDequantQ5_K` paths cover the mixer formats the XL
-artifact needs).
-
-Verification: each feature's test passed at its step
-(`qwen38_flash_next_moe_ids_ops_test`,
-`qwen38_flash_next_routed_wmma_ops_test`,
-`qwen38_flash_next_select_ops_test`) and the full gpu-test build is clean.
-`--validate-prefill 512` on the recorded UD-Q4_K_XL artifact reproduces the
-Dec-16 values bit for bit (rmse 0.538586, cosine 0.990891, max 3.01749). On
-the Swift Q4_K_XL artifact the same check reads rmse 0.696582 / cosine
-0.983115 / max 4.40975 — inside the repo gate (rank 1, rmse <= 1.12, cosine
->= 0.979, max <= 5.0) but not comparable across artifacts: the Swift revision
-stores the embedding as IQ4_NL and its weight layout differs. Smoke bench on
-Swift Q4_K_XL after the native Q6_K re-land: load 27.6 s -> 16.15 s, tg8
-59.02 -> 63.61 tok/s; pp2048 3103.77 ± 7.36 (inside the historical
-3083-3116 range), pp64 611.41 ± 0.68 versus a single-rep 645.68 before (an
-unrecorded cell; small-prefill tradeoff or noise). Re-checked post-re-land
-with `bench -p 64 -n 8 -r 3`: 616.75 ± 5.59 (tg8 63.67 ± 0.59) — stable at
-this level; the dip versus the single-rep 645.68 pre-re-land smoke is not
-established (confounded baselines), so no action was taken.
-
-## Backlog state 2026-12-17 (post-#1861, post-#1928 rejection, post-revert, post-#1814, post-re-land)
-
-Quick wins are exhausted on this host. The session landed the UD-Q4_K_XL load
-fix (IQ4_NL embeddings + Q5_K MTP sidecar — the benchmark artifact was
-unloadable at HEAD) and #1861 prefill aging (short-request TTFT ~3x, aggregate
-+4.6%; port entry above); #1928(a) GDN/Z overlap was rejected (entry above).
-The same day's kernel rollback (`b5dcdd5c4`) and the #1814 closed-reasoning
-prompt-lookup port (`75517e279`, decode +1.0-1.4% / tokens-per-cycle +4.0-4.2%
-on the recorded A/B) are recorded above. The rollback's four measured-win
-items were re-landed the same day (entry above); the tree now carries every
-Dec-16 kernel optimization except Splice and the #1631 mixer re-encode.
-
-The remaining open levers are all substantial, not quick ports:
-
-- ~~#1814~~ — **ported 2026-12-17** (`75517e279`; entry above). The Splice
-  keep-vs-revert question was resolved by the rollback: the port landed on
-  the post-Splice tree.
-- **Qwen4 generic layers** — Dec-8's "~20% of prefill, 16 layers blocked on
-  Q6_K-down/IQ4_XS" (REVIEW-20261208) was measured on UD-Q4_K_M. Resolved
-  2026-12-17: the native-Q6_K re-land (`1ba1416cc`) added `kQ6_K` to the
-  `WmmaExperts` down whitelist (executor.cpp:3499), and counting the Swift
-  Q4_K_XL GGUF per-layer types (both shards) gives **WMMA=41 / generic=0** —
-  no IQ4_XS anywhere, hidden=2048, expert_ff=512 (the `expert_ff%256==0` Q6_K
-  guard passes). Force-generic on Swift (`return false` at the top of
-  `WmmaExperts`, `-p 2048 -n 128 -r 2`) costs pp2048 3109.52 → 2315.52 =
-  **25.5%**, decode unchanged — but that is the *total* WMMA-path value across
-  all 41 layers, **not** an unlockable-layer lever (Swift has none). The lever
-  is **UD-Q4_K_M-specific** (its blk.0-7 are IQ4_XS gate/up, ~8 residual
-  generic layers post-re-land); unlocking them needs an IQ4_XS fetch/decode
-  rewrite (hard, LDS-heavy) or requantise to Q4_K/Q5_K (quality/VRAM trade-off).
-  On the Swift benchmark artifact there is nothing to unlock — further prefill
-  gain needs faster WMMA kernels.
-- ~~#1829~~ paired HC combine — **measured 2026-12-17** (isolated with
-  `git revert -n 9765b2d6`, A/B on Swift Q4_K_XL `-p 2048 -n 64 -r 2`):
-  with-port pp2048 3021.51 ± 50.19 / tg64 63.76, without-port 3046.47 ± 10.19
-  / 63.76. Prefill inside noise (the gamma/inject cache sharing is swamped by
-  the attention/FFN matmuls), decode identical (n_tokens=1, the idle half is a
-  no-op). Re-measured under MTP speculative decode (`--speculative mtp`,
-  `-p 2048 -n 64 -r 2`): tg64 172.55 ± 3.76 with-port vs 172.85 ± 3.73 without
-  — identical, so the pair does not help the n_tokens>1 verification path
-  either. **Port kept** — neutral across plain and MTP, no regression signal
-  to justify removing it.
-- #1894 (memory-pressure only), #1872 (non-English quality, 22 files), #1855
-  (25-file feature build) — low value or not ports.

@@ -95,8 +95,7 @@ request was `Reply with exactly: OK` with `max_tokens=32`.
 
 ## Not measured
 
-- Prefill at 262K, the validated context limit; 131K has filler-prompt numbers
-  below but no real long document yet.
+- Prefill at 131K and 262K, the validated context limit.
 - Decode at depth with MTP on a prompt that is not a repeated filler.
 - Batched/C>1 throughput.
 - Memory high-water mark during load and at depth.
@@ -110,74 +109,3 @@ request was `Reply with exactly: OK` with `max_tokens=32`.
 3. Compare against llama.cpp with identical sampling and context.
 4. Re-run Qwen3.8-Flash-Next on the same binary to confirm the shared-engine
    changes did not regress its established numbers.
-
-## Router fusion (`RouterFused`)
-
-Local Qwen4-35B-A3B UD-Q4_K_XL, `gufo bench -p 2048 -n 128 -r 5 --temperature 0`:
-
-| Arm | pp2048 (AR) | tg128 (AR) | tg128 (MTP) |
-| --- | --- | --- | --- |
-| Before | 2951.3 ± 16.4 | 62.89 ± 0.25 | 78.52 ± 1.06 |
-| After | 2935.4 ± 13.1 | 63.18 ± 0.18 | 78.99 ± 0.98 |
-
-Decode improves +0.46% AR and +0.60% MTP; prefill is unchanged. A 3-repetition
-depth sweep at 8192 and 32768 stayed within noise (tg 57.96→58.12 and
-54.23→53.83 tok/s; pp neutral). The change fuses the router projection and
-top-k launch for 1–8 token rows with bit-identical arithmetic.
-
-## Native Q6_K routed-down experts
-
-Local Qwen4-35B-A3B UD-Q4_K_XL, `gufo bench -p 2048 -n 128 -r 5
---temperature 0`. The eight Q6_K `ffn_down_exps` layers upload as stored and
-the routed kernels decode Q6_K natively, replacing the load-time Q8_0
-re-encode. Same-session A/B on one machine, one engine process at a time:
-
-| Arm | pp2048 (AR) | tg128 (AR) | pp2048 (MTP) | tg128 (MTP) | Load |
-| --- | --- | --- | --- | --- | --- |
-| Q8_0 re-encode | 2989.1 ± 86.4 | 63.01 ± 0.16 | 2893.7 ± 90.4 | 78.78 ± 1.43 | 22.0 s |
-| Native Q6_K | 3115.4 ± 15.0 | 63.38 ± 1.16 | 3007.0 ± 5.0 | 84.77 ± 0.71 | 11.0 s |
-
-Prefill +4.2% AR / +3.9% MTP and MTP decode +7.6%; AR decode is within noise.
-An earlier same-day baseline pair measured +6.2% on both prefills and +10.0%
-MTP decode. Load halves because the host-side re-encode is gone, and Q6_K moves
-210 B per 256 weights against Q8_0's 272 B, so the re-encode's ~0.5 GiB of
-device memory is not spent. `--validate-prefill 512` matches the re-encode arm
-(rmse 0.54 vs 0.52, cosine 0.991 both). A greedy prompt stayed coherent in
-both arms; wording diverges at the token level, expected when the routed
-weights change.
-
-## Wide-prefill WMMA block scoring, with exact-selection repair
-
-Local Qwen4-35B-A3B UD-Q4_K_XL, same-session A/B, AR, greedy; `-r 3` at
-d0/d32768, `-r 2` for the long prefills. "Port" is upstream `858548287`'s F16
-WMMA scorer (`10e3a167`); "Repaired" adds upstream #1928 (`4ec24c679`)'s
-exact-selection rescore, which the ported branch predates:
-
-| Cell | Base | Port | Repaired |
-| --- | --- | --- | --- |
-| pp2048 @ d0 | 3071.8 ± 0.4 | 3039.3 ± 25.1 | 3070.2 ± 5.9 |
-| tg128 @ d0 | 63.57 ± 0.24 | 63.44 ± 0.26 | 63.56 ± 0.23 |
-| pp2048 @ d32768 | 1833.6 ± 7.4 | 1850.7 ± 13.9 | 1846.9 ± 6.9 |
-| tg128 @ d32768 | 54.18 ± 0.12 | 54.63 ± 0.08 | 54.12 ± 0.26 |
-| pp32768 | 2133.8 ± 3.3 | 2161.0 ± 3.0 | 2143.9 ± 3.1 |
-| tg16 @ p32768 | 60.13 ± 1.06 | 62.13 ± 2.21 | unchanged (scalar gate) |
-| pp131072 | 1628.2 ± 10.3 | 1669.6 ± 1.5 | 1661.3 ± 1.1 |
-| tg16 @ p131072 | 60.11 ± 0.06 | 62.03 ± 1.53 | unchanged (scalar gate) |
-
-The WMMA scores are ~5e-3 (relative) from the scalar F32 sums, so the repair
-bounds each score's error from the recorded per-dimension F16 magnitudes
-(`key_max`) and rescores the threshold band exactly with the scalar routine:
-the selection is bit-identical to the scalar scorer, and band overflow rescores
-the whole span and re-runs the threshold search. It keeps every cell at or
-above the scalar base and gives back ≤0.8% of the port's wide-prefill
-numbers, recovering the port's −1.1% at d0. The gate is internal
-(`n_tokens > 8`): decode and draft verification (8 rows at the default 7 draft
-tokens) keep the scalar kernel, so decode output is bit-identical.
-`--validate-prefill 512` matches the scalar arm exactly (rmse 0.538586, cosine
-0.990891) and a greedy 64-token continuation after a ~380-token filler is
-byte-identical to the pre-port binary. The select-ops test ranks every
-fully-checked row against the F32 reference at widths up to 131K tokens,
-including tie and band-overflow edges. The 131072-token prefill completes with
-the bench filler prompt; a real long document is still TODO. Upstream's own A/B
-measured pp32768 +1.9%, pp131072 +5.1%, pp2048@d32768 +2.3%, pp2048@d0 flat,
-on a prefill base faster than this tree's.

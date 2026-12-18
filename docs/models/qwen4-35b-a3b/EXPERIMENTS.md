@@ -37,53 +37,15 @@ Adding Q5_K there would touch every embedding consumer for one tensor. The
 conversion costs about 0.2 GiB and a small amount of rounding. A native Q5_K
 embedding path remains future work if the memory or accuracy becomes material.
 
-## Native Q6_K routed-down experts
+## Q6_K routed-down experts to Q8_0
 
-**Tried first:** re-encode the eight Q6_K `ffn_down_exps` tensors to Q8_0 at
-load, because no production routed kernel read Q6_K (the first smoke test
-failed at `blk.32.ffn_down_exps.weight`). **Chosen 2026-12-16:** decode Q6_K
-natively in the routed kernels and drop the re-encode.
+**Tried:** leave Q6_K for the generic routed kernel. **Chosen:** re-encode the
+eight Q6_K `ffn_down_exps` tensors to Q8_0.
 
-The general routed WMMA kernel grew a Q6_K branch (two code planes per block,
-packed `d` halves, 64-row tiles) plus the MMQ and vector tiers, mirroring the
-Q4_K/Q5_K plumbing; upstream's separate 128-row down kernel was not needed
-because the 64-row and 48-row tiles stay bit-identical at the model shape
-(2048x512). The routed ops test pins the vector tier to F64 dots over the
-q8_1 activations and the tile widths to each other. Same-day A/B: pp2048 +4%,
-MTP tg128 +8%, AR tg128 within noise, load 22 s -> 11 s, and the re-encode's
-~0.5 GiB of device memory and rounding are gone; native logits are the exact
-Q6_K weights. See [benchmarks](BENCHMARKS.md).
-
-The 2026-12-17 rollback (`b5dcdd5c4`) removed this with the rest of the
-Dec-16 kernel adds; it was re-landed the same day (`1ba1416cc`). See the
-revert and re-land entries in
-[LINUX-PERF-PORT.md](../../LINUX-PERF-PORT.md).
-
-## Wide-prefill WMMA block scoring, with exact-selection repair
-
-**Tried:** keep the scalar FP32 indexer scorer for wide prefill. **Chosen
-2026-12-16:** port upstream `858548287`'s F16 WMMA block scorer for wide
-prefill (`10e3a167`), then complete it with upstream #1928 (`4ec24c679`)'s
-exact-selection repair, which the ported branch predates.
-
-Upstream measured a bit-exact FP32 LDS-tiled rewrite of the same scorer as a
-regression, so the scalar kernel is compute-bound and F16 queries are the win.
-The WMMA scores are ~5e-3 (relative) from the F32 sums, so shipping the scorer
-without the repair risks silent top-k boundary flips at depth; the repair
-records each key dimension's largest F16 magnitude (`key_max`), bounds every
-score's error from it, and rescores the threshold band exactly with the scalar
-routine — the selection equals the exact scorer's bit for bit, with band
-overflow rescoreing the whole span. The ported branch's tiling is replaced by
-#1928's 32-row workgroups with 128-key LDS-staged chunks, and the gate is
-internal (`n_tokens > 8`), so decode and draft verification (8 rows at the
-default 7 draft tokens) stay on the scalar kernel and decode output is
-bit-identical. Local same-session A/B: the repair keeps every prefill cell at
-or above the scalar base (pp32768 +0.5%, pp131072 +2.0%) and gives back
-≤0.8% of the no-repair port's numbers. `--validate-prefill 512` is identical
-to the base arm (rmse 0.5386, cosine 0.9909) and a greedy 64-token continuation
-is byte-identical to the pre-port binary. The 131072-token prefill completes on
-this tree; upstream's larger wins (pp131072 +5.1%) sit on their faster prefill
-base. See [benchmarks](BENCHMARKS.md).
+No production routed kernel reads Q6_K; the first smoke test failed at
+`blk.32.ffn_down_exps.weight`. Conversion reuses the existing Q6_K row
+dequantizer with expert-major addressing. Q8_0 is accepted by `WmmaExperts` and
+the generic path. Cost is about 0.5 GiB plus rounding, deterministic per load.
 
 ## Qwen4 fast paths
 
@@ -109,12 +71,8 @@ one; that is not a Qwen4-specific gap.
 
 ## Reviewed and not taken
 
-- **Native Q6_K output head** (#1696/#2018): tried on local UD-Q4_K_XL
-  with dp4a (5-rep AR tg128 62.60 -> 61.12, MTP 77.07 -> 68.46 tok/s) and
-  upstream int8 WMMA (AR 61.77 -> 60.42, MTP 76.78 -> 66.70); rejected both
-  and kept Q8_0 re-encode. Prefill stayed within noise and copies fell
-  0.92 -> 0.62 GiB, but decode regressed at every width. Native logits are the
-  exact Q6_K weights instead of the lossy Q8_0 copy; code was removed.
+- **Native Q6_K output head** (+3% upstream): the UD-Q4_K_M output head is
+  Q8_0, so the path would never run.
 - **F16 SSM output-projection route** (+0.6-0.9% upstream): needs an
   `input_stride` dense variant this executor never calls.
 - **Built-in MTP from `blk.40`** (upstream: +8%, saves the 2 GiB sidecar): the
@@ -159,102 +117,6 @@ from the target would be a separate feature, not a Qwen4 requirement.
 No old profile value, tensor name fallback or Qwen35 tokenizer branch was
 removed. The config test still covers the old profile. A full Qwen3.8 run is a
 release check, not a reason to duplicate code paths during the port.
-
-## Quality caveat (pre-existing): validate-prefill divergence at depth
-
-`--validate-prefill` rmse against the sequential reference grows with depth in
-this tree (0.54 at 512, 0.67 at 2048, 0.94 at 4096) while an upstream-base
-binary shrinks (0.55, 0.51, 0.40). The divergence predates the causal-extent
-gate fix (reverted with the 2026-12-17 kernel rollback `b5dcdd5c4`, re-landed
-the same day as `265c816c0`) —
-the pre-fix binary already shows 0.82 at 4096 with no sparse-WMMA involvement —
-and the fix had moved the 4096 cell from over the repo's max-error gate (5.03)
-to passing (4.82). A router projection + top-k fusion (`RouterFused`,
-mikealanni `3a23ee62`, 2026-12-16: AR tg128 +0.46%, MTP tg128 +0.60%) and the
-WMMA wide-prefill attention causal-extent gate (`650126d1`, 2026-12-16: masked
-prefill cells +41-74%) were ported the same day, reverted with the same
-rollback, and re-landed on 2026-12-17 (`6ae985455`, `265c816c0`). The root
-cause of the fork's batch-vs-reference divergence at depth
-is still open; it is the next quality-axis item.
-
-## Qwen4 UD-Q4_K_XL load + MTP Q5_K sidecar support
-
-**Tried:** loading the documented serving configuration on this host —
-the `UD-Q4_K_XL` trunk plus the on-disk `mtp-Qwen4-35B-A3B-Q5_K.gguf`
-sidecar — at HEAD `c6a84df73`. Both halves failed: the trunk refused to
-load at all (`token_embd.weight has unsupported format IQ4_NL`), and
-after teaching it to load, MTP prefill died with `router selected no
-expert for 504 of 504 token slots: non-finite router logits`. The
-README-documented Q8_0 sidecar is not on disk; the Q5_K sidecar had never
-been validated.
-
-**Chosen:** two load-path fixes in three files.
-
-1. *Embedding format.* The XL GGUF stores `token_embd.weight` as IQ4_NL.
-   The fork's dense list (`Q8_0/Q5_K/Q6_K/BF16/F16/F32`) rejects it, while
-   upstream's qwen4exp binder accepts IQ4_NL embeddings — the fork had
-   diverged. Add an `embedding` list (dense + IQ4_NL) that binds
-   `token_embd` and `output`, and re-encode IQ4_NL → Q8_0 at upload via
-   `CopyKQuantAsQ8_0(DequantizeIQ4_NL)` — the same load-time re-encode
-   pattern already used for Q5_K/Q6_K embeddings. Size the tied output
-   from the resident tensor (`RowBytes(output_.type, cols) * rows`) so
-   `SetDraftVocab` sees the re-encoded stride.
-
-2. *Q5_K MTP sidecar tensors.* The sidecar block is Q5_K (17 tensors).
-   Q5_K attention is not stackable (stacking requires all-Q8_0 parts), so
-   it reaches the individual `Copy` paths, whose kernels have no Q5_K
-   type: the `Dense()` small-GEMM fallback and the F32 HC inject path read
-   raw quantized bytes as garbage. The resulting NaN hidden states reach
-   the sidecar block's MoE router on the post-chunk catch-up pass
-   (`executor.cpp:4066`, prompt-minus-last-token rows: 63 at `-p 64`, 127
-   at `-p 2048` after the 128-aligned skip), which reports the non-finite
-   logits. Re-encode at upload instead: a `DenseCopy` helper (Q5_K with
-   `cols % 256 == 0` → Q8_0) on the nine non-stackable `Layer()` paths and
-   on `SplitMtpProjection`, which gains a block-alignment check; and a new
-   `HcInjectUpload::kDequantQ5_K` case that host-dequantizes Q5_K inject
-   rows to F32. Scoping is safe unconditionally: the XL trunk has no live
-   Q5_K on these paths (fused and individual attention are all Q8_0; its
-   only non-expert Q5_K is the unused built-in `blk.40`), and Flash-Next
-   v31's non-expert tensors are all Q8_0/F32 (its only Q5_K are
-   `blk.2.ffn_{gate,up}_exps`, on the untouched `Experts()` path), so
-   `DenseCopy` is a bit-identical no-op for every model that loads at
-   HEAD — any model with live Q5_K there was already broken.
-
-**Rejected:** applying the `stash@{0}` WIP as-is (it also reverts the
-committed RouterFused/native-Q6_K/WMMA-scorer work and carries unmeasured
-NPU and #1861 changes); the stash's `Experts()` Q6_K→Q8_0 re-encode
-(undoes `6a60361a6`); `DenseCopy` on the stackable paths (never fires).
-(2026-12-17 update: the WIP was committed as `b5dcdd5c4` — the perf reverts
-and NPU slices are now the tree's state; #1861 aging landed in `8e00dae92`.)
-
-**Validation (2026-12-17, `build/release/gufo.exe`, greedy `-t 0`,
-UD-Q4_K_XL explicit shard-1 path):**
-
-- The previously failing MTP cells pass: `-p 64 -n 1` (504 slots) and
-  `-p 2048 -n 16` (1016 slots); pp2048 2998 t/s, tg16 81.3 t/s.
-- AR smoke `-p 2048 -n 16 --speculative off`: pp2048 3116 t/s — inside
-  the pre-fix baseline range 3083–3112, no regression.
-- Repo gate in the recorded form (`bench --validate-prefill N -n 0`):
-  512 → 0.538586 / 0.990891 / 3.017, 2048 → 0.671107 / 0.989889 / 3.739,
-  4096 → 0.941133 / 0.981521 / 4.822 — bit-identical to the 2026-12-16b
-  table (that review was deleted with the 2026-12-17 rollback; these values
-  are the surviving record) and passing the repo gate at every depth.
-  Cell-form caveat:
-  `--validate-prefill 64` together with `-p 2048 -n 16` is *not* a
-  recorded cell and reads ~0.91 rmse; the recorded cells are
-  `--validate-prefill N -n 0`.
-- Greedy AR vs MTP, same prompt and seed (`prompt -f ... -n 48 -t 0 -s 42
-  --think off`): byte-identical output.
-- Load: trunk ~10 s; with the MTP sidecar ~19–24 s.
-
-**Caveats:** the IQ4_NL→Q8_0 re-encode is lossy (4-bit → 8-bit requant,
-deterministic per load), like the Q5_K/Q6_K embedding re-encodes already
-on record. The depth-divergence lead above is pre-existing and reproduced
-bit-for-bit here — still open. The Swift Q4_K_XL artifact's IQ3_S
-embedding remains unloadable (out of scope). The `stash@{0}` load/MTP-fix
-content is superseded by this change; its remaining WIP landed 2026-12-17
-(the perf reverts and NPU slices in `b5dcdd5c4`; #1861 aging in
-`8e00dae92`).
 
 ## NPU prefill: opt-in, two slices by default
 

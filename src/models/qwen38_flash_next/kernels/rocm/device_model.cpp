@@ -654,7 +654,11 @@ struct Uploader {
   void Experts(const LayerWeights& l, DeviceLayer& d) {
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
-    d.ffn_down_exps = Copy(l.ffn_down_exps);
+    d.ffn_down_exps = l.ffn_down_exps.type == core::GgmlType::kQ6_K
+                          ? CopyKQuantAsQ8_0(l.ffn_down_exps,
+                                             l.ffn_down_exps.cols / 256 * 210,
+                                             gufo::quant::DequantizeQ6_K)
+                          : Copy(l.ffn_down_exps);
   }
 };
 
@@ -707,10 +711,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::shared_ptr<npu::ServerPrefill> prefill
 #endif
 ) {
-  // The CPU reference also reads Q6_K, but the production embedding and
-  // dense kernels do not. Reject it before allocating device weights; the
-  // embedding and output head are re-encoded as Q8_0 instead. Routed Q6_K
-  // downs are read natively by the expert kernels (layer_supported below).
+  // The CPU reference also reads Q6_K, but the production embedding, dense
+  // and routed kernels do not. Reject it before allocating device weights;
+  // the embedding and output head are re-encoded as Q8_0 instead.
   const auto supported = [&](const TensorRef& t) {
     if (t.type != core::GgmlType::kQ6_K || &t == &w.token_embd ||
         &t == &w.output)
@@ -720,8 +723,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return false;
   };
   const auto layer_supported = [&](const LayerWeights& l) {
-    // Routed Q6_K downs go to the device as stored; the expert kernels
-    // decode them natively.
+    // Routed Q6_K downs are requantized to Q8_0 by Experts().
     return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
            (l.ffn_down_exps.type == core::GgmlType::kQ6_K ||
             supported(l.ffn_down_exps));

@@ -576,8 +576,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.hc_defer_w = f32(T * c.hc_count);
   e->hc_fused_state_ =
       Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
-  e->router_fused_state_ =
-      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
   const std::uint32_t max_blocks =
       (c.context_length + c.compress_ratio - 1) / c.compress_ratio;
   e->mask_words_ = (max_blocks + 31) / 32;
@@ -637,8 +635,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   const std::size_t score_stride = std::size_t{e->mask_words_} * 32;
   e->select_score_floats_ =
       std::max(kVecBatch * score_stride,
-               std::min(std::size_t{8 * 1024 * 1024}, 512 * score_stride));
-  s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);
+               std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
+  s.scores = f32(e->select_score_floats_);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(
@@ -2041,9 +2039,6 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
       case GgmlType::kQ8_0:
         rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
-      case GgmlType::kQ6_K:
-        rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
-        break;
       case GgmlType::kIQ3_S:
         rc = qfn_mmq_iq3_s_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
@@ -3108,12 +3103,10 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const std::uint32_t blocks =
         (score_context + c.compress_ratio - 1) / c.compress_ratio;
     const std::uint32_t max_blocks = (blocks + 31) / 32 * 32;
-    // Query rows are independent; align wide chunks to 128 so every full
-    // chunk holds whole 32-row WMMA scorer tiles.
-    auto select_chunk = static_cast<std::uint32_t>(
+    // Query rows are independent; rounding down to a power of two wasted
+    // up to half the bounded scratch and doubled launches above 160K.
+    const auto select_chunk = static_cast<std::uint32_t>(
         std::min(std::size_t{512}, select_score_floats_ / max_blocks));
-    if (select_chunk >= 128)
-      select_chunk = (select_chunk / 128) * 128;
     // Catch-up consumes only the final attention tile. Cover its masks even
     // when the dense/sparse boundary shifts the four-query sparse groups.
     const auto first_query = last_only && n_tokens > 16 ? n_tokens - 16 : 0U;
@@ -3229,26 +3222,16 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   // Router logits and the shared-expert gate come out of one GEMM.
-  const bool fused_router =
-      !MatrixRows(n_tokens) && n_tokens <= 8 &&
-      (loop_layer_ == nullptr || loop_layer_->router.a.empty()) &&
-      (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
-       l.router.type == GgmlType::kBF16) &&
-      RouterFused(l.router.data, SmallType(l.router.type), x, s_.router,
-                  n_tokens, l.router.rows, l.router.cols, s_.ids, s_.weights,
-                  c.num_experts, used, router_fused_state_, stream_);
-  if (!fused_router) {
-    if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
-      return false;
-    }
-    if (loop_layer_ != nullptr && !loop_layer_->router.a.empty() &&
-        !LoraAdd(loop_layer_->router, x, s_.router, n_tokens, c.num_experts + 1,
-                 error_msg)) {
-      return false;
-    }
-    RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-               c.num_experts, used, stream_);
+  if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+    return false;
   }
+  if (loop_layer_ != nullptr && !loop_layer_->router.a.empty() &&
+      !LoraAdd(loop_layer_->router, x, s_.router, n_tokens, c.num_experts + 1,
+               error_msg)) {
+    return false;
+  }
+  RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
+             c.num_experts, used, stream_);
   MarkPhase(Timeline::kPhMoeRouter, n_tokens);
   if (ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
@@ -3495,10 +3478,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
           l.ffn_down_exps.type == GgmlType::kQ8_0 ||
-          l.ffn_down_exps.type == GgmlType::kQ5_K ||
-          l.ffn_down_exps.type == GgmlType::kQ6_K) &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0 &&
-         (l.ffn_down_exps.type != GgmlType::kQ6_K || c.expert_ff % 256 == 0);
+          l.ffn_down_exps.type == GgmlType::kQ5_K) &&
+         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
 }
 
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
@@ -3570,7 +3551,6 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     }
     const WeightType down_type =
         l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-        : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ5_1;
     // Prefill takes the 64-token down tiles: they decode each expert's

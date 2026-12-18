@@ -261,52 +261,6 @@ Experts MakeQ8_0(std::size_t e, std::size_t m, std::size_t k,
   return w;
 }
 
-/// Random Q6_K blocks: 128 low-nibble bytes, 64 high-bit bytes, 16 int8
-/// scales, d (ggml's block_q6_K and dequantize_row_q6_K).
-Experts MakeQ6K(std::size_t e, std::size_t m, std::size_t k,
-                std::uint32_t seed) {
-  Experts w;
-  const std::size_t blocks = e * m * (k / 256);
-  w.packed.resize(blocks * 210);
-  w.values.resize(e * m * k);
-  for (std::size_t b = 0; b < blocks; ++b) {
-    std::uint8_t* blk = w.packed.data() + b * 210;
-    for (int i = 0; i < 192; ++i)
-      blk[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
-    auto* sc = reinterpret_cast<std::int8_t*>(blk + 192);
-    for (int i = 0; i < 16; ++i)
-      sc[i] = static_cast<std::int8_t>(
-          static_cast<int>(NextRandom(&seed) % 97) - 48);
-    const __half d = __float2half(Uniform(&seed, 0.0005F) + 0.001F);
-    std::memcpy(blk + 208, &d, 2);
-    const float df = __half2float(d);
-    const std::uint8_t* ql = blk;
-    const std::uint8_t* qh = blk + 128;
-    float* y = w.values.data() + b * 256;
-    for (int n = 0; n < 2; ++n) {
-      for (int l = 0; l < 32; ++l) {
-        const int is = l / 16;
-        const int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-        const int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-        const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-        const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-        y[l + 0] = df * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
-        y[l + 32] =
-            df * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
-        y[l + 64] =
-            df * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
-        y[l + 96] =
-            df * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
-      }
-      y += 128;
-      ql += 64;
-      qh += 32;
-      sc += 8;
-    }
-  }
-  return w;
-}
-
 struct Result {
   double vs_mmq;
   double vs_ref;
@@ -319,7 +273,6 @@ struct Result {
 const char* TypeName(q::WeightType type) {
   return type == q::WeightType::kQ4_K   ? "Q4_K"
          : type == q::WeightType::kQ5_K ? "Q5_K"
-         : type == q::WeightType::kQ6_K ? "Q6_K"
          : type == q::WeightType::kQ5_1 ? "Q5_1"
                                         : "Q8_0";
 }
@@ -334,7 +287,6 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   const Experts w =
       type == q::WeightType::kQ4_K   ? MakeQ4K(experts, m, k, seed)
       : type == q::WeightType::kQ5_K ? MakeQ5K(experts, m, k, seed)
-      : type == q::WeightType::kQ6_K ? MakeQ6K(experts, m, k, seed)
       : type == q::WeightType::kQ5_1 ? MakeQ5_1(experts, m, k, seed)
                                      : MakeQ8_0(experts, m, k, seed);
   const std::size_t slots = n_tokens * used;
@@ -381,7 +333,6 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
 
   const auto mmq_raw = type == q::WeightType::kQ4_K   ? qfn_mmq_q4_K_moe_raw
                        : type == q::WeightType::kQ5_K ? qfn_mmq_q5_K_moe_raw
-                       : type == q::WeightType::kQ6_K ? qfn_mmq_q6_K_moe_raw
                        : type == q::WeightType::kQ5_1 ? qfn_mmq_q5_1_moe_raw
                                                       : qfn_mmq_q8_0_moe_raw;
   const int rc =
@@ -687,58 +638,6 @@ void ReportVectorAccuracy() {
       }
     }
   }
-}
-
-/// Qwen4-35B-A3B's Q6_K down view (2048 x 512) through the vector tier,
-/// one token's eight slots and verification widths, against F64 dots over
-/// the dequantized weights and the q8_1 activations the tier consumes.
-bool CheckQ6KVector() {
-  constexpr int experts = 16, rows = 2048, cols = 512;
-  bool ok = true;
-  for (const int slots : {8, 16, 24, 32}) {
-    const std::uint32_t seed = 0x6C6B0000U + slots;
-    const Experts w = MakeQ6K(experts, rows, cols, seed);
-    std::uint32_t state = seed ^ 0xA5A5A5A5U;
-    std::vector<float> x(static_cast<std::size_t>(slots) * cols);
-    for (float& v : x)
-      v = Uniform(&state, 2.0F);
-    std::vector<std::int32_t> ids(slots);
-    for (int i = 0; i < slots; ++i)
-      ids[i] = static_cast<std::int32_t>((5 * i + 3) % experts);
-    auto* dw = Upload(w.packed);
-    auto* dx = Upload(x);
-    auto* di = Upload(ids);
-    auto* dout = Upload(std::vector<float>(ids.size() * rows, 0.0F));
-    if (qfn_mmq_moe_vec(static_cast<int>(q::WeightType::kQ6_K), dw, dx, di,
-                        dout, rows, cols, slots, experts, 1, nullptr))
-      throw std::runtime_error("Q6_K vector launch failed");
-    const auto out = Download(dout, ids.size() * rows);
-    const auto xq = Q8_1Activations(x);
-    double error = 0.0, norm = 0.0;
-    for (int s = 0; s < slots; ++s) {
-      for (int row = 0; row < rows; ++row) {
-        const float* wr =
-            w.values.data() +
-            (static_cast<std::size_t>(ids[s]) * rows + row) * cols;
-        double ref = 0.0;
-        for (int i = 0; i < cols; ++i)
-          ref += static_cast<double>(wr[i]) * xq[s * cols + i];
-        const double e = ref - out[s * rows + row];
-        error += e * e;
-        norm += ref * ref;
-      }
-    }
-    std::cout << "Q6_K vector slots=" << slots << ": NMSE against the q8_1 "
-              << "activations " << error / norm << '\n';
-    // F32 accumulation remains, and the device quantizer's fast-math division
-    // can round a near-tie code differently from the host (one code in one
-    // block moves a slot's rows by ~1e-3 relative).
-    ok = error / norm < 1e-6 && ok;
-    for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
-                    static_cast<void*>(di), static_cast<void*>(dout)})
-      (void)hipFree(p);
-  }
-  return ok;
 }
 
 void CheckVectorGrouping(bool down = false) {
@@ -1151,18 +1050,16 @@ std::size_t CountDiffs(const std::vector<__half>& a, std::size_t a_offset,
 }
 
 /// Packed random blocks without the dequantized copy (model-sized shapes):
-/// every byte random, then sane F16 scales (Q4_K/Q5_K/Q6_K d and dmin for
-/// the K-Quants; Q5_1 d and m; Q8_0 d).
+/// every byte random, then sane F16 scales (Q4_K/Q5_K d and dmin; Q5_1 d and
+/// m; Q8_0 d).
 std::vector<std::uint8_t> MakePacked(q::WeightType type, std::size_t e,
                                      std::size_t m, std::size_t k,
                                      std::uint32_t seed) {
-  const bool k_quant = type == q::WeightType::kQ4_K ||
-                       type == q::WeightType::kQ5_K ||
-                       type == q::WeightType::kQ6_K;
+  const bool k_quant =
+      type == q::WeightType::kQ4_K || type == q::WeightType::kQ5_K;
   const std::size_t block = k_quant ? 256 : 32;
   const std::size_t bytes = type == q::WeightType::kQ4_K   ? 144
                             : type == q::WeightType::kQ5_K ? 176
-                            : type == q::WeightType::kQ6_K ? 210
                             : type == q::WeightType::kQ5_1 ? 24
                                                            : 34;
   std::vector<std::uint8_t> packed(e * m * (k / block) * bytes);
@@ -1173,12 +1070,6 @@ std::vector<std::uint8_t> MakePacked(q::WeightType type, std::size_t e,
     const float d = k_quant ? 4e-4F * (1.0F + Uniform(&seed, 0.5F))
                             : 1.5e-3F * (1.0F + Uniform(&seed, 0.5F));
     const __half dh = __float2half(d);
-    if (type == q::WeightType::kQ6_K) {
-      // Q6_K keeps d last, after int8 scales near the model's magnitudes.
-      const __half d6 = __float2half(d / 24.0F);
-      std::memcpy(packed.data() + b + 208, &d6, 2);
-      continue;
-    }
     std::memcpy(packed.data() + b, &dh, 2);
     if (type != q::WeightType::kQ8_0) {
       const __half mh =
@@ -1302,8 +1193,6 @@ int main() {
     ReportVectorAccuracy();
     CheckVectorGrouping();
     CheckVectorGrouping(true);
-    if (!CheckQ6KVector())
-      throw std::runtime_error("Q6_K vector rows drifted from the reference");
     CheckPairedMmq();
     bool ok = true;
     // Gate/up view: 64 experts, top-10, 640 x 2560 Q4_K.
@@ -1326,15 +1215,6 @@ int main() {
     ok = Ok(Run(q::WeightType::kQ5_K, 3000, 1, 64, 2048, 512, 0x5A5A0002U,
                 64)) &&
          ok;
-    // Q6_K down view at Qwen4's shape (eight layers keep Q6_K downs): the
-    // 64-token tile against its 48-row reference and the narrow tiles.
-    ok = Ok(Run(q::WeightType::kQ6_K, 3000, 1, 64, 2048, 512, 0x6C6B0001U,
-                64)) &&
-         ok;
-    ok = Ok(Run(q::WeightType::kQ6_K, 3000, 1, 64, 2048, 512, 0x6C6B0002U,
-                16)) &&
-         ok;
-    ok = Ok(Run(q::WeightType::kQ6_K, 97, 1, 8, 129, 512, 0x6C6B0003U)) && ok;
     // Ragged rows against the 128-row tile and a tiny batch.
     ok = Ok(Run(q::WeightType::kQ4_K, 40, 4, 8, 201, 512, 0xDEADBEEFU)) && ok;
     // The 16-row tile (small buckets) on every type.

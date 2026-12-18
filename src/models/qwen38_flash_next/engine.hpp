@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <functional>
 #include <future>
-#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -128,9 +127,6 @@ public:
   [[nodiscard]] std::string Decode(std::span<const std::int32_t> tokens) const;
   [[nodiscard]] std::string TokenText(std::int32_t token) const;
   [[nodiscard]] std::int32_t EosToken() const noexcept;
-  [[nodiscard]] std::int32_t ThinkEndToken() const noexcept {
-    return think_end_token_;
-  }
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept;
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept;
@@ -179,7 +175,6 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
-  std::int32_t think_end_token_{-1};
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
   std::unique_ptr<rocm::Executor> executor_;
@@ -292,7 +287,6 @@ public:
     // A fully reused prompt skips SyncImpl; it still starts a new request, so
     // do not inherit a copy cursor or widen its first step.
     lookup_.BeginRequest();
-    ResetThinkCloseCache();
   }
 
   struct SpeculativeStats {
@@ -403,18 +397,6 @@ private:
   MtpAcceptTable accept_table_;
   /// Index of tokens_ for ModelOptions::prompt_lookup.
   PromptLookup lookup_;
-  /// Cached position of the first `</think>` committed in the current request
-  /// (at or after `lookup_`'s `request_start`), recomputed lazily from
-  /// `tokens_` so snapshots need no extra state.
-  [[nodiscard]] std::size_t SampledLookupSourceEnd();
-  void ResetThinkCloseCache() noexcept {
-    think_scan_request_start_ = PromptLookup::kNoState;
-    think_scan_pos_ = 0;
-    think_close_pos_ = std::numeric_limits<std::size_t>::max();
-  }
-  std::size_t think_close_pos_{std::numeric_limits<std::size_t>::max()};
-  std::size_t think_scan_pos_{0};
-  std::uint32_t think_scan_request_start_{PromptLookup::kNoState};
   SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(

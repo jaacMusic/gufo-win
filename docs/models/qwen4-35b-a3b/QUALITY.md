@@ -33,23 +33,21 @@ quality.
 
 ## Numerical notes
 
-One load-time conversion remains because the production HIP paths do not read
-the source format:
+Two load-time conversions are used because the production HIP paths do not read
+the source formats:
 
 - Q5_K `token_embd.weight` becomes Q8_0 (the embedding path's `SmallType`
-  supports BF16/F16/Q8_0/F32). It adds rounding and about 0.2 GiB of device
-  memory, deterministic per load.
+  supports BF16/F16/Q8_0/F32).
+- Q6_K `ffn_down_exps.weight` in eight layers becomes Q8_0.
 
-The eight Q6_K `ffn_down_exps.weight` tensors upload as stored: the routed
-WMMA, MMQ and vector kernels decode Q6_K natively (2026-12-16), so those
-layers keep the exact model weights instead of a lossy Q8_0 copy, and the
-re-encode's ~0.5 GiB and rounding are gone. Fused tensor views (`Rows`) do not
-copy or requantize data, so the HC, QKV/gate and beta/alpha splits are exact
-sub-ranges.
+Both add rounding and about 0.7 GiB of device memory. They are deterministic,
+but neither is bit-identical to a native Q5_K/Q6_K kernel. Fused tensor views
+(`Rows`) do not copy or requantize data, so the HC, QKV/gate and beta/alpha
+splits are exact sub-ranges.
 
-The routed ops test covers the native path: the vector tier is pinned to F64
-dots over q8_1-quantized activations (NMSE < 1e-7), and the 64-row and 48-row
-WMMA tiles are bit-identical at the model shape (2048x512).
+No reference kernel check was added for the new Qwen4 geometry. The existing
+operator suites still cover the generic paths, but they were not rerun against
+Qwen4 tensors in this session.
 
 ## Qwen3.8-Flash-Next compatibility
 
@@ -80,33 +78,3 @@ fallback was removed.
 4. Exercise 8K, 32K and 262K contexts before claiming the advertised long
    context.
 5. Only then record retained benchmark and quality tables.
-
-## RouterFused qualification
-
-`qwen38_flash_next_moe_ids_ops_test` compares `RouterFused` bit-for-bit against
-`SmallGemm`+`RouterTopK` across F32/F16/BF16, 1–8 rows, aligned and misaligned
-inputs, output guards and replay; uncovered types/shapes return false and
-launch nothing. The full-model benchmark used greedy `temperature 0`; no
-logits or golden tolerance changed.
-
-## 2026-12-17: UD-Q4_K_XL trunk + MTP Q5_K sidecar
-
-The documented serving configuration on this host now loads and runs. Details
-and the rejected alternatives are in [EXPERIMENTS.md](EXPERIMENTS.md); what
-was checked, on `build/release/gufo.exe` (HEAD `c6a84df73` + the load/MTP fix),
-UD-Q4_K_XL two-shard trunk + `mtp-Qwen4-35B-A3B-Q5_K.gguf`, greedy `-t 0`:
-
-| Check | Scope | Result |
-| --- | --- | --- |
-| Load | XL trunk + Q5_K MTP sidecar | pass, ~10 s trunk / ~19–24 s with sidecar |
-| MTP prefill | `-p 64` and `-p 2048 -n 16` (previously failed: non-finite router logits) | pass; pp2048 2998 t/s, tg16 81.3 t/s |
-| AR smoke | `-p 2048 -n 16 --speculative off` | pass; pp2048 3116 t/s, inside the pre-fix 3083–3112 range |
-| Repo gate | `--validate-prefill 512/2048/4096 -n 0` | pass at every depth; bit-identical to the 2026-12-16b table (0.538586 / 0.671107 / 0.941133 rmse) |
-| Greedy AR vs MTP | same prompt/seed, 48 tokens | byte-identical output |
-| Flash-Next inertness | v31 UD-Q4_K_XL tensor scan | non-expert tensors all Q8_0/F32; the fix's `DenseCopy` never fires (only Q5_K triggers it) |
-
-Not checked: sampled decoding, multi-turn continuation, snapshot restore,
-contexts past 4096 in the prompt CLI, and the Q8_0 sidecar (not on disk).
-The depth-divergence lead (rmse rising with depth vs upstream shrinking) is
-pre-existing and unchanged by this fix — see the quality caveat in
-[EXPERIMENTS.md](EXPERIMENTS.md).
