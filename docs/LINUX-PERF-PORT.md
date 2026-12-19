@@ -14,13 +14,13 @@ Open ports from the 2026-12-12 sweep, highest first: gufo #1937 (SmallGemm
 4KB-LDS F16 fast path, Qwen4 decode/verify), gufo #1928 subset (GDN/Z
 overlap, deferred `hipMemRelease` + wide scratch sets, indexer WMMA scoring
 with exact-selection repair — dedicated session). The 2026-12-18 sweep adds
-two gufo candidates, see [REVIEW-20261218.md](REVIEW-20261218.md): **#2140
-Part A `6cbe6cda`** (ProposalSupport binary search in `mtp_sampling.hpp`,
-bit-identical, upstream +22-29% decode on C1/C4 configs — top candidate) and
-**#2088 slice (2) `0a419a2f`** (grid-dim swaps on HcMix/MoeEpilogue/MtpHidden/
-MtpAddEmbedding/RouterTopK so chunks vary fastest — mechanical, bit-identical,
-prefill L2 A/B); #2088 slice (3) (span penalty argmax) is conditional on a
-penalized-serving use case. The 2026-12-13 sweep adds
+two gufo candidates, see [REVIEW-20261218.md](REVIEW-20261218.md): ~~#2140
+Part A `6cbe6cda`~~ and ~~#2088 slice (2) `0a419a2f`~~ **both ported and kept
+2026-12-18** (ProposalSupport binary search + HcMix/MoeEpilogue grid swaps;
+interleaved A/B tg128 +3.1%, bit-identical gates pass — see the dated section
+at the end). #2088 slice (3) (span penalty argmax) is conditional on a
+penalized-serving use case; slice (4) SelectScore reshape is N/A (fork already
+caps the grid). The 2026-12-13 sweep adds
 one conditional item, gufo #2002: the full lossless C12 copy is a Qwen4
 Q8-only win (+12.7% AR, +13.2% DFlash2, +12.5% MTP), so that path stays
 closed, but upstream reports **Q4 prefill +8.1% at 1.7K / +4.0% at 7.2K**.
@@ -3779,4 +3779,46 @@ A live-server check on this host (Swift Q4_K_XL, MTP) measured 2,560 / 2,315 /
 3,246 / 3,546 / 3,425; the fork's prefill gap is larger than the 4-8% C12
 offers, so it is not the first port. Full triage:
 [REVIEW-20261213.md](REVIEW-20261213.md) §1.
+
+## Ported 2026-12-18: gufo #2140 Part A + #2088 slice (2)
+
+Both candidates from [REVIEW-20261218.md](REVIEW-20261218.md), ported, gated
+and A/B'd in one sitting; **kept** on measured gain.
+
+- **#2140 Part A `6cbe6cda`** — `detail::ProposalSupport` in
+  `src/models/qwen38_flash_next/mtp_sampling.hpp`: sorts the proposal ids once
+  and binary-searches per vocab entry in `ResidualMass` / `VerifyMtpBlock`
+  instead of the linear `ProposalMass` scan. Bit-identical by construction
+  (zero mass outside the support either way). Upstream measured +22-29% decode
+  on C1/C4 sampling configs.
+- **#2088 slice (2) `0a419a2f`** — grid-dim swaps so dim chunks vary fastest
+  (`blockIdx.x`) for L2 locality: `HcMixEpilogueKernel`,
+  `HcMixEpilogueVec4Kernel` (index + inject writes) and `MoeEpilogueKernel` /
+  `MoeEpilogueVec4Kernel` in `kernels.hip.cpp`, with the matching launch grids
+  `(n_tokens, chunks)` -> `(chunks, n_tokens)`. The fork's F16 HcMix kernel is
+  already chunk-first, and its MtpHidden/MtpAddEmbedding/RouterTopK kernels
+  are 1D per-token (no chunk dim), so those upstream swaps have no fork
+  counterpart. Inject layout `(t*streams+s)*chunk_count + chunk` unchanged;
+  `HcCombine` takes `inject_parts` from the host, unaffected.
+
+Verification (all pass):
+
+1. `qwen38_flash_next_mtp_sampling_test` green.
+2. `--validate-prefill 64` baseline vs port: identical
+   (rmse 0.695892, cosine 0.97993, max_error 3.59482) — the grid swap is
+   bit-neutral on prefill logits.
+3. Greedy identity: 96-token lighthouse-story generation (`-t 0 -s 42`, MTP
+   draft 6, prompt-lookup) byte-identical between binaries.
+
+A/B (one sitting, order base->port->port->base; `bench -p 2048 -n 128 -r 2`,
+`--speculative mtp --draft-tokens 6 --temperature 0.7 --seed 1234`, Qwen4
+UD-Q4_K_XL): pp2048 2993.98/2990.06/2993.80/2986.94 (flat — the swap's L2
+effect shows at deeper contexts, not 2048); tg128 baseline 57.62±0.91 /
+58.12±0.12 vs port 59.57±0.02 / 59.73±0.13 → **port +3.1% decode** (means
+59.65 vs 57.87), both interleaved pairs favor the port, no overlap, port
+variance tight. Logs: `build\ab1_base.txt`..`ab4_base.txt` (local).
+
+Pre-port baseline binary preserved at `build\release-baseline\gufo.exe` for
+future A/B. Upstream's bigger numbers (+22-29%) come from their C1/C4
+multi-config corpus; this fork's single-stream MTP serve sees +3.1% on tg128.
 

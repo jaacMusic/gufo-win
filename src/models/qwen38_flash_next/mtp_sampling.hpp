@@ -139,12 +139,33 @@ inline double ProposalMass(const MtpProposal& proposal,
   return mass;
 }
 
+/// Sorted proposal support: mass outside the support is zero, so a binary
+/// search replaces the linear ProposalMass scan for each vocab entry.
+class ProposalSupport {
+public:
+  explicit ProposalSupport(const MtpProposal& proposal) noexcept
+      : proposal_(&proposal), size_(proposal.size) {
+    std::copy_n(proposal.ids.begin(), size_, ids_.begin());
+    std::sort(ids_.begin(), ids_.begin() + size_);
+  }
+  [[nodiscard]] double Mass(sampling::TokenId token) const noexcept {
+    return std::binary_search(ids_.begin(), ids_.begin() + size_, token)
+               ? ProposalMass(*proposal_, token)
+               : 0.0;
+  }
+
+private:
+  const MtpProposal* proposal_;
+  std::size_t size_;
+  std::array<sampling::TokenId, kMtpCandidates> ids_{};
+};
+
 inline double ResidualMass(const sampling::SamplingDistribution& target,
                            const MtpProposal& proposal, double weight) {
+  const ProposalSupport support(proposal);
   double sum = 0;
   for (const auto& entry : target.entries()) {
-    sum += std::max(weight * entry.value - ProposalMass(proposal, entry.token),
-                    0.0);
+    sum += std::max(weight * entry.value - support.Mass(entry.token), 0.0);
   }
   return sum;
 }
@@ -227,11 +248,11 @@ inline std::optional<BlockVerification> VerifyMtpBlock(
     return result;
   }
   double draw = sampling::Uniform(rng) * sum;
+  const detail::ProposalSupport support(proposal);
   std::optional<sampling::TokenId> last;
   for (const auto& entry : row.entries()) {
-    const double value = std::max(
-        weight[tau] * entry.value - detail::ProposalMass(proposal, entry.token),
-        0.0);
+    const double value =
+        std::max(weight[tau] * entry.value - support.Mass(entry.token), 0.0);
     if (value <= 0)
       continue;
     last = entry.token;

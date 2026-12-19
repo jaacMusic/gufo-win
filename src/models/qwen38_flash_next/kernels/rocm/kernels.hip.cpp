@@ -250,8 +250,9 @@ __global__ void HcMixEpilogueKernel(const float* xn, const float* gate,
   if constexpr (kStreams != 0) {
     streams = kStreams;
   }
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  // Chunks vary fastest: consecutive blocks read one token's rows.
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(streams) * hidden;
   const float* x = xn + static_cast<std::size_t>(t) * hc_dim;
   const float* g = gate + static_cast<std::size_t>(t) * hc_dim;
@@ -323,8 +324,8 @@ __global__ void HcMixEpilogueKernel(const float* xn, const float* gate,
     for (std::uint32_t w = 0; w < blockDim.x / warpSize; ++w) {
       total += partial[threadIdx.x][w];
     }
-    inject[(static_cast<std::size_t>(t) * streams + threadIdx.x) * gridDim.y +
-           blockIdx.y] = total;
+    inject[(static_cast<std::size_t>(t) * streams + threadIdx.x) * gridDim.x +
+           blockIdx.x] = total;
   }
 }
 
@@ -347,8 +348,8 @@ __global__ void HcMixEpilogueVec4Kernel(const XnT* xn, const float* gate,
                                         const float* inject_w, float* mixed,
                                         float* inject, std::uint32_t hidden) {
   constexpr std::uint32_t kStreams = 4;
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
   const XnT* x = xn + static_cast<std::size_t>(t) * hc_dim;
   float4 v[kStreams];
@@ -407,8 +408,8 @@ __global__ void HcMixEpilogueVec4Kernel(const XnT* xn, const float* gate,
     for (std::uint32_t w = 0; w < blockDim.x / warpSize; ++w) {
       total += partial[threadIdx.x][w];
     }
-    inject[(static_cast<std::size_t>(t) * kStreams + threadIdx.x) * gridDim.y +
-           blockIdx.y] = total;
+    inject[(static_cast<std::size_t>(t) * kStreams + threadIdx.x) * gridDim.x +
+           blockIdx.x] = total;
   }
 }
 
@@ -688,11 +689,13 @@ __device__ __forceinline__ void HcInjectPart(
 /// four-code store. Rows of four streams up to 2,560 wide.
 template<typename XnT, bool kDefer = false, bool kInject = false,
          std::uint32_t kMaxChunks = 10, std::uint32_t kHalves = 1>
-__global__ void HcCombineVec4Kernel(
-    float* res, const float* block_out, const float* inject,
-    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
-    std::uint32_t hidden, float eps, float* defer_w,
-    const float* inject_w, float* inject_out, std::uint32_t n_tokens) {
+__global__ void HcCombineVec4Kernel(float* res, const float* block_out,
+                                    const float* inject,
+                                    std::uint32_t inject_parts,
+                                    const float* gamma, XnT* xn, void* xn_q8,
+                                    std::uint32_t hidden, float eps,
+                                    float* defer_w, const float* inject_w,
+                                    float* inject_out, std::uint32_t n_tokens) {
   constexpr std::uint32_t kStreams = 4;
   // kHalves tokens per block, one per 256-thread part, as in
   // HcCombineMoeF16Kernel: the parts share the gamma and inject reads.
@@ -4052,13 +4055,13 @@ __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
                              n_experts, k, probs, shared, chosen, chosen_p);
 }
 
-/// grid (tokens, dim chunks of kThreads).
+/// grid (dim chunks of kThreads, tokens): chunks vary fastest for L2.
 __global__ void MoeEpilogueKernel(const float* expert_out, const float* weights,
                                   const float* shared_out, const float* gate,
                                   std::uint32_t gate_stride, float* out,
                                   std::uint32_t k, std::uint32_t dim) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= dim) {
     return;
   }
@@ -4084,8 +4087,8 @@ __global__ void MoeEpilogueVec4Kernel(const ExpertT* expert_out,
                                       const float* gate,
                                       std::uint32_t gate_stride, float* out,
                                       std::uint32_t k, std::uint32_t dim) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (i >= dim) {
     return;
   }
@@ -7039,12 +7042,12 @@ void HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
     mixed_q8 = nullptr;
   }
   if (streams == 4) {
-    hipLaunchKernelGGL(HcMixEpilogueKernel<4>, dim3(n_tokens, Blocks(hidden)),
+    hipLaunchKernelGGL(HcMixEpilogueKernel<4>, dim3(Blocks(hidden), n_tokens),
                        dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
                        inject, hidden, streams, mixed_q8);
     return;
   }
-  hipLaunchKernelGGL(HcMixEpilogueKernel<0>, dim3(n_tokens, Blocks(hidden)),
+  hipLaunchKernelGGL(HcMixEpilogueKernel<0>, dim3(Blocks(hidden), n_tokens),
                      dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
                      inject, hidden, streams, mixed_q8);
 }
@@ -7059,7 +7062,7 @@ void HcMixEpilogueVec4(const float* xn, const float* gate,
     return;
   }
   hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<float>,
-                     dim3(n_tokens, HcInjectPartsVec4(hidden)), dim3(kThreads),
+                     dim3(HcInjectPartsVec4(hidden), n_tokens), dim3(kThreads),
                      0, stream, xn, gate, inject_w, mixed, inject, hidden);
 }
 
@@ -7076,7 +7079,7 @@ void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
     return;
   }
   hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<__half>,
-                     dim3(n_tokens, HcInjectPartsVec4(hidden)), dim3(kThreads),
+                     dim3(HcInjectPartsVec4(hidden), n_tokens), dim3(kThreads),
                      0, stream, xn, gate, inject_w, mixed, inject, hidden);
   if (mixed_half != nullptr) {
     NarrowActivations(mixed, mixed_half, false,
@@ -7182,14 +7185,14 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
         inject_w != nullptr
             ? HcCombineMoeF16Kernel<true, true, true, kMaxChunks, kHalves>
         : prior_out != nullptr
-            ? (gamma
-                   ? HcCombineMoeF16Kernel<true, true, false, kMaxChunks, kHalves>
-                   : HcCombineMoeF16Kernel<false, true, false, kMaxChunks,
-                                           kHalves>)
-            : (gamma
-                   ? HcCombineMoeF16Kernel<true, false, false, kMaxChunks, kHalves>
-                   : HcCombineMoeF16Kernel<false, false, false, kMaxChunks,
-                                           kHalves>);
+            ? (gamma ? HcCombineMoeF16Kernel<true, true, false, kMaxChunks,
+                                             kHalves>
+                     : HcCombineMoeF16Kernel<false, true, false, kMaxChunks,
+                                             kHalves>)
+            : (gamma ? HcCombineMoeF16Kernel<true, false, false, kMaxChunks,
+                                             kHalves>
+                     : HcCombineMoeF16Kernel<false, false, false, kMaxChunks,
+                                             kHalves>);
     hipLaunchKernelGGL(combine, dim3((n_tokens + kHalves - 1) / kHalves),
                        dim3(kThreads * kHalves), 0, stream, res, expert_out,
                        weights, shared_out, gate, gate_stride, used, inject,
@@ -9422,7 +9425,7 @@ void MoeEpilogue(const float* expert_out, const float* weights,
                  const float* shared, const float* gate,
                  std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
                  std::uint32_t k, std::uint32_t dim, hipStream_t stream) {
-  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(n_tokens, Blocks(dim)),
+  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(Blocks(dim), n_tokens),
                      dim3(kThreads), 0, stream, expert_out, weights, shared,
                      gate, gate_stride, out, k, dim);
 }
@@ -9438,7 +9441,7 @@ void MoeEpilogueVec4(const float* expert_out, const float* weights,
     return;
   }
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<float>,
-                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
@@ -9449,7 +9452,7 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         std::uint32_t n_tokens, std::uint32_t k,
                         std::uint32_t dim, hipStream_t stream) {
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<__half>,
-                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
