@@ -13,7 +13,14 @@ read the **Closed — do not re-review** table in
 Open ports from the 2026-12-12 sweep, highest first: gufo #1937 (SmallGemm
 4KB-LDS F16 fast path, Qwen4 decode/verify), gufo #1928 subset (GDN/Z
 overlap, deferred `hipMemRelease` + wide scratch sets, indexer WMMA scoring
-with exact-selection repair — dedicated session). The 2026-12-13 sweep adds
+with exact-selection repair — dedicated session). The 2026-12-18 sweep adds
+two gufo candidates, see [REVIEW-20261218.md](REVIEW-20261218.md): **#2140
+Part A `6cbe6cda`** (ProposalSupport binary search in `mtp_sampling.hpp`,
+bit-identical, upstream +22-29% decode on C1/C4 configs — top candidate) and
+**#2088 slice (2) `0a419a2f`** (grid-dim swaps on HcMix/MoeEpilogue/MtpHidden/
+MtpAddEmbedding/RouterTopK so chunks vary fastest — mechanical, bit-identical,
+prefill L2 A/B); #2088 slice (3) (span penalty argmax) is conditional on a
+penalized-serving use case. The 2026-12-13 sweep adds
 one conditional item, gufo #2002: the full lossless C12 copy is a Qwen4
 Q8-only win (+12.7% AR, +13.2% DFlash2, +12.5% MTP), so that path stays
 closed, but upstream reports **Q4 prefill +8.1% at 1.7K / +4.0% at 7.2K**.
@@ -3730,10 +3737,10 @@ Full triage and boundary table: [REVIEW-20261212.md](REVIEW-20261212.md).
    and the split only pays the raw round-trip (qwen4 EXPERIMENTS "Reviewed
    and not taken"). (d) deferred `hipMemRelease` off the critical path + per-width wide
    scratch sets (their 8.8k prompt: 2.46 GiB/30ms vs 3.81 GiB/46ms, ~16ms
-   TTFT); (e) indexer WMMA scoring (`SelectScoreWmmaKernel`, ~2.3s of
-   8k@64K selection) **with** their exact-selection repair (per-dim max|key|
-   + delta bound + band rescore) - the F16 product alone flips 0.03% of
-   selections. Skip: DFlash2 batching/scratch (no DFlash2 here); their
+   TTFT); ~~(e) indexer WMMA scoring~~ **(e) integrated 2026-12-18
+   (`656461972`)**: `SelectScoreWmmaKernel` with per-head key magnitudes
+   and the `SelectMarkKernel` band rescore — bit-exact vs `SelectScoreKernel`
+   (`select_ops_test`), gated on n_tokens > 8 — prefill only. Skip: DFlash2 batching/scratch (no DFlash2 here); their
    `scratch_arena` infra does not exist here, so (d) is N/A on the fork (scoped 2026-12-18): no `hipMemMap`/`Unmap` anywhere,
     row scratch is allocated once resident in `Executor::Create`, nothing on
     the prefill critical path is released per pass; building #952's
@@ -3758,7 +3765,7 @@ Full triage and boundary table: [REVIEW-20261212.md](REVIEW-20261212.md).
 
 ## Conditional port from the 2026-12-13 sweep (measure first)
 
-**gufo #2002 `f69d26c8` — Q4 prefill slices of the lossless C12 work.**
+**Superseded 2026-12-18: scoped not-worth-it — see the #2002 entry under the 2026-12-12 sweep above and `034c09f91`; expected ~0 on this fork.** **gufo #2002 `f69d26c8` — Q4 prefill slices of the lossless C12 work.**
 Upstream reports Qwen4 Q4 prefill +8.1% at 1.7K and +4.0% at 7.2K, but those
 rows predate five upstream perf commits and may overlap this PR's other
 prefill slices (shared-expert side stream, padded attention output rows).
