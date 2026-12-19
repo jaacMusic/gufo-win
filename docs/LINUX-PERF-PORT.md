@@ -10,10 +10,19 @@ Boundaries for every tracked repo live in [REVIEW-SOURCES.md](REVIEW-SOURCES.md)
 read the **Closed — do not re-review** table in
 [REVIEW-20261210c.md](REVIEW-20261210c.md) first so no verdict is derived twice.
 
-Open ports from the 2026-12-12 sweep, highest first: gufo #1937 (SmallGemm
-4KB-LDS F16 fast path, Qwen4 decode/verify), gufo #1928 subset (GDN/Z
+Open ports from the 2026-12-12 sweep, highest first: ~~gufo #1937 (SmallGemm
+4KB-LDS F16 fast path, Qwen4 decode/verify)~~ **Closed 2026-12-19: no
+decode-width shape in this fork meets the upstream gate (F16 && `m >= 512` &&
+`k % 2048 == 0`) — router is F32 256×2048 / flash-next F16 k=2560 (upstream's
+own rejected regression shape), shared experts and alpha/beta are Q8_0 and
+never reach SmallGemm; verified against the local GGUFs, see
+[REVIEW-20261219.md](REVIEW-20261219.md)**; gufo #1928 subset (GDN/Z
 overlap, deferred `hipMemRelease` + wide scratch sets, indexer WMMA scoring
-with exact-selection repair — dedicated session). The 2026-12-18 sweep adds
+with exact-selection repair — dedicated session). The 2026-12-19 sweep
+ported gufo `96fe7e38` (accept Qwen's official generation-marker chat
+template; robustness fix, no perf delta) and closed #2050 (ROCr VM timeline
+skip) as N/A — the fork has no VMM mapping path; see
+[REVIEW-20261219.md](REVIEW-20261219.md). The 2026-12-18 sweep adds
 two gufo candidates, see [REVIEW-20261218.md](REVIEW-20261218.md): ~~#2140
 Part A `6cbe6cda`~~ and ~~#2088 slice (2) `0a419a2f`~~ **both ported and kept
 2026-12-18** (ProposalSupport binary search + HcMix/MoeEpilogue grid swaps;
