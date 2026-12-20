@@ -46,6 +46,9 @@
 #if defined(GUFO_WITH_A3B)
 #include "src/models/qwen36_a3b/text_runner.hpp"
 #endif
+#if defined(GUFO_WITH_MUSE)
+#include "src/models/muse_glimmer/text_runner.hpp"
+#endif
 
 namespace gufo::server {
 namespace {
@@ -3231,6 +3234,56 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       Logger::Warn("loader",
                    "event=disk_cache state=off reason=unsupported_model "
                    "model=qwen35moe");
+    try {
+      auto new_state = std::make_shared<Impl::State>();
+      new_state->model_id = runner->Descriptor().model_id;
+      new_state->max_context = runner->Descriptor().max_context;
+      auto runner_pool =
+          std::make_shared<TextRunnerPool>(std::move(runner), session_count);
+      new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+          std::move(runner_pool), prefill_policy, scheduler_policy);
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+      return true;
+    } catch (const std::exception& exception) {
+      SetError(error, exception.what());
+      return false;
+    }
+  }
+#endif
+#if defined(GUFO_WITH_MUSE)
+  if (models::muse_glimmer::IsMuseArchitecture(
+          reader->GetMetadataString("general.architecture").value_or(""))) {
+    if (session_count != 1) {
+      SetError(error, "Muse-Glimmer serves one session (--sessions 1)");
+      return false;
+    }
+    models::muse_glimmer::ServeConfig muse;
+    muse.max_context = max_context;
+    muse.max_draft_tokens = speculative_config.max_draft_tokens;
+    switch (speculative_config.backend) {
+      case TextSpeculativeBackend::kDisabled:
+        break;
+      case TextSpeculativeBackend::kDFlash:
+        muse.drafting = models::muse_glimmer::ServeConfig::Drafting::kDFlash;
+        muse.dflash_model_path = speculative_config.draft_model_path;
+        break;
+      default:
+        SetError(error, "Muse-Glimmer supports --speculative dflash2 only");
+        return false;
+    }
+    Logger::Info("loader", "event=load_phase phase=target_weights " +
+                               Logger::MemoryStatus());
+    auto runner =
+        models::muse_glimmer::CreateTextRunner(model_path, muse, &load_error);
+    if (runner == nullptr) {
+      SetError(error, "Failed to create Muse-Glimmer model: " + load_error);
+      return false;
+    }
+    if (DiskCacheEnabled(resolved_disk_cache_config))
+      Logger::Warn("loader",
+                   "event=disk_cache state=off reason=unsupported_model "
+                   "model=muse-glimmer");
     try {
       auto new_state = std::make_shared<Impl::State>();
       new_state->model_id = runner->Descriptor().model_id;

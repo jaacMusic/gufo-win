@@ -987,3 +987,13 @@ if(GUFO_WITH_A3B AND TARGET gufo_qwen36_a3b)
   target_link_libraries(gufo PRIVATE gufo_qwen36_a3b)
   target_compile_definitions(gufo PRIVATE GUFO_WITH_A3B=1)
 endif()
+
+# Muse-Glimmer-1.5-30B (muse-glimmer): Stage-0 runtime scaffold (GGUF
+# geometry bind + TextModelRunner); gufo.exe links it when GUFO_WITH_MUSE
+# is on. The full engine lands in Stage 1 (docs/models/muse-glimmer/).
+add_subdirectory(src/models/muse_glimmer)
+option(GUFO_WITH_MUSE "gufo serve for Muse-Glimmer-1.5-30B (muse-glimmer) GGUFs" ON)
+if(GUFO_WITH_MUSE AND TARGET gufo_muse_glimmer)
+  target_link_libraries(gufo PRIVATE gufo_muse_glimmer)
+  target_compile_definitions(gufo PRIVATE GUFO_WITH_MUSE=1)
+endif()
