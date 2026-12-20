@@ -325,6 +325,197 @@ std::size_t Qwen35PieceEnd(std::string_view text, std::size_t offset) {
   return offset + first.length;
 }
 
+// --- inkling2 (o200k) split ------------------------------------------------
+// tokenizer.ggml.pre "inkling2" splits like GPT-4o's o200k expression. The
+// letter classes are the same as Qwen's but split into two branches (lower
+// case first vs upper case first), punctuation also trails '/', and there is
+// no NFC normalizer.
+
+bool IsInklingUpperClass(UChar32 value) noexcept {
+  switch (u_charType(value)) {
+    case U_UPPERCASE_LETTER:
+    case U_TITLECASE_LETTER:
+    case U_MODIFIER_LETTER:
+    case U_OTHER_LETTER:
+    case U_NON_SPACING_MARK:
+    case U_ENCLOSING_MARK:
+    case U_COMBINING_SPACING_MARK:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsInklingLowerClass(UChar32 value) noexcept {
+  switch (u_charType(value)) {
+    case U_LOWERCASE_LETTER:
+    case U_MODIFIER_LETTER:
+    case U_OTHER_LETTER:
+    case U_NON_SPACING_MARK:
+    case U_ENCLOSING_MARK:
+    case U_COMBINING_SPACING_MARK:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+ from offset,
+// or 0. The upper run is greedy and gives codepoints back until a lower-class
+// one starts the lower run; a lower-class codepoint inside the upper run is
+// its own run, because every later one would have been the chosen start.
+std::size_t InklingLowerWordEnd(std::string_view text, std::size_t offset) {
+  std::size_t end = offset;
+  std::size_t lower_end = 0;
+  while (end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, end);
+    if (!IsInklingUpperClass(next.value)) {
+      break;
+    }
+    if (IsInklingLowerClass(next.value)) {
+      lower_end = end + next.length;
+    }
+    end += next.length;
+  }
+  if (end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, end);
+    if (IsInklingLowerClass(next.value)) {
+      lower_end = end + next.length;
+    }
+  }
+  if (lower_end == 0) {
+    return 0;
+  }
+  while (lower_end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, lower_end);
+    if (!IsInklingLowerClass(next.value)) {
+      break;
+    }
+    lower_end += next.length;
+  }
+  return Qwen35ContractionEnd(text, lower_end);
+}
+
+// [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]* from offset,
+// or 0.
+std::size_t InklingUpperWordEnd(std::string_view text, std::size_t offset) {
+  std::size_t end = offset;
+  bool saw_upper = false;
+  while (end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, end);
+    if (!IsInklingUpperClass(next.value)) {
+      break;
+    }
+    saw_upper = true;
+    end += next.length;
+  }
+  if (!saw_upper) {
+    return 0;
+  }
+  while (end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, end);
+    if (!IsInklingLowerClass(next.value)) {
+      break;
+    }
+    end += next.length;
+  }
+  return Qwen35ContractionEnd(text, end);
+}
+
+std::size_t Inkling2PieceEnd(std::string_view text, std::size_t offset) {
+  const Utf8CodePoint first = DecodeUtf8(text, offset);
+
+  if (IsUnicodeNumber(first.value)) {
+    std::size_t end = offset;
+    int digits = 0;
+    while (end < text.size() && digits < 3) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+      ++digits;
+    }
+    return end;
+  }
+
+  // The letter branches' optional lead: [^\r\n\p{L}\p{N}]
+  if (!IsNewline(first.value) && !IsUnicodeLetter(first.value) &&
+      !IsUnicodeNumber(first.value)) {
+    const std::size_t after_lead = offset + first.length;
+    if (const std::size_t end = InklingLowerWordEnd(text, after_lead);
+        end != 0) {
+      return end;
+    }
+    if (const std::size_t end = InklingUpperWordEnd(text, after_lead);
+        end != 0) {
+      return end;
+    }
+  }
+
+  if (const std::size_t end = InklingLowerWordEnd(text, offset); end != 0) {
+    return end;
+  }
+  if (const std::size_t end = InklingUpperWordEnd(text, offset); end != 0) {
+    return end;
+  }
+
+  //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+  std::size_t punctuation_start = offset;
+  if (first.value == ' ' && offset + first.length < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
+    if (!IsUnicodeWhitespace(next.value) && !IsUnicodeLetter(next.value) &&
+        !IsUnicodeNumber(next.value)) {
+      punctuation_start += first.length;
+    }
+  }
+  const Utf8CodePoint punctuation = DecodeUtf8(text, punctuation_start);
+  if (!IsUnicodeWhitespace(punctuation.value) &&
+      !IsUnicodeLetter(punctuation.value) &&
+      !IsUnicodeNumber(punctuation.value)) {
+    std::size_t end = punctuation_start;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (IsUnicodeWhitespace(next.value) || IsUnicodeLetter(next.value) ||
+          IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsNewline(next.value) && next.value != '/') {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
+  std::size_t end = offset;
+  std::size_t last_start = offset;
+  std::size_t last_newline_end = offset;
+  while (end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, end);
+    if (!IsUnicodeWhitespace(next.value)) {
+      break;
+    }
+    last_start = end;
+    end += next.length;
+    if (IsNewline(next.value)) {
+      last_newline_end = end;
+    }
+  }
+  if (last_newline_end != offset) {
+    return last_newline_end;
+  }
+  if (end == offset) {
+    return offset + first.length;
+  }
+  return end < text.size() && last_start > offset ? last_start : end;
+}
+
 }  // namespace
 
 std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
@@ -379,6 +570,9 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       pre == std::optional<std::string_view>{"qwen4"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
     tokenizer->ignore_merges_ = pre == std::optional<std::string_view>{"qwen4"};
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"inkling2"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kInkling2;
   }
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
@@ -627,14 +821,16 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
-  if (pre_tokenizer_ != PreTokenizer::kQwen35) {
+  if (pre_tokenizer_ == PreTokenizer::kNone) {
     return BpeMergeChunk(text);
   }
 
   // Qwen's tokenizer.json normalizes each non-special span before applying
   // its Unicode split regex. ASCII needs neither conversion nor allocation.
+  // inkling2 (o200k) has no normalizer.
   std::string normalized;
-  if (std::ranges::any_of(text,
+  if (pre_tokenizer_ == PreTokenizer::kQwen35 &&
+      std::ranges::any_of(text,
                           [](unsigned char byte) { return byte >= 0x80; })) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* nfc = icu::Normalizer2::getNFCInstance(status);
@@ -650,7 +846,9 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   std::vector<TokenId> tokens;
   std::size_t offset = 0;
   while (offset < text.size()) {
-    const std::size_t end = Qwen35PieceEnd(text, offset);
+    const std::size_t end = pre_tokenizer_ == PreTokenizer::kQwen35
+                                ? Qwen35PieceEnd(text, offset)
+                                : Inkling2PieceEnd(text, offset);
     const std::string_view piece = text.substr(offset, end - offset);
     if (ignore_merges_) {
       std::string encoded;

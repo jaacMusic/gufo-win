@@ -252,11 +252,23 @@ contract + qwen38_flash_next/vision/ plumbing to lean on.
    now.)
 
 ### Stage 1 — text-only forward pass (correctness, W4A16)
-- Tokenizer: inkling2/o200k pretokenizer (port `pretok_split_o200k` logic) + byte-level BPE.
-- Chat: Harmony/ATEM (hand-coded) or the GGUF jinja — decide, then wire.
+- Tokenizer: **DONE** — inkling2/o200k split ported into `src/models/qwen/tokenizer.cpp`
+  (`PreTokenizer::kInkling2` + `Inkling2PieceEnd`: number up-to-3, lower/upper word with optional
+  lead, punct, whitespace branches; no NFC). Verified **27/27** exact token IDs vs llama.cpp b13525
+  `/tokenize` on ASCII, contractions, numbers, punctuation, newlines, accents, CJK, Cyrillic, emoji
+  and unicode whitespace. `gufo-muse --tokenize[-file]` is the test driver (argv mangles non-ASCII,
+  hence the file variant).
+- Chat: Harmony/ATEM (hand-coded). The GGUF's `tokenizer.chat_template` is captured above: roles
+  `<|start|>user<|message|>…<|eot|>` / `assistant to=self` / `to=user|commentary|`, reasoning
+  strength 8/32/256/512 for low/medium/high/xhigh (default xhigh, any other value is rejected),
+  `<atem:function_calls>` tools, `<|…` escaped to `< |`.
 - Dense trunk (W4A16 via gufo-win's existing Q4_K path): embed → weightless embd_norm → 52 layers
   (gated attention + QK-norm, SWA-2048 RoPE-500k local / global NoPE, SwiGLU FFN) → output norm →
   head → **softcap+scale** (add to `src/core/sampling` — does not exist yet).
+- **Weights live in VRAM (hard constraint):** every tensor is uploaded to HIP device memory
+  (`hipMalloc` + `hipMemcpy`/`hipMemcpy2D` from the mmap, as qwen38_flash_next's `device_model.cpp`
+  already does); host staging is freed after upload — no host-RAM-resident weight copies for compute.
+  Trunk is 14.61 GB on disk, well inside the ~96 GB GPU carve.
 - Attention: SWA F16 ring + global F16 first (paged Q4_1 comes at Stage 2); per-layer RoPE theta.
 - **Validate against llama.cpp b13525** (the on-box oracle): greedy completion parity on the same
   prompt/sampling, then the smoke tests already run there.
