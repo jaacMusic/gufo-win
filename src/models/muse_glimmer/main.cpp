@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
   std::cout << "model:       " << descriptor.model_id << "\n"
             << "state_abi:   " << descriptor.state_abi << "\n"
             << "max_context: " << descriptor.max_context << "\n"
-            << "stage:       0 (geometry bound; generation arrives in "
-               "Stage 1)\n";
+            << "stage:       1 (text-only runtime; DFlash-2 and vision "
+               "follow)\n";
   return 0;
 }

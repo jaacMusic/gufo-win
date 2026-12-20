@@ -4,15 +4,16 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/core/gguf_reader.hpp"
 
-/// Muse-Glimmer-1.5-30B (GGUF arch muse-glimmer): Stage-0 geometry bind.
-/// The trunk is a dense transformer with gated attention and a
+/// Muse-Glimmer-1.5-30B (GGUF arch muse-glimmer): geometry bind (Stage 0)
+/// plus the vocabulary and the per-layer SWA pattern the Stage-1 runtime
+/// needs. The trunk is a dense transformer with gated attention and a
 /// [T,T,T,F]x13 layer pattern — 39 SWA-2048 layers (RoPE theta 500k) plus
 /// 13 global NoPE layers — logit soft-capping and an inkling2 tokenizer.
-/// The inference engine lands in Stage 1; see
-/// docs/models/muse-glimmer/PORT-PLAN.md.
+/// See docs/models/muse-glimmer/PORT-PLAN.md.
 namespace gufo::models::muse_glimmer {
 
 /// Trunk geometry, read from the GGUF `muse-glimmer.*` metadata keys.
@@ -32,6 +33,11 @@ struct Config {
   float logit_scale{0.0f};
   /// Tokenizer pre-tokenizer; this port supports "inkling2" only.
   std::string pre_tokenizer;
+  /// Vocabulary size, from `token_embd.weight` (no metadata key carries it).
+  std::uint32_t vocab{0};
+  /// Per layer: 1 = sliding-window layer (RoPE + ring KV), 0 = global
+  /// NoPE layer (full KV). From `muse-glimmer.attention.sliding_window_pattern`.
+  std::vector<std::uint8_t> swa;
 };
 
 /// Reads and validates the trunk geometry from an open GGUF. Returns false

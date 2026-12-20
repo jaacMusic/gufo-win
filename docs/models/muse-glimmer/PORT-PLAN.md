@@ -1,8 +1,9 @@
 # Muse-Glimmer-1.5-30B → gufo-win: staged port plan
 
-Status: STAGE 0 DONE - scaffold compiles; gufo-muse loads + validates the trunk GGUF (positive +
-negative tests green 2026-12-19). Stage 1 in progress: inkling2 tokenizer DONE (27/27); VRAM weight
-binding + dense forward pass NOT written yet. See section 9 (checkpoint) for exact resume point.
+Status: STAGE 0 DONE - scaffold compiles; gufo-muse loads + validates the trunk GGUF. Stage 1 DONE
+2026-12-19: inkling2 tokenizer, Harmony renderer, VRAM Q4_K runtime, dense forward pass, OpenAI chat
+channel splitting and raw/chat parity wired; text-only (tools/vision/DFlash-2 later stages). See
+section 9 for measurements and remaining limits.
 Last updated 2026-12-19.
 Synthesized from three read-only explorer reports (gufo-win model-add architecture,
 libosmos muse-glimmer model/data-path, libosmos perf kernels + memory) + live GGUF
@@ -345,107 +346,55 @@ llama.cpp `kind:"muse"` console wiring is DEFERRED/superseded.)
 8. **Bit-exactness is optional**: if gufo-win doesn't need 0-ULP, several constraints relax — but keep
    the FMA ordering + xsum if you do.
 
-## 9. Session checkpoint (2026-12-19, resume here)
+## 9. Session checkpoint (2026-12-19, Stage 1 complete)
 
-### Committed on `main`
-- `9b8a096e9` Stage 0: `GUFO_WITH_MUSE` CMake option, `src/models/muse_glimmer/` scaffold
-  (`engine.{hpp,cpp}`, `text_runner.{hpp,cpp}`, `main.cpp`, `CMakeLists.txt`), `inference_backend.cpp`
-  dispatch arm, `gufo-muse` driver. `gufo.exe` relinked and proven to load the trunk GGUF
-  (`/health` 200, `/v1/models` OK; `/v1/chat/completions` 404 because generation is not wired).
-- `5ad36a12a` inkling2 tokenizer in `src/models/qwen/tokenizer.{hpp,cpp}` (`PreTokenizer::kInkling2`,
-  `Inkling2PieceEnd`, no NFC) + `gufo-muse --tokenize[-file]`; 27/27 exact IDs vs llama.cpp b13525.
+### Committed on main
+- `9b8a096e9` Stage 0: `GUFO_WITH_MUSE` CMake option, `src/models/muse_glimmer/` scaffold,
+  `inference_backend.cpp` dispatch arm, `gufo-muse` driver.
+- `5ad36a12a` inkling2 tokenizer in `src/models/qwen/tokenizer.{hpp,cpp}`
+  (`PreTokenizer::kInkling2`, `Inkling2PieceEnd`, no NFC) + `gufo-muse --tokenize[-file]`;
+  27/27 exact token IDs vs llama.cpp b13525.
+- `8286b4528` docs Stage 1 checkpoint.
 
-### Current scaffold facts (what Stage 1 extends)
-- `engine.hpp`: `Config { layers, hidden, ffn, heads, kv_heads, head_dim, context, rope_freq_base,
-  sliding_window, norm_epsilon, logit_softcapping, logit_scale, pre_tokenizer }` + `LoadGeometry`.
-  No per-layer SWA pattern yet and no vocab field yet.
-- `text_runner.hpp`: `ServeConfig { Drafting{kOff,kDFlash}; max_context; dflash_model_path;
-  max_draft_tokens }`, `IsMuseArchitecture` (`arch == "muse-glimmer"`), `CreateTextRunner`.
-- `text_runner.cpp`: `Model { config, geometry, limit, model_id }`; `State { model, vector<int32> kv,
-  uint32 position_ }`; `Runner` implements Descriptor / ResourceClaim / SupportedPlans / CreateState /
-  CheckpointPosition; `Tokenize`, `Decode`, `RenderAndTokenize`, `Prefill`, `SelectNext`, `Advance`
-  call `NotImplemented(...)`. `CreateTextRunner` opens GGUF, `LoadGeometry`, rejects kDFlash without
-  `--draft-model`, sets `limit=context` and `model_id`, and does NOT create a tokenizer yet.
-- `CMakeLists.txt`: `gufo_muse_glimmer` STATIC (`engine.cpp text_runner.cpp`), links PUBLIC
-  `gufo_core hip::host roc::hipblas`; `gufo-muse` exe compiles `main.cpp` + the three
-  `src/cli/serve/*.cpp` it needs. New `.hip` files follow the `qwen36_a3b` pattern: add to target,
-  `set_source_files_properties(<files> PROPERTIES LANGUAGE HIP)`, target option
-  `$<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>`.
+### Stage 1 implemented in this change
+- `engine.{hpp,cpp}`: `LoadGeometry` binds the `muse-glimmer.*` GGUF keys (including sliding-window
+  pattern validation, vocab, eps/softcap/scale/rope), rejecting malformed geometry.
+- `runtime.{hpp,cpp}` + `kernels.hip`/`kernels.hpp`: weights uploaded to VRAM once (quantized Q4_K
+  projections + F16 embedding; host staging freed), Q4_K GEMV (decode) / WMMA Q8_1 GEMM (prefill),
+  per-head QK RMSNorm, SWA-2048 RoPE-500k on 3/4 layers and global NoPE on every 4th, GQA 32Q/2KV,
+  per-element sigmoid gate, post-attention/post-FFN RMSNorm eps 1e-8, SwiGLU FFN, output norm + head
+  with softcap 20 and scale 0.1961161345243454.
+- `harmony.{hpp,cpp}`: hand-coded Harmony/ATEM chat renderer matching the GGUF jinja template —
+  identity, knowledge cutoff, local `Current date`, system instructions, trimmed tool defs,
+  reasoning-strength line (low/medium/high/xhigh = 8/32/256/512), trimmed recipients incl. `user`,
+  escaping, per-role framing, assistant `to=self` reasoning / `to=user` final framing.
+- `text_runner.cpp`: tokenizer + runner wiring, stop on `<|eot|>`/eos, DFlash-2 rejected with a
+  Stage-2 error; Harmony channel state machine detects chat prompts ending `<|start|>assistant`,
+  strips channel headers, and synthesizes literal `think` opening/closing markers (ASCII angle
+  brackets) around `to=self` reasoning so OpenAI chat parsing/SSE split `reasoning_content` from
+  `content`; raw completion prompts bypass the state machine.
+- `CMakeLists.txt`, `engine.cpp`, `engine.hpp`, `main.cpp` wiring for `gufo` and `gufo-muse`.
 
-### Stage-1 decisions already made (not yet coded)
-- **Runtime shape**: new `src/models/muse_glimmer/runtime.{hpp,cpp}` (or extend `engine.*`) holding the
-  VRAM weights + forward/prefill/decode; new `harmony.{hpp,cpp}` (or in `text_runner.cpp`) for the
-  chat renderer; `text_runner.cpp` wires `Runner` + `QwenTokenizer`.
-- **Weights in VRAM** (user: "it needs to load in VRAM not RAM"): host-dequantize each Q4_K tensor
-  (144 B / 256 elems; `quant::DequantizeQ4_K(row_ptr, float_buf, cols)`, cols multiple of 256), own
-  float->F16 helper (`Fp16ToFloat(uint16_t)` exists in `src/core/quant/ggml_dequant.hpp`, no inverse),
-  `hipMalloc` + `hipMemcpy` to device, free host staging; F32 norms uploaded raw; keep the GGUF reader
-  alive until uploads finish, then release it (mmap). Estimated F16 total ~55 GB (fits ~113 GB carve);
-  largest staging tensor ~531 MB F32. No persistent host copy.
-- **GEMM convention** (from `qwen36_a3b/prefill.cpp`): weight row-major `[out][in]`, call
-  `hipblasGemmEx(handle, HIPBLAS_OP_T, HIPBLAS_OP_N, m=out, n=tokens, k=in, &one, w, HIP_R_16F, in,
-  x, HIP_R_16F, in, &zero, out, HIP_R_32F, out, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT)`; `beta=0`
-  first, `beta=1` to accumulate; `hipblasSetStream(h, stream)`. Error helpers: `Ok(hipError_t,...)`,
-  `Blas(hipblasStatus_t,...)`.
-- **Forward (verified against libosmos `hip_mg_layer.c`/`hip_mg_step.c`)**:
-  1. `h = embed[token]`; weightless RMSNorm `h *= rsqrt(mean(h^2)+1e-5)`.
-  2. `xn = RMSNorm(h, attn_norm, 1e-5)`; `q = xn@attn_q^T` (4096), `k = xn@attn_k^T` (256),
-     `v = xn@attn_v^T` (256, no norm/rope), `gate = xn@attn_gate^T` (4096).
-  3. per-head (128) QK-RMSNorm: `hd *= rsqrt(mean(hd^2)+1e-5) * attn_{q,k}_norm`.
-  4. SWA layers: RoPE adjacent pairs (2d, 2d+1), `invfreq[d] = 1/500000^(2d/128)`; global layers: NoPE.
-  5. KV: SWA = ring window 2048 (39 layers), global = full 0..pos (13 layers), F16 fine.
-  6. GQA 32 Q heads / 2 KV heads (16 Q per KV), scale `1/sqrt(128)`, softmax, per-element gate
-     `out[h*128+d] *= sigmoid(gate[h*128+d])`; `y = att@attn_output^T` (4096 -> 6656).
-  7. Post-attn norm eps **1e-8** (`MG_POST_NORM_EPS`) on `y` with `post_attention_norm`; `h += yp`.
-  8. `xn = RMSNorm(h, ffn_norm, 1e-5)`; `ga = xn@ffn_gate^T`, `up = xn@ffn_up^T` (19968 each);
-     `act = silu(ga)*up`; `y = act@ffn_down^T` (19968 -> 6656).
-  9. Post-FFN norm eps 1e-8 with `post_ffw_norm`; `h += yp`; next pre-norm weight is the next layer's
-     `attn_norm`, after layer 52 `output_norm`.
-  10. `logits = xn@output.weight^T` (6656 -> 202048);
-      `logits = 20 * tanh((logits * 0.1961161345243454) / 20)`.
-- **Layer pattern**: GGUF `muse-glimmer.sliding_window_pattern` is a bool array `[T,T,T,F]x13`
-  (52 entries). `GgufMetadataValue` handles bool vectors? — `GgufReader` currently does NOT expose a
-  bool-vector alternative (see Stage 0 note); either extend the reader or fall back to
-  `(layer % 4) != 3` after validating the key's presence/type.
-- **Chat template**: Harmony/ATEM hand-coded from libosmos `chat_muse.c` + `chat_muse_tools.c`
-  (strings already captured in sections above / in git history of this doc). BOS `<|begin_of_text|>`
-  (200000), tokens `<|start|>` 200022, `<|message|>` 200023, `<|eot|>` 200008, `<|eom|>` 200007,
-  eos `<|end_of_text|>` 200001. Stop generation on `<|eot|>`/`<|eom|>` (verify via
-  `FindSpecialToken`; `IsStopToken` only covers eos/endoftext). Last prompt ends `<|start|>assistant`.
-  Reasoning effort map: low=8, medium=32, high=256, xhigh=512 (default xhigh; `<|start|>` header text
-  `Reasoning strength: N.`).
-- **Runner wiring to do**: `CreateTextRunner` builds `QwenTokenizer::CreateFromGguf` (check
-  `TokenizerOptions.add_bos` default false vs GGUF `add_bos_token=True` against the oracle);
-  `Tokenize = Encode(text)`; `Decode = Decode(span)`; `RenderAndTokenize = Harmony + Encode`;
-  `Prefill` validates `offset == position`, `offset < prompt.size()`, `prompt.size() <= limit`, runs a
-  chunk (`min(max_input_tokens, remaining, kPrefillStep)` e.g. 256–512 tokens), returns
-  `{.consumed_tokens = n, .decode_ready = offset + n == prompt.size()}`; `SelectNext` checks
-  `position >= limit` -> `{.stop=true, .piece={}}` (no `.token`), samples via
-  `SamplerState::Sample(std::span<const float>)`, stop token -> `{.stop=true, .token=0, .piece={}}`,
-  else `{.stop=false, .token=id, .piece=tokenizer->DecodeTokenCopy(id)}`; `Advance` runs one forward
-  and advances position; `PreviewFirstToken = SelectNext`; failures call `Invalidate()` then throw
-  (`runtime_error("Muse-Glimmer prefill: " + error)` / `Check`-style). Keep `prefix_reuse=false` and
-  snapshots/fork off for Stage 1.
+### Verification
+- Build: `cmake --build build\release --target gufo gufo-muse` clean.
+- Raw `/v1/completions` parity vs llama.cpp b13525 oracle: same 24 greedy tokens
+  (` Paris. The capital of Italy is Rome...`), prompt_tokens 5 vs oracle 6 (BOS accounting difference).
+- Chat `/v1/chat/completions` q4 request (system/user/assistant/user, temp 0): prompt_tokens **197**
+  matches oracle **197**; 256-token run matches oracle finish `length` and all-reasoning shape.
+  Reasoning agrees initially then first differs at char 234 (`Now what` vs oracle `Now What`) —
+  ordinary fp accumulation / logit tie drift, not a prompt error.
+- SSE streaming (`stream:true`, max_tokens 768, temp 0): ~31 s, 310 `reasoning_content` deltas
+  (1258 chars), then one `content` delta `391`, `finish_reason=stop`, no leaked markers or `<|` tokens.
+- Live perf on the gfx1151 box (model load ~23 s, 17,696 MiB VRAM): 197-token prefill in 703 ms
+  (~280 tok/s); 256-token decode in 24.0 s (~10.7 tok/s, 93.6 ms/token). Raw completion path earlier
+  measured ~34-40 tok/s prefill including short-prompt overhead; decode matches the live figure.
 
-### Next concrete actions
-1. Add `sliding_window_pattern` to `Config`/`LoadGeometry` (and `vocab` from
-   `muse-glimmer.vocab_size` or tokenizer).
-2. Write `runtime.hpp/cpp` + `kernels.hip` (weight upload/binding, RMSNorm, RoPE SWA, QK-norm, gated
-   GQA attention over SWA ring/global KV, SwiGLU, softcap logits; prefill chunk + single-token decode).
-3. Write `harmony.hpp/cpp` (system header, escaped instructions with `Reasoning effort` ->
-   `Reasoning strength` in 4 casings, tool defs JSON, recipients list, message roles, `to=self`
-   thought split via `<|eom|>`, `<atem:function_calls>`, escaping `<|` -> `< |`, `<image>`/`<video>`
-   -> `< image>`/`< video>`).
-4. Wire `Runner` in `text_runner.cpp`; build `gufo` and `gufo-muse` targets in
-   `build/release` (Ninja; clang++ at `C:/TheRock/build/lib/llvm/bin/clang++.exe`; PATH may need
-   `C:\TheRock\build\bin`).
-5. Smoke `gufo-muse`, then launch `gufo.exe serve --host 127.0.0.1 --port 8898 llm --model <trunk>`
-   and compare a greedy completion against the oracle
-   (`engine-muse\llama-server.exe -m <trunk> --port <alt> -c 4096 --no-warmup`); stop both after.
-6. Update this plan + run `python tools/ci/check-local-paths.py --staged`; commit only
-   `src/models/muse_glimmer/`, `src/models/qwen/tokenizer.*`, `src/cli/serve/inference_backend.cpp`,
-   `CMakeLists.txt`, `docs/models/muse-glimmer/PORT-PLAN.md` (never the user's unrelated files listed
-   in git status).
+### Known limits / next
+- Text-only; no vision/mmproj, DFlash-2 speculative drafting, or validated tool-call/ATEM execution
+  yet (Stage 2/3 items). Streaming responses follow the existing server shape (no usage object).
+- No bit-exactness guarantee against llama.cpp; q4 image outputs agree on raw completions but can
+  diverge on longer reasoning at temperature 0.
+- Next: Stage 2 perf items (paged Q4_1 KV, OsmosLedger, DFlash-2), then Stage 3 vision.
 
 ### Environment notes
 - Trunk: `%USERPROFILE%\models\muse-glimmer-1.5-30b\Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (14.61 GB);

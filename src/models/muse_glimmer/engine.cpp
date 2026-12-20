@@ -1,8 +1,10 @@
-// Muse-Glimmer-1.5-30B Stage-0 geometry bind (see engine.hpp).
+// Muse-Glimmer-1.5-30B geometry bind (see engine.hpp).
 #include "src/models/muse_glimmer/engine.hpp"
 
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 namespace gufo::models::muse_glimmer {
 namespace {
@@ -77,9 +79,36 @@ bool LoadGeometry(const core::GgufReader& reader, Config* config,
   config->pre_tokenizer =
       std::string(reader.GetMetadataString("tokenizer.ggml.pre").value_or(""));
 
+  // Vocabulary: no metadata key carries it; the embedding tensor does.
+  // GGUF 2-D dims are [contiguous, slow]: token_embd.weight is
+  // [hidden, vocab] with each vocabulary row contiguous.
+  const auto* embd = reader.FindTensor("token_embd.weight");
+  if (embd == nullptr || embd->dimensions.size() != 2)
+    return fail("missing token_embd.weight [hidden, vocab]");
+  config->vocab = static_cast<std::uint32_t>(embd->dimensions[1]);
+  const auto* head = reader.FindTensor("output.weight");
+  if (head == nullptr || head->dimensions.size() != 2 ||
+      head->dimensions[0] != embd->dimensions[0] ||
+      head->dimensions[1] != embd->dimensions[1])
+    return fail("output.weight is missing or does not match token_embd.weight");
+
+  // Layer pattern: a bool array ([T,T,T,F] x 13 on this model). The reader
+  // parses bool arrays into vector<uint64_t> of 0/1.
+  const auto* pattern =
+      reader.FindMetadata("muse-glimmer.attention.sliding_window_pattern");
+  if (pattern == nullptr || pattern->type != core::GgufValueType::kArray)
+    return fail("missing muse-glimmer.attention.sliding_window_pattern");
+  const auto* values =
+      std::get_if<std::vector<std::uint64_t>>(&pattern->value);
+  if (values == nullptr || values->size() != config->layers)
+    return fail("sliding_window_pattern length does not match block_count");
+  config->swa.assign(values->begin(), values->end());
+
   if (config->layers == 0 || config->hidden == 0 || config->heads == 0 ||
       config->kv_heads == 0 || config->head_dim == 0)
     return fail("muse-glimmer geometry has an empty dimension");
+  if (config->vocab == 0)
+    return fail("token_embd.weight has an empty vocabulary");
   if (config->heads % config->kv_heads != 0)
     return fail("head_count must be divisible by head_count_kv");
   if (value_length != config->head_dim)

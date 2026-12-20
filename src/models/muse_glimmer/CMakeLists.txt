@@ -1,16 +1,23 @@
-# Muse-Glimmer-1.5-30B (GGUF arch muse-glimmer): Stage-0 runtime scaffold —
-# GGUF geometry bind + TextModelRunner contract only; the inference engine,
-# inkling2 tokenizer and DFlash-2 drafter land in later stages (see
-# docs/models/muse-glimmer/PORT-PLAN.md). gufo-muse is the load/geometry
-# diagnostics driver (mirrors gufo-a3b).
+# Muse-Glimmer-1.5-30B (GGUF arch muse-glimmer): Stage-1 runtime — GGUF
+# geometry bind, VRAM weight binding, the 52-layer forward, the inkling2
+# tokenizer wiring and the Harmony/ATEM chat renderer. gufo.exe links it when
+# GUFO_WITH_MUSE is on (root CMakeLists); gufo-muse is the load/geometry and
+# tokenizer diagnostics driver (mirrors gufo-a3b). DFlash-2 drafting and
+# vision land in later stages (docs/models/muse-glimmer/PORT-PLAN.md).
 if (NOT ENGINE_ENABLE_HIP)
   return()
 endif()
 
 add_library(gufo_muse_glimmer STATIC EXCLUDE_FROM_ALL
   engine.cpp
+  runtime.cpp
+  kernels.hip
+  harmony.cpp
   text_runner.cpp)
-target_compile_options(gufo_muse_glimmer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)
+set_source_files_properties(kernels.hip PROPERTIES LANGUAGE HIP)
+target_compile_options(gufo_muse_glimmer PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O2>
+  $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
 target_link_libraries(gufo_muse_glimmer PUBLIC
   gufo_core hip::host roc::hipblas)
 

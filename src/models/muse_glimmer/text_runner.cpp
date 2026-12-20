@@ -1,13 +1,16 @@
 // gufo serve's text runner for Muse-Glimmer-1.5-30B (see text_runner.hpp).
 //
-// Stage 0 is the scaffold: the GGUF geometry binds, the runner contract is
-// complete and one state is servable, but no forward pass exists yet — every
-// generation entry point throws a clear Stage-1 error. The inkling2
-// tokenizer, the gated SWA/global attention trunk, logit soft-capping and
-// the DFlash-2 drafter follow (docs/models/muse-glimmer/PORT-PLAN.md).
+// Stage 1: the inkling2 tokenizer, the Harmony/ATEM chat renderer and the
+// VRAM-resident trunk runtime are wired into the TextModelRunner contract.
+// One session, chunked prefill (kPrefillChunk tokens per call), single-token
+// decode; structural special tokens (<|eom|> and friends) are consumed
+// without leaking their markup into the streamed text, <|eot|>/eos stop.
+// DFlash-2 drafting and vision arrive in later stages
+// (docs/models/muse-glimmer/PORT-PLAN.md).
 #include "src/models/muse_glimmer/text_runner.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,24 +20,55 @@
 #include <vector>
 
 #include "src/models/muse_glimmer/engine.hpp"
+#include "src/models/muse_glimmer/harmony.hpp"
+#include "src/models/muse_glimmer/runtime.hpp"
+#include "src/models/qwen/tokenizer.hpp"
 
 namespace gufo::models::muse_glimmer {
 namespace {
 
 using server::TextRunnerToken;
 
+std::string ToLower(std::string s) {
+  for (char& c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
 constexpr std::uint32_t kDefaultContext = 131072;
 constexpr std::string_view kStateAbi = "muse-glimmer-gfx1151-state-v1";
 
-[[noreturn]] void NotImplemented(const char* what) {
-  throw std::logic_error(std::string("Muse-Glimmer ") + what +
-                         " is not implemented yet (Stage 1; see "
-                         "docs/models/muse-glimmer/PORT-PLAN.md)");
+/// The template's four reasoning levels; xhigh is the default and there is
+/// no "off" — a disabled request falls back to the floor (low).
+int StrengthFor(const server::ChatRequest& request) {
+  if (request.reasoning.enabled.has_value() && !*request.reasoning.enabled)
+    return 8;
+  switch (request.reasoning.effort.value_or(ReasoningEffort::kXHigh)) {
+    case ReasoningEffort::kMinimal:
+    case ReasoningEffort::kLow:
+      return 8;
+    case ReasoningEffort::kMedium:
+      return 32;
+    case ReasoningEffort::kHigh:
+      return 256;
+    case ReasoningEffort::kXHigh:
+    case ReasoningEffort::kMax:
+      return 512;
+  }
+  return 512;
 }
 
 struct Model {
   ServeConfig config;
   Config geometry;
+  std::unique_ptr<Runtime> runtime;
+  std::unique_ptr<tokenization::QwenTokenizer> tokenizer;
+  /// <|eot|> ends the assistant turn; the GGUF carries its id explicitly.
+  tokenization::TokenId eot{tokenization::kInvalidTokenId};
+  tokenization::TokenId start{tokenization::kInvalidTokenId};
+  tokenization::TokenId message{tokenization::kInvalidTokenId};
+  tokenization::TokenId eom{tokenization::kInvalidTokenId};
+  tokenization::TokenId assistant{tokenization::kInvalidTokenId};
   std::uint32_t limit{0};  // usable context
   std::string model_id;
 };
@@ -43,17 +77,26 @@ class State final : public server::TextRunnerState {
  public:
   explicit State(std::shared_ptr<Model> model) : model(std::move(model)) {}
 
+  enum class Channel { kHeader, kReasoning, kContent };
+
   void Invalidate() noexcept override {
     position_ = 0;
-    kv.clear();
+    chat_ = false;
+    channel_ = Channel::kContent;
+    header_.clear();
+    model->runtime->Reset();
   }
 
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
 
+  void AddPosition(std::uint32_t tokens) noexcept { position_ += tokens; }
+
+  bool chat_{false};
+  Channel channel_{Channel::kContent};
+  std::string header_;
+
  private:
   std::shared_ptr<Model> model;
-  /// Token ids behind the (Stage 1) KV rows; Stage 0 never fills them.
-  std::vector<std::int32_t> kv;
   std::uint32_t position_{0};
 };
 
@@ -82,12 +125,11 @@ class Runner final : public server::TextModelRunner {
         .max_context = m_->limit,
         .capabilities =
             server::TextRunnerCapabilities{
-                // Stage 0 computes nothing: every capability stays off.
-                .incremental_prefill = false,
+                .incremental_prefill = true,
                 .snapshot = false,
                 .fork = false,
                 .final_token_advance_required = true,
-                .incremental_text_is_exact = false,
+                .incremental_text_is_exact = true,
                 .multi_token_decode = false,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
@@ -97,13 +139,15 @@ class Runner final : public server::TextModelRunner {
     };
   }
 
-  [[nodiscard]] server::TextRunnerResourceClaim ResourceClaim() const override {
+  [[nodiscard]] server::TextRunnerResourceClaim ResourceClaim() const
+      override {
     return {
-        .resident_weights_bytes = std::nullopt,
-        .state_capacity_bytes = std::nullopt,
-        .per_request_state_bytes = std::nullopt,
-        .temporary_scratch_bytes = std::nullopt,
-        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
+        .resident_weights_bytes = m_->runtime->weights_bytes(),
+        .state_capacity_bytes = m_->runtime->kv_bytes(),
+        .per_request_state_bytes = 0,
+        .temporary_scratch_bytes = m_->runtime->scratch_bytes(),
+        .retained_snapshot_capacity_bytes =
+            server::HostSnapshotBudgetBytes(),
         .prompt_state_bytes_per_token = std::nullopt,
         .prompt_admission_budget_bytes = std::nullopt,
         .requires_device_runtime_lock = true,
@@ -118,20 +162,23 @@ class Runner final : public server::TextModelRunner {
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
-    (void)text;
-    NotImplemented("Tokenize (inkling2 tokenizer)");
+    return m_->tokenizer->Encode(text);
   }
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const server::ChatRequest& request) const override {
-    (void)request;
-    NotImplemented("chat rendering (inkling2 + Harmony)");
+    std::string error;
+    auto prompt = RenderHarmony(request, StrengthFor(request), &error);
+    if (!prompt.has_value())
+      throw std::invalid_argument("Muse-Glimmer chat render: " +
+                                  (error.empty() ? std::string("rejected")
+                                                 : error));
+    return m_->tokenizer->Encode(*prompt);
   }
 
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override {
-    (void)tokens;
-    NotImplemented("Decode (inkling2 tokenizer)");
+    return m_->tokenizer->Decode(tokens);
   }
 
   [[nodiscard]] std::unique_ptr<server::TextRunnerState> CreateState()
@@ -145,26 +192,106 @@ class Runner final : public server::TextModelRunner {
   [[nodiscard]] server::TextPrefillStep Prefill(
       server::TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
-    (void)state;
-    (void)prompt;
-    (void)offset;
-    (void)max_input_tokens;
-    NotImplemented("Prefill (forward pass)");
+    auto& s = Require(state);
+    if (offset != s.position())
+      throw std::logic_error("Muse-Glimmer prefill offset does not match its state");
+    if (offset >= prompt.size())
+      throw std::logic_error("Muse-Glimmer prefill has no remaining input");
+    if (prompt.size() > m_->limit)
+      throw std::invalid_argument("prompt exceeds the context");
+    if (offset == 0) {
+      // Chat prompts end with <|start|>assistant; raw completions do not.
+      s.chat_ = prompt.size() >= 2 &&
+                prompt[prompt.size() - 2] == m_->start &&
+                prompt[prompt.size() - 1] == m_->assistant;
+      s.channel_ = s.chat_ ? State::Channel::kHeader
+                           : State::Channel::kContent;
+      s.header_.clear();
+    }
+    const std::size_t n = std::min<std::size_t>(
+        {max_input_tokens, prompt.size() - offset, kPrefillChunk});
+    std::vector<std::int32_t> chunk(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (prompt[offset + i] >= m_->runtime->Vocab())
+        throw std::invalid_argument("prompt token id is outside the vocabulary");
+      chunk[i] = static_cast<std::int32_t>(prompt[offset + i]);
+    }
+    std::string error;
+    if (!m_->runtime->Forward(chunk.data(), n, s.position(), &error)) {
+      s.Invalidate();
+      throw std::runtime_error("Muse-Glimmer prefill: " + error);
+    }
+    s.AddPosition(static_cast<std::uint32_t>(n));
+    return {.consumed_tokens = n, .decode_ready = offset + n == prompt.size()};
   }
 
   [[nodiscard]] server::TextDecodeSelection SelectNext(
-      server::TextRunnerState& state, sampling::SamplerState& sampler)
-      const override {
-    (void)state;
-    (void)sampler;
-    NotImplemented("SelectNext (forward pass)");
+      server::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override {
+    auto& s = Require(state);
+    if (s.position() >= m_->limit) return {.stop = true, .piece = {}};
+    const float* logits = m_->runtime->Logits();
+    const auto vocab = m_->runtime->Vocab();
+    const auto token = sampler.Sample(std::span<const float>(logits, vocab));
+    if (IsStop(token)) return {.stop = true, .token = 0, .piece = {}};
+    const auto t = static_cast<TextRunnerToken>(token);
+    if (m_->tokenizer->IsSpecialToken(token)) {
+      // Harmony channel markers become the reasoning brackets the server's
+      // ParseGeneration splits on; all other structural tokens are dropped.
+      std::string piece;
+      if (s.chat_) {
+        if (token == m_->start && s.channel_ == State::Channel::kReasoning)
+          piece = "</think>";
+        else if (token == m_->eom && s.channel_ == State::Channel::kReasoning)
+          piece = "</think>";
+        else if (token == m_->message && s.channel_ == State::Channel::kHeader &&
+                 ToLower(s.header_).find("to=self") != std::string::npos)
+          piece = "<think>";
+      }
+      return {.stop = false, .token = t, .piece = std::move(piece)};
+    }
+    if (s.chat_ && s.channel_ == State::Channel::kHeader)
+      // Recipient header (e.g. " to=self") is not user-visible text.
+      return {.stop = false, .token = t, .piece = {}};
+    return {.stop = false,
+            .token = t,
+            .piece = m_->tokenizer->DecodeTokenCopy(token)};
+  }
+
+  [[nodiscard]] std::optional<server::TextDecodeSelection> PreviewFirstToken(
+      server::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override {
+    return SelectNext(state, sampler);
   }
 
   void Advance(server::TextRunnerState& state, TextRunnerToken token)
       const override {
-    (void)state;
-    (void)token;
-    NotImplemented("Advance (forward pass)");
+    auto& s = Require(state);
+    if (token >= m_->runtime->Vocab())
+      throw std::invalid_argument("token id is outside the vocabulary");
+    const std::int32_t x = static_cast<std::int32_t>(token);
+    std::string error;
+    if (!m_->runtime->Forward(&x, 1, s.position(), &error)) {
+      s.Invalidate();
+      throw std::runtime_error("Muse-Glimmer decode: " + error);
+    }
+    s.AddPosition(1);
+    if (!s.chat_) return;
+    const auto id = static_cast<tokenization::TokenId>(token);
+    if (id == m_->start || id == m_->eom) {
+      s.channel_ = State::Channel::kHeader;
+      s.header_.clear();
+    } else if (id == m_->message) {
+      if (s.channel_ == State::Channel::kHeader) {
+        s.channel_ = ToLower(s.header_).find("to=self") != std::string::npos
+                         ? State::Channel::kReasoning
+                         : State::Channel::kContent;
+        s.header_.clear();
+      }
+    } else if (!m_->tokenizer->IsSpecialToken(id) &&
+               s.channel_ == State::Channel::kHeader) {
+      s.header_ += m_->tokenizer->DecodeTokenCopy(id);
+    }
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
@@ -173,6 +300,11 @@ class Runner final : public server::TextModelRunner {
   }
 
  private:
+  bool IsStop(tokenization::TokenId token) const {
+    return m_->tokenizer->IsStopToken(token) ||
+           (m_->eot != tokenization::kInvalidTokenId && token == m_->eot);
+  }
+
   std::shared_ptr<Model> m_;
   mutable std::atomic<std::uint32_t> states_{0};
 };
@@ -201,16 +333,47 @@ std::shared_ptr<server::TextModelRunner> CreateTextRunner(
   if (!LoadGeometry(*reader, &model->geometry, error))
     return nullptr;
 
-  if (config.drafting == ServeConfig::Drafting::kDFlash &&
-      config.dflash_model_path.empty()) {
+  if (config.drafting == ServeConfig::Drafting::kDFlash) {
     if (error != nullptr)
-      *error = "--speculative dflash2 needs --draft-model <path>";
+      *error = "--speculative dflash2 is not implemented yet (Stage 2; see "
+               "docs/models/muse-glimmer/PORT-PLAN.md)";
     return nullptr;
   }
+
+  model->tokenizer = tokenization::QwenTokenizer::CreateFromGguf(*reader,
+                                                                 error);
+  if (model->tokenizer == nullptr)
+    return nullptr;
+  if (model->tokenizer->GetVocabSize() != model->geometry.vocab) {
+    if (error != nullptr)
+      *error = "tokenizer vocabulary (" +
+               std::to_string(model->tokenizer->GetVocabSize()) +
+               ") does not match token_embd.weight (" +
+               std::to_string(model->geometry.vocab) + ")";
+    return nullptr;
+  }
+  model->eot = reader->GetMetadataUint32("tokenizer.ggml.eot_token_id")
+                   .value_or(tokenization::kInvalidTokenId);
+  const auto special = [&](std::string_view spelling) {
+    return model->tokenizer->FindSpecialToken(spelling)
+        .value_or(tokenization::kInvalidTokenId);
+  };
+  model->start = special("<|start|>");
+  model->message = special("<|message|>");
+  model->eom = special("<|eom|>");
+  const auto assistant = model->tokenizer->Encode("assistant");
+  model->assistant =
+      assistant.size() == 1 ? assistant.front() : tokenization::kInvalidTokenId;
+
+  model->runtime = std::make_unique<Runtime>();
+  if (!model->runtime->Init(*reader, model->geometry, context, error))
+    return nullptr;
 
   model->limit = context;
   model->model_id = reader->GetMetadataString("general.name")
                         .value_or("muse-glimmer-1.5-30b");
+  // The weights are bound; the mmap can go.
+  reader.reset();
   return std::make_shared<Runner>(std::move(model));
 }
 
