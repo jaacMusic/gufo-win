@@ -489,11 +489,11 @@ void KAttn(const float* q, const void* k_base, const void* v_base,
            std::uint32_t heads, std::uint32_t kv_heads,
            std::uint32_t head_dim, float scale, void* scratch,
            std::uint64_t scratch_bytes, hipStream_t stream) {
-  // WMMA core for prefill-sized batches of the pinned geometry: tensor-core
+  // WMMA core for the pinned geometry at prefill and verify sizes: tensor-core
   // scores over the 16 query heads sharing a KV head, split-chunk softmax with
-  // a merge pass. The scalar kernels below stay for decode/verify (n < 32) and
-  // as the fallback if the core refuses the step.
-  if (n >= 32 && head_dim == 128 && heads == 32 && kv_heads == 2) {
+  // a merge pass. The scalar per-row kernel stays for single-token decode
+  // (n == 1) and as the fallback if the core refuses the step.
+  if (n >= 2 && head_dim == 128 && heads == 32 && kv_heads == 2) {
     if (scratch != nullptr &&
         KAttnWmma(q, static_cast<const float*>(k_base),
                   static_cast<const float*>(v_base), gate, att, swa, ring_rows,
