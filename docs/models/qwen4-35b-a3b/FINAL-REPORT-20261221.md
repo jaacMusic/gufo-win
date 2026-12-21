@@ -63,15 +63,16 @@ MTP tg128 **83.20 ± 1.51 → 94.81 ± 1.54 / 94.37 ± 1.17 (+13.7%)**, AR tg128
 
 **Workload coverage:** short (pp1 20.9 / pp128 1034 / pp512 2144 / pp1024
 2667 t/s), medium (pp2048), long (pp32768 = 2974 t/s), **very long
-(pp131072 = 2853.30 t/s = 95.9% of the pp2048 rate → TTFT@131K ≈ 45.9 s,
-tg16 61.00 — no decode degradation at depth; F6 probe)**, context depths
+(pp131072 = 2853.30 t/s = 92.8% of the pp2048 rate → TTFT@131K ≈ 45.9 s;
+pp262144 = 2724.51 t/s = 88.6% → TTFT@262K ≈ 96.2 s; tg16 61.00 / 60.68 —
+no decode degradation at depth; F6/F7 probes)**, context depths
 (d8192, d32768), generation lengths (16/128/512), serving concurrency C=1–8
 at sessions=1/2/4 (§A.1), and 4K-prompt prefill concurrency (E11: 4×4K
 prefills queue ~linearly, TTFT 1.4→5.4 s at -j4 C=4 — aggregate prefill ≈
 single-stream rate; no batch multiplication on Qwen4, unlike the flash-next
 1.98x precedent at 128K context). **Not measured** (remaining gaps, kept
-honest): 262K prefill, llama.cpp comparison, engine peak-VRAM high-water
-counter.
+honest): llama.cpp comparison, engine peak-VRAM high-water counter, serving
+C>8, real-document long context.
 
 ### A.1 Serving concurrency (E6, baseline deliverable)
 
@@ -245,9 +246,10 @@ prefill and decode phase** — which is why most experiments closed NO CHANGE.
    and pointers in the mission log; same neighborhood as the E9 test finding.
 4. **Session-test relaxation** — mask the draft-residual region (or compare
    same-shape snapshots) so the suite is a clean green gate (E9 recommendation).
-5. **Unmeasured workloads** — 131K/262K prefill (BENCHMARKS.md "Not measured"
-   list), llama.cpp head-to-head, engine peak-VRAM high-water instrumentation,
-   serving C>8.
+5. **Unmeasured workloads** — 131K/262K prefill were measured 2026-12-21
+   (F6b/F7: 2853.30 / 2724.51 t/s, no decode degradation at depth);
+   remaining: llama.cpp head-to-head, engine peak-VRAM high-water
+   instrumentation, serving C>8, real-document long context.
 6. **Expert-gather ceiling** — routed MoE prefill sits at ~95% of the measured
    gather probe; remaining prefill headroom lives in the HC combines (~92% of
    their probe) and the attention epilogue (item 1), not in MoE.
@@ -258,7 +260,11 @@ prefill and decode phase** — which is why most experiments closed NO CHANGE.
    not ported to Qwen4).
 8. **Concurrency economics** — sessions>1 buys TTFT parallelism only (aggregate
    flat, §A.1); the one real serving lever would be batched-decode efficiency
-   at large C (batched prefill already runs at ~half single-stream rate).
+   at large C (batched prefill already runs at ~half single-stream rate). E11
+   (4K-token prompts, C=4, -j4) confirmed prefill does not batch-multiply on
+   Qwen4 either: TTFT queues ~linearly across the four parallel prefills
+   (1.4→5.4 s) and aggregate prefill ≈ single-stream rate — unlike the
+   flash-next 128K-regime precedent (2 sessions → 1.98x on four 2K prefills).
 9. **NPU** — 2 slices default (measured best; NPU cannot beat the GPU on this
    shape); slice tuning is closed per prior work.
 

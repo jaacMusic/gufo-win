@@ -143,9 +143,9 @@ request was `Reply with exactly: OK` with `max_tokens=32`.
 
 ## Not measured
 
-- Prefill at 131K and 262K, the validated context limit.
+- ~~Prefill at 131K and 262K, the validated context limit~~ — measured 2026-12-21: pp131072 2853.30 t/s, pp262144 2724.51 t/s (mission log F6b/F7).
 - Decode at depth with MTP on a prompt that is not a repeated filler.
-- Batched/C>1 throughput.
+- ~~Batched/C>1 throughput~~ — measured 2026-12-21 via serve (mission log E6): aggregate flat ~100-113 t/s across sessions 1/2/4 × C=1-8; -j4 C=4 best 112.9; concurrency buys TTFT parallelism only (decode is bandwidth-bound).
 - Memory high-water mark during load and at depth.
 - llama.cpp baseline on the same GGUF.
 - Qwen3.8-Flash-Next on this binary for a direct regression comparison.
