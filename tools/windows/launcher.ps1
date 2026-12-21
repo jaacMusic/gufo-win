@@ -151,7 +151,7 @@ if ($Last) {
 Write-Host "Looking for models..." -ForegroundColor DarkGray
 $all = @(Find-GufoGgufs)
 $memory = Get-GufoMemory
-$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2 }
+$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2; "muse" = 3 }
 $targets = @($all | Where-Object { $_.Kind -eq "target" -and $_.MissingShards.Count -eq 0 } |
   Sort-Object @{ Expression = { $familyOrder[$_.Family] } }, Name, @{ Expression = "Bytes"; Descending = $true })
 if ($Model) {
@@ -176,6 +176,7 @@ function Get-Option($Target) {
   switch ($Target.Family) {
     "fn" { $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "MTP" } }
     "27b" { $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "DFlash2" } }
+    "muse" { $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "DFlash2" } }
     "a3b" {
       if ($Target.Arch -eq "qwen4exp") {
         # The in-file nextn block is not enough: serve requires --mtp-model.
@@ -218,7 +219,9 @@ if ($MtpModel) {
   if ($mtpFile.Length -eq 0) { Write-Host "draft head is empty: $MtpModel" -ForegroundColor Red; exit 1 }
   foreach ($o in $options) {
     $o.Draft = [pscustomobject]@{ Path = $mtpFile.FullName; FileName = $mtpFile.Name; Bytes = $mtpFile.Length }
-    $o.DraftKind = "MTP"
+    # Muse drafts are DFlash2 heads, not MTP - the family switch in New-Plan
+    # emits --dflash-model for them regardless of this kind.
+    $o.DraftKind = if ($o.Target.Family -eq "muse") { "DFlash2" } else { "MTP" }
   }
 }
 # The console can ask for the MTP layers inside the model GGUF instead of a
@@ -253,7 +256,7 @@ function Show-Models {
     Write-Host ("  {0}  {1,-26} {2,-12} {3,9}  {4,-14} {5}" -f ($i + 1), $o.Target.Name, $o.Target.Quant,
       (Format-GufoGiB ($o.Target.Bytes / 1GB)), ($tags -join " + "), $(if ($fit -eq "fits") { "" } else { $fit })) -ForegroundColor $color
   }
-  $missing = @("fn", "27b", "a3b") | Where-Object { $f = $_; -not ($targets | Where-Object { $_.Family -eq $f }) }
+  $missing = @("fn", "27b", "a3b", "muse") | Where-Object { $f = $_; -not ($targets | Where-Object { $_.Family -eq $f }) }
   if ($missing) {
     Write-Host ""
     Write-Host "  Not on this machine (pip install -U huggingface_hub, then):" -ForegroundColor DarkGray
@@ -265,10 +268,13 @@ function Show-Models {
 }
 
 # Feature switches, by family. Lookup, survival and the draft vocabulary ride on
-# speculative decoding; 27B has no survival or draft-vocab switch.
+# speculative decoding; 27B has no survival or draft-vocab switch, and Muse's
+# DFlash2 head carries neither (serve accepts --speculative dflash2 only).
 function Get-Features($o) {
   $saved = $settings.Features[$o.Key]
-  $f = [ordered]@{ Spec = [bool]$o.DraftKind; Lookup = [bool]$o.DraftKind; Survival = $o.Target.Family -ne "27b" -and [bool]$o.DraftKind
+  $f = [ordered]@{ Spec = [bool]$o.DraftKind
+    Lookup = [bool]$o.DraftKind -and $o.Target.Family -ne "muse"
+    Survival = $o.Target.Family -ne "27b" -and $o.Target.Family -ne "muse" -and [bool]$o.DraftKind
     Vocab = $false; Vision = [bool]$o.Vision; Think = $true; Context = $o.Context; Lan = $false }
   if ($saved) {
     foreach ($name in @($f.Keys)) { if ($null -ne $saved.$name) { $f[$name] = $saved.$name } }
@@ -288,9 +294,9 @@ function Show-Features($o, $f) {
   $spec = [bool]$o.DraftKind; $rides = $spec -and $f.Spec; $family = $o.Target.Family
   $rows = @(
     @("1", (& $box $f.Spec $spec), "Speculative decoding", $(if ($spec) { "$($o.DraftKind)$(if ($o.Draft) { ': ' + $o.Draft.FileName })" } else { "no draft found: $($o.Info.DraftDownload)" }), $spec),
-    @("2", (& $box $f.Lookup $rides), "Prompt lookup", "drafts copied from the context; big win on code edits", $rides),
-    @("3", (& $box $f.Survival ($rides -and $family -ne "27b")), "Survival stopping", "stop a draft chain once it is unlikely to be accepted", ($rides -and $family -ne "27b")),
-    @("4", (& $box $f.Vocab ($rides -and $family -ne "27b")), "Latin draft vocabulary", "RECOMMENDED for English: ~5% faster, output identical", ($rides -and $family -ne "27b")),
+    @("2", (& $box $f.Lookup ($rides -and $family -ne "muse")), "Prompt lookup", "drafts copied from the context; big win on code edits", ($rides -and $family -ne "muse")),
+    @("3", (& $box $f.Survival ($rides -and $family -notin @("27b", "muse"))), "Survival stopping", "stop a draft chain once it is unlikely to be accepted", ($rides -and $family -notin @("27b", "muse"))),
+    @("4", (& $box $f.Vocab ($rides -and $family -notin @("27b", "muse"))), "Latin draft vocabulary", "RECOMMENDED for English: ~5% faster, output identical", ($rides -and $family -notin @("27b", "muse"))),
     @("5", (& $box $f.Vision ([bool]$o.Vision)), "Images (vision)", $(if ($o.Vision) { $o.Vision.FileName } else { "no matching mmproj-BF16.gguf found" }), [bool]$o.Vision),
     @("6", (& $box $f.Think $true), "Thinking", "reasoning before the answer (clients can still turn it off per request)", $true),
     @("7", "   ", "Context", ("{0}K tokens per request  (press 7 to change)" -f ([int]$f.Context / 1024)), $true),
@@ -335,6 +341,11 @@ function New-Plan($o, $f) {
         # DFlash2 keeps its 3-draft cap; lookup copies run up to 7.
         if ($f.Lookup) { $llm += @("--draft-tokens", $(if ($dt) { $dt } else { "7" })); $vars["GUFO_QWEN27_LOOKUP"] = "3" } else { $llm += @("--draft-tokens", $(if ($dt) { $dt } else { "3" })) }
       }
+      "muse" {
+        # Muse-Glimmer serves DFlash2 only (serve rejects every other backend).
+        # 15 drafts measured best at 32K: docs\models\muse-glimmer\PERF-RESEARCH.md
+        $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path, "--draft-tokens", $(if ($dt) { $dt } else { "15" }))
+      }
       "a3b" {
         if ($o.DraftKind -eq "MTP") {
           $llm += @("--speculative", "mtp", "--draft-tokens", $(if ($dt) { $dt } else { "6" }))
@@ -345,7 +356,7 @@ function New-Plan($o, $f) {
       }
     }
     $labels += $o.DraftKind
-    if ($family -ne "27b") {
+    if ($family -notin @("27b", "muse")) {
       if ($f.Survival -and $exeHelp -match '--mtp-policy') { $llm += @("--mtp-policy", "survival"); $labels += "survival" }
       if ($f.Vocab -and $exeHelp -match '--mtp-draft-vocab') { $llm += @("--mtp-draft-vocab", "latin"); $labels += "latin vocab" }
       if ($f.Lookup -and $exeHelp -match '--prompt-lookup') { $llm += "--prompt-lookup"; $labels += "lookup" }
@@ -406,6 +417,7 @@ while ($true) {
     if (-not $o.DraftKind) { $f.Spec = $false }
     if (-not $o.Vision) { $f.Vision = $false }
     if ($o.Target.Family -eq "27b") { $f.Survival = $false; $f.Vocab = $false }
+    if ($o.Target.Family -eq "muse") { $f.Survival = $false; $f.Vocab = $false; $f.Lookup = $false }
     if ($o.Contexts -notcontains [int]$f.Context) { $f.Context = $o.Context }
   }
   $back = $false
@@ -414,9 +426,9 @@ while ($true) {
     $key = Read-Key
     switch -regex ([string]$key.KeyChar) {
       "1" { if ($o.DraftKind) { $f.Spec = -not $f.Spec } }
-      "2" { $f.Lookup = -not $f.Lookup }
-      "3" { if ($o.Target.Family -ne "27b") { $f.Survival = -not $f.Survival } }
-      "4" { if ($o.Target.Family -ne "27b") { $f.Vocab = -not $f.Vocab } }
+      "2" { if ($o.Target.Family -ne "muse") { $f.Lookup = -not $f.Lookup } }
+      "3" { if ($o.Target.Family -notin @("27b", "muse")) { $f.Survival = -not $f.Survival } }
+      "4" { if ($o.Target.Family -notin @("27b", "muse")) { $f.Vocab = -not $f.Vocab } }
       "5" { if ($o.Vision) { $f.Vision = -not $f.Vision } }
       "6" { $f.Think = -not $f.Think }
       "7" { $i = [array]::IndexOf($o.Contexts, [int]$f.Context); $f.Context = $o.Contexts[($i + 1) % $o.Contexts.Count] }

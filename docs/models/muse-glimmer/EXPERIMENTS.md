@@ -106,3 +106,24 @@ Cumulative performance table (medians, INT4 pair, serve config above):
 2026-12-20 baseline session; interleaved same-machine runs show E3 and E5 identical.
 E6's xhigh gain is corroborated by every other decode cell (+19…+28%) and by the direct
 round-time measurement (verify 193→158 ms), so it is not a machine-state artifact.
+
+## Final state (2026-12-21 03:00)
+
+Commit stack on `main` (all path-hook clean, none pushed):
+
+- `7c136b250` Stage 2 checkpoint (prior-session WIP: DFlash-2 drafter, adaptive width, MH attention, FQ4 closure, INT4 pairing)
+- `1e40e7c61` E2 — WMMA GQA-16 prefill attention port (+28% prefill 3.2K, +59% @16K)
+- `817fc8e1f` E3 — prefill chunk 512→1024 (+3.5% prefill, output-neutral)
+- `a3f1638ed` docs — E1 tile microbench + draft-off measurement rows
+- `a7c2dd15a` E5 — continuation cache (snapshot/restore, multi-turn turn-2 prefill −89%)
+- `e78ef6c61` E6 — 32-token WMMA tile at batch 9-32 (+19-28% decode)
+
+Final-binary validation (all on `e78ef6c61` + launcher commit, exclusive runs):
+greedy probes 4/4 bit-identical to the pre-mission baseline; A/B 3 rounds and depth
+sweep 2 rounds as tabled above; multi-turn identity (restore == fresh, bit-identical);
+long-context decode 8K/16K gen128 12.6/18.3 t/s (prose acceptance variance); quality
+samples coherent at low effort, xhigh repetition pre-existing (probe SHA identical).
+
+Not staged (deliberately): the user's dirty files (docs/models/qwen4-35b-a3b/*,
+fetch-qwen4-35b.ps1, gufo-desk/*, tools/serving/ttft-probe/probe-turn.ps1) and
+untracked gufo-desk assets — untouched all mission.
