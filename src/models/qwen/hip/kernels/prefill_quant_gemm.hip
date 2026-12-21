@@ -1448,6 +1448,18 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     }
     return;
   }
+  // opt-e6: at 9-32 tokens the 32-token tile beats the 64-token mid tile
+  // ~1.4x on the verify shapes (same weight bytes, fewer idle lanes;
+  // bit-identical - the tile choice does not change the K accumulation).
+  // Measured on gfx1151 at M in {4096, 6656, 19968, 202048}, K in {4096,
+  // 6656, 19968}: e.g. 19968x6656 b17 0.55 ms vs 0.78 ms mid.
+  if (batch <= 32 && m >= 1024) {
+    constexpr int kBM = 128;
+    const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
+    WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 4, 2, WType>
+        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+    return;
+  }
   if (batch >= 96) {
     constexpr int kBM = 128;
     constexpr int kBN = 128;
