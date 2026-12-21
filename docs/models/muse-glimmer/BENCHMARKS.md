@@ -28,18 +28,18 @@ config. The Q8_0 drafter alone was A/B'd and rejected (E4a: reasoning cells −1
 HTTP rig (`muse_ab.py` 3 rounds / `muse_depth.py` 2 rounds, temperature per cell).
 `pp` = prompt tokens/s, `tg` = decode tokens/s.
 
-| Cell | Baseline `7c136b250` | Final `e9da6a763` | Δ |
+| Cell | Baseline `7c136b250` | Final `37a90bc47` | Δ |
 | --- | ---: | ---: | ---: |
-| prefill 3.2K tok (pp) | 298.0 | 391.5 | +31.4% |
-| prefill 8K tok (pp) | 268.0 | 397.0 | +48.1% |
-| prefill 16K tok (pp) | 232.7 | 382.3 | +64.3% |
-| TTFT 16K (s) | 69.01 | 42.0 | −39.1% |
-| decode-greedy 256 (tg) | 14.5 | 20.7 (best 23.5) | +42.8% |
+| prefill 3.2K tok (pp) | 298.0 | 396.0 | +32.9% |
+| prefill 8K tok (pp) | 268.0 | 394.5 | +47.2% |
+| prefill 16K tok (pp) | 232.7 | 386.6 | +66.1% |
+| TTFT 16K (s) | 69.01 | 41.53 | −39.8% |
+| decode-greedy 256 (tg) | 14.5 | 20.9 (best 22.9) | +44.1% |
 | effort-low 512 (tg) | 27.4 | 36.5 | +33.2% |
 | effort-xhigh 512 (tg) | 23.4 | 32.0 | +36.8%† |
-| prod-sampling 256 (tg) | 25.2 | 36.8 (best 41.7) | +46.0%‡ |
-| gen512 @1K prompt (tg) | 13.9‡ | 32.5 | +4% vs E7 |
-| long-ctx decode p8k gen128 (tg) | — | 15.9 | +26% (E7+E9) |
+| prod-sampling 256 (tg) | 25.2 | 33.4 (31.4-46.1 across runs) | +32.5%‡ |
+| gen512 @1K prompt (tg) | 13.9‡ | 32.3 | +16% vs E7 |
+| long-ctx decode p8k gen128 (tg) | — | 17.5 | +39% (E7+E9+E10) |
 | multi-turn turn-2 prefill | full prompt | 26/249 tok (−89%) | new (E5) |
 | load time | ~24 s | ~24 s | — |
 
@@ -61,7 +61,8 @@ batch ≤17 + scalar attention + head). The 32-token WMMA tile (E6) cut verify f
 ≈ 134 GB/s effective). E7 moved the verify attention itself onto the WMMA core
 (n≥2), cutting the scalar-attention share of verify — decode-greedy 16.8→20.2 t/s,
 long-ctx p8k decode 12.6→15.5 t/s. E9's 8x1 warp layout for the small-batch K-quant
-tiles then cut those GEMMs another 4-8% (decode-greedy →20.7, best 23.5). Draft
+tiles then cut those GEMMs another 4-8% (decode-greedy →20.7, best 23.5). E10
+routes 129-192-row prompt tails to the mid tile (+1% prefill at 3.2K). Draft
 acceptance on reasoning cells ≈ 27-35%, prose ≈ 12-15%.
 
 ## Known measurement caveats

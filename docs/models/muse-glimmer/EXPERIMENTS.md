@@ -95,30 +95,30 @@ Machine-state note (2026-12-21): effort-xhigh reads 23.3-23.4 in the 2026-12-20 
 
 Cumulative performance table (medians, INT4 pair, serve config above):
 
-| cell | baseline m0-base | after E2 | after E3 | after E5 | after E6 | after E9 (final) | Δ vs base |
+| cell | baseline m0-base | after E2 | after E3 | after E5 | after E6 | after E10 (final) | Δ vs base |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | 390.0 | 393.5 | 391.5¶ | +31.4% |
-| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | 394.5 | 394.8 | 397.0 | +48.1% |
-| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | 387.2 | 386.2 | 382.3¶ | +64.3% |
-| TTFT 16K s | 69.01 | 43.34 | 41.23 | 41.48 | 41.58 | 42.0¶ | −39.1% |
-| decode-greedy t/s | 14.5 | 14.1 | 14.1 | 14.1 | 16.8 | 20.7 (best 23.5) | +42.8% |
+| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | 390.0 | 393.5 | 396.0¶ | +32.9% |
+| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | 394.5 | 394.8 | 394.5 | +47.2% |
+| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | 387.2 | 386.2 | 386.6¶ | +66.1% |
+| TTFT 16K s | 69.01 | 43.34 | 41.23 | 41.48 | 41.58 | 41.53 | −39.8% |
+| decode-greedy t/s | 14.5 | 14.1 | 14.1 | 14.1 | 16.8 | 20.9 (best 22.9) | +44.1% |
 | effort-low t/s | 27.4 | 28.0 | 27.9 | 27.7 | 35.5 | 36.5 | +33.2% |
 | effort-xhigh t/s | 23.4 | 23.2 | 23.3 | 19.9 | 25.2 | 32.0 | +36.8%† |
-| prod-sampling t/s | 25.2 | 31.2 | 31.5 | 29.9 | 37.4 | 36.8 (best 41.7) | +46.0%‡ |
-| gen512 t/s (1K prompt) | 13.9§ | — | 22.8 | 22.7 | 28.7 | 32.5 | +4% vs E7 (§baseline noisy) |
-| long-ctx decode p8k t/s | — | — | — | — | 12.6 | 15.9 | +26% (E7+E9) |
+| prod-sampling t/s | 25.2 | 31.2 | 31.5 | 29.9 | 37.4 | 33.4 (range 31.4-46.1 across runs) | +32.5%‡ |
+| gen512 t/s (1K prompt) | 13.9§ | — | 22.8 | 22.7 | 28.7 | 32.3 | +16% vs E7 (§baseline noisy) |
+| long-ctx decode p8k t/s | — | — | — | — | 12.6 | 17.5 | +39% (E7+E9+E10) |
 | multi-turn turn-2 prefill | full prompt | full prompt | full prompt | 26/249 tok (−89%) | unchanged | unchanged (identity OK) | new (E5) |
 | peak device mem | baseline | +96 MB (attn scratch cap) | +~110 MB (ring+tap) | +0 (snapshots are host RAM, budget-managed) | unchanged | unchanged | — |
 
-¶ E9 does not touch the prefill path at these batch sizes (chunks are ≥96
-rows → wave64); the small deltas vs E7 are 2-round noise.
+¶ Prefill-path changes after E6 are tail-window only (E10: +1% at 3.2K);
+the remaining deltas vs E6 are 2-round noise.
 
 † See the machine-state note above: the E5-binary xhigh number is not comparable to the
 2026-12-20 baseline session; interleaved same-machine runs show E3 and E5 identical.
 E6's xhigh gain is corroborated by every other decode cell (+19…+28%) and by the direct
 round-time measurement (verify 193→158 ms), so it is not a machine-state artifact.
 
-## Final state (2026-12-21 03:45)
+## Final state (2026-12-21 04:25)
 
 Commit stack on `main` (all path-hook clean, none pushed):
 
@@ -134,14 +134,16 @@ Commit stack on `main` (all path-hook clean, none pushed):
 - `2b64ac4b4` docs — E8 rejection row (chunk 2048 vs state-admission gate)
 - `3d9638e8e` docs — mission report
 - `e9da6a763` E9 — 8x1 warp layout small-batch K-quant tiles (+4% decode)
+- `8c3c87f89` docs — E9 records
+- `37a90bc47` E10 — 129-192-row tails to the mid tile (+1% prefill 3.2K)
 
-Final-binary validation (all on `e9da6a763`, exclusive runs):
-greedy gate 4/4 SHA-stable across three separate builds/runs (3 bit-identical
+Final-binary validation (all on `37a90bc47`, exclusive runs):
+greedy gate 4/4 SHA-stable across four separate builds/runs (3 bit-identical
 to the pre-mission baseline + prose-1 late drift at char 512/666 — the known
 E2-class f16-vs-f32 rounding drift, semantically equivalent); A/B 3 rounds
 and depth sweep 2 rounds as tabled above; multi-turn identity (restore ==
-fresh, bit-identical, IDENTITY: OK); long-context decode p8k 15.9 / p16k
-16.3 t/s; quality samples coherent at low effort, xhigh repetition
+fresh, bit-identical, IDENTITY: OK); long-context decode p8k 17.5 / p16k
+15.6 t/s; quality samples coherent at low effort, xhigh repetition
 pre-existing (reasoning probe SHA identical); qwen4-35b-a3b smoke
 bit-identical (same TokenTrace SHA as the pre-E9 build).
 

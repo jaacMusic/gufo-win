@@ -15,6 +15,7 @@ Gate rig: 4 greedy probes (3 varied-prose ~3.2K-token completions + 1 reasoning 
 | E6 32-token WMMA tile (batch 9-32) | All 4 probe SHAs bit-identical; kernel-level: every tile variant produced 0 mismatches vs the wave32 control (tile choice does not change the K accumulation order). Draft acceptance unchanged (397/1453 before and after). |
 | E7 WMMA attention at verify sizes (n≥2) | 3/4 probes bit-identical; prose-1 late drift at char 512/666 — the same f16-vs-f32 rounding class as E2's accepted char-406 drift (verify rows now take the WMMA score path instead of the scalar shuffle-walk). Multi-turn identity re-verified OK; long-ctx decode +23%. |
 | E9 8x1 warp layout small-batch tiles | All 4 probe SHAs bit-identical (same drift site as E7, unchanged); kernel-level mismatches=0 vs control at b=4/17/32 on all four Muse shapes; qwen4-35b-a3b smoke TokenTrace SHA identical to the pre-E9 build; multi-turn identity OK. |
+| E10 129-192-row tails to the mid tile | All 4 probe SHAs bit-identical; kernel-level mismatches=0 vs control at b=162; multi-turn identity OK. |
 
 ## Known semantic properties (not regressions)
 
