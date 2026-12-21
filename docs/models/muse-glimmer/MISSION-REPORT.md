@@ -16,20 +16,20 @@ per-experiment evidence in [EXPERIMENTS.md](EXPERIMENTS.md), retained numbers
 in [BENCHMARKS.md](BENCHMARKS.md), correctness evidence in
 [QUALITY.md](QUALITY.md).
 
-| Metric | Original `7c136b250` | Final `2b64ac4b4` | Δ |
+| Metric | Original `7c136b250` | Final `e9da6a763` | Δ |
 | --- | ---: | ---: | ---: |
-| Prefill 3.2K (tok/s) | 298.0 | 393.5 | +32% |
-| Prefill 8K (tok/s) | 268.0 | 394.8 | +47% |
-| Prefill 16K (tok/s) | 232.7 | 386.2 | +66% |
-| TTFT 16K (s) | 69.01 | 41.6 | −40% |
-| TTFT 3.2K (s) | 10.9 | 8.3 | −24% |
-| Decode-greedy (tok/s) | 14.5 | 20.0 (best 22.2) | +38% |
-| ITL decode-greedy (ms/tok) | 69 | 50 | −28% |
-| Effort-low 512 (tok/s) | 27.4 | 35.1 | +28% |
-| Effort-xhigh 512 (tok/s) | 23.4 | 30.7 | +31%† |
-| Prod-sampling (tok/s) | 25.2 | 37.4 (best 45.5) | +48%‡ |
-| gen512 @1K (tok/s) | 13.9§ (noisy) | 31.3 | +26% vs E5 era |
-| Long-ctx decode p8k (tok/s) | 12.6 (E6 era) | 16.3 | +29% |
+| Prefill 3.2K (tok/s) | 298.0 | 391.5 | +31% |
+| Prefill 8K (tok/s) | 268.0 | 397.0 | +48% |
+| Prefill 16K (tok/s) | 232.7 | 382.3 | +64% |
+| TTFT 16K (s) | 69.01 | 42.0 | −39% |
+| TTFT 3.2K (s) | 10.9 | 8.4 | −23% |
+| Decode-greedy (tok/s) | 14.5 | 20.7 (best 23.5) | +43% |
+| ITL decode-greedy (ms/tok) | 69 | 48 | −30% |
+| Effort-low 512 (tok/s) | 27.4 | 36.5 | +33% |
+| Effort-xhigh 512 (tok/s) | 23.4 | 32.0 | +37%† |
+| Prod-sampling (tok/s) | 25.2 | 36.8 (best 41.7) | +46%‡ |
+| gen512 @1K (tok/s) | 13.9§ (noisy) | 32.5 | +4% vs E7 |
+| Long-ctx decode p8k (tok/s) | 12.6 (E6 era) | 15.9 | +26% |
 | Multi-turn turn-2 prefill | full prompt | 26/249 tok (−89%) | new |
 | Peak device mem | baseline | +~206 MiB | +206 MiB |
 | Load time | ~24 s | ~24 s | — |
@@ -58,6 +58,7 @@ regression; no quality regression (gate below).
 | E6 | 32-token WMMA tile for K-quant GEMM at batch 9-32 | **KEPT** `e78ef6c61` | verify 193→158 ms/round; decode +19…+28% |
 | E7 | WMMA attention dispatch extended to verify sizes (n≥2) | **KEPT** `e2c669a45` | decode-greedy +20%, xhigh +22%, long-ctx +23…29%; one known drift-class late-token site (see QUALITY.md) |
 | E8 | prefill chunk 1024→2048 | REVERTED | load-time state-admission gate (1.40 GB/session > 1.20 GB capacity); reproduces the E3-era rejection; not forced |
+| E9 | small-batch K-quant tile warp layout 4x2→8x1 (`<128,32,4,8,1>`) | **KEPT** `e9da6a763` | tile_bench −3.8…−8% at b=4/17/32 on all four Muse shapes, bit-identical; e2e decode +4% (greedy 20.7, best 23.5; low +4.3%, xhigh +4.2%); qwen4 smoke bit-identical |
 
 Tree verification (olishoc design) was investigated and deliberately
 skipped: it requires fork-specific deep kernel surgery (per-row-depth RoPE,
@@ -88,8 +89,8 @@ BuildTreeTail, CompactKv) — risk not justified by the remaining budget.
 
 ## 4. Final code state
 
-`main` @ `2b64ac4b4` (path-hook clean, not pushed — mission did not request
-push). Commit stack:
+`main` @ `e9da6a763` + this report's docs commit (path-hook clean, not
+pushed — mission did not request push). Commit stack:
 
 - `7c136b250` Stage 2 checkpoint (prior-session WIP baseline)
 - `1e40e7c61` E2 — WMMA GQA-16 prefill attention
@@ -100,17 +101,20 @@ push). Commit stack:
 - `de6c5bab3` launcher — Muse family pairing
 - `221dbf95a` docs — BENCHMARKS + QUALITY
 - `e2c669a45` E7 — WMMA attention at verify sizes
-- `2b64ac4b4` docs — E8 rejection row + final state
+- `2b64ac4b4` docs — E8 rejection row
+- `3d9638e8e` docs — this report (first revision)
+- `e9da6a763` E9 — 8x1 warp layout small-batch K-quant tiles
 
-Validation on the final binary: greedy gate 4/4 SHA-stable (3 bit-identical
-to baseline + 1 documented drift-class site, identical across two separate
-runs); A/B 3 rounds and depth 2 rounds as tabled; multi-turn identity OK
-(restore == fresh, bit-identical); edge cases pass (1-token prompt, 400 on
-over-context, request queueing, no crashes across ~100 served requests).
-Shared-kernel check: qwen4-35b-a3b smoke on the final binary — prompt decode
-71.3 tok/s, MTP 5/11 accepted, coherent output; `gufo bench -p 2048 -n 32`
-pp2048 3032 tok/s, tg32 62.8 tok/s — no regression from the E6 shared
-dispatch change.
+Validation on the final binary (`e9da6a763`): greedy gate 4/4 SHA-stable
+across three separate builds/runs (3 bit-identical to baseline + 1
+documented drift-class site, identical site every run); A/B 3 rounds and
+depth 2 rounds as tabled; multi-turn identity OK (restore == fresh,
+bit-identical); edge cases pass (1-token prompt, 400 on over-context,
+request queueing, no crashes across ~120 served requests). Shared-kernel
+check: qwen4-35b-a3b smoke on the final binary — prompt decode 72.2 tok/s,
+MTP 5/11 accepted, TokenTrace SHA identical to the pre-E9 build;
+`gufo bench -p 2048 -n 32` (pre-E9 binary) pp2048 3032 tok/s, tg32 62.8
+tok/s — no regression from the shared dispatch changes.
 
 User-dirty files (qwen4 docs, fetch script, gufo-desk, ttft-probe) were
 never staged or touched.

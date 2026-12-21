@@ -116,7 +116,7 @@ rows → wave64); the small deltas vs E7 are 2-round noise.
 E6's xhigh gain is corroborated by every other decode cell (+19…+28%) and by the direct
 round-time measurement (verify 193→158 ms), so it is not a machine-state artifact.
 
-## Final state (2026-12-21 03:40)
+## Final state (2026-12-21 03:45)
 
 Commit stack on `main` (all path-hook clean, none pushed):
 
@@ -129,14 +129,19 @@ Commit stack on `main` (all path-hook clean, none pushed):
 - `de6c5bab3` launcher — Muse family pairing (DFlash2 @15, feature gating)
 - `221dbf95a` docs — BENCHMARKS + QUALITY records
 - `e2c669a45` E7 — WMMA attention dispatch to verify sizes n≥2 (+20-22% decode)
+- `2b64ac4b4` docs — E8 rejection row (chunk 2048 vs state-admission gate)
+- `3d9638e8e` docs — mission report
+- `e9da6a763` E9 — 8x1 warp layout small-batch K-quant tiles (+4% decode)
 
-Final-binary validation (all on `e2c669a45`, exclusive runs):
-greedy probes 3/4 bit-identical to the pre-mission baseline (prose-1 late drift at
-char 512/666 — the known E2-class f16-vs-f32 rounding drift, semantically equivalent);
-A/B 3 rounds and depth sweep 2 rounds as tabled above; multi-turn identity
-(restore == fresh, bit-identical, IDENTITY: OK); long-context decode p8k 15.5 t/s
-(+23% vs E6); quality samples coherent at low effort, xhigh repetition pre-existing
-(reasoning probe SHA identical).
+Final-binary validation (all on `e9da6a763`, exclusive runs):
+greedy gate 4/4 SHA-stable across three separate builds/runs (3 bit-identical
+to the pre-mission baseline + prose-1 late drift at char 512/666 — the known
+E2-class f16-vs-f32 rounding drift, semantically equivalent); A/B 3 rounds
+and depth sweep 2 rounds as tabled above; multi-turn identity (restore ==
+fresh, bit-identical, IDENTITY: OK); long-context decode p8k 15.9 / p16k
+16.3 t/s; quality samples coherent at low effort, xhigh repetition
+pre-existing (reasoning probe SHA identical); qwen4-35b-a3b smoke
+bit-identical (same TokenTrace SHA as the pre-E9 build).
 
 Not staged (deliberately): the user's dirty files (docs/models/qwen4-35b-a3b/*,
 fetch-qwen4-35b.ps1, gufo-desk/*, tools/serving/ttft-probe/probe-turn.ps1) and

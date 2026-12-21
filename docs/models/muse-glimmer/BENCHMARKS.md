@@ -28,24 +28,25 @@ config. The Q8_0 drafter alone was A/B'd and rejected (E4a: reasoning cells −1
 HTTP rig (`muse_ab.py` 3 rounds / `muse_depth.py` 2 rounds, temperature per cell).
 `pp` = prompt tokens/s, `tg` = decode tokens/s.
 
-| Cell | Baseline `7c136b250` | Final `e2c669a45` | Δ |
+| Cell | Baseline `7c136b250` | Final `e9da6a763` | Δ |
 | --- | ---: | ---: | ---: |
-| prefill 3.2K tok (pp) | 298.0 | 387.9 | +30.2% |
-| prefill 8K tok (pp) | 268.0 | 392.6 | +46.5% |
-| prefill 16K tok (pp) | 232.7 | 384.8 | +65.4% |
-| TTFT 16K (s) | 69.01 | 41.72 | −39.5% |
-| decode-greedy 256 (tg) | 14.5 | 20.2 (best 22.3) | +39.3% |
-| effort-low 512 (tg) | 27.4 | 35.1 | +28.1% |
-| effort-xhigh 512 (tg) | 23.4 | 30.7 | +31.2%† |
-| prod-sampling 256 (tg) | 25.2 | 38.1 (best 46.1) | +51.2%‡ |
-| gen512 @1K prompt (tg) | 13.9‡ | 31.3 | +38% vs pre-E6 |
-| long-ctx decode p8k gen128 (tg) | — | 15.5 | +23% (E7) |
+| prefill 3.2K tok (pp) | 298.0 | 391.5 | +31.4% |
+| prefill 8K tok (pp) | 268.0 | 397.0 | +48.1% |
+| prefill 16K tok (pp) | 232.7 | 382.3 | +64.3% |
+| TTFT 16K (s) | 69.01 | 42.0 | −39.1% |
+| decode-greedy 256 (tg) | 14.5 | 20.7 (best 23.5) | +42.8% |
+| effort-low 512 (tg) | 27.4 | 36.5 | +33.2% |
+| effort-xhigh 512 (tg) | 23.4 | 32.0 | +36.8%† |
+| prod-sampling 256 (tg) | 25.2 | 36.8 (best 41.7) | +46.0%‡ |
+| gen512 @1K prompt (tg) | 13.9‡ | 32.5 | +4% vs E7 |
+| long-ctx decode p8k gen128 (tg) | — | 15.9 | +26% (E7+E9) |
 | multi-turn turn-2 prefill | full prompt | 26/249 tok (−89%) | new (E5) |
 | load time | ~24 s | ~24 s | — |
 
 † Machine-state artifact: the baseline session measured 23.3-23.4 on this cell while
 the identical pre-E6 binary measured 19.9 in a later session; interleaved same-machine
-runs are the decision-grade comparison (E6 vs E5: 25.2 vs 19.9, +27%).
+runs are the decision-grade comparison (E6 vs E5: 25.2 vs 19.9, +27%; E9 vs
+E7 same-day: 32.0 vs 30.7, +4.2%).
 ‡ Sampling cell: ±20% run-to-run variance; use best-of-3 with care.
 
 Memory: +96 MiB device (WMMA attention scratch cap) + ~110 MiB (ring/tap slack from
@@ -59,8 +60,9 @@ batch ≤17 + scalar attention + head). The 32-token WMMA tile (E6) cut verify f
 193 ms; the remaining GEMM floor is ~115 ms (weights read once per verify ≈ 15.4 GB
 ≈ 134 GB/s effective). E7 moved the verify attention itself onto the WMMA core
 (n≥2), cutting the scalar-attention share of verify — decode-greedy 16.8→20.2 t/s,
-long-ctx p8k decode 12.6→15.5 t/s. Draft acceptance on reasoning cells ≈ 27-35%,
-prose ≈ 12-15%.
+long-ctx p8k decode 12.6→15.5 t/s. E9's 8x1 warp layout for the small-batch K-quant
+tiles then cut those GEMMs another 4-8% (decode-greedy →20.7, best 23.5). Draft
+acceptance on reasoning cells ≈ 27-35%, prose ≈ 12-15%.
 
 ## Known measurement caveats
 
