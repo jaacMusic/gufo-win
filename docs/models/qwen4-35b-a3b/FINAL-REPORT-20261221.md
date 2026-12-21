@@ -71,8 +71,13 @@ at sessions=1/2/4 (§A.1), and 4K-prompt prefill concurrency (E11: 4×4K
 prefills queue ~linearly, TTFT 1.4→5.4 s at -j4 C=4 — aggregate prefill ≈
 single-stream rate; no batch multiplication on Qwen4, unlike the flash-next
 1.98x precedent at 128K context). **Not measured** (remaining gaps, kept
-honest): llama.cpp comparison, engine peak-VRAM high-water counter, serving
-C>8, real-document long context.
+honest): engine peak-VRAM high-water counter, serving C>8, real-document
+long context. The llama.cpp comparison was attempted and closed as a
+**documented negative finding** (E16): the Sept 2026 ROCm build fails to
+load the Qwen4 XL GGUF even CPU-only (unknown quant types / arch), and the
+Dec 2026 build's GPU backend never initializes — no llama.cpp build on
+this machine can serve Qwen4-35B-A3B UD-Q4_K_XL, so gufo is the only
+comparable engine here.
 
 ### A.1 Serving concurrency (E6, baseline deliverable)
 
@@ -270,8 +275,10 @@ prefill and decode phase** — which is why most experiments closed NO CHANGE.
    same-shape snapshots) so the suite is a clean green gate (E9 recommendation).
 5. **Unmeasured workloads** — 131K/262K prefill were measured 2026-12-21
    (F6b/F7: 2853.30 / 2724.51 t/s, no decode degradation at depth);
-   remaining: llama.cpp head-to-head, engine peak-VRAM high-water
-   instrumentation, serving C>8, real-document long context.
+   llama.cpp head-to-head was attempted and closed as a documented negative
+   finding (E16 — no build on this box can load the model). Remaining:
+   engine peak-VRAM high-water instrumentation, serving C>8, real-document
+   long context.
 6. **Expert-gather ceiling** — routed MoE prefill sits at ~95% of the measured
    gather probe; remaining prefill headroom lives in the HC combines (~92% of
    their probe) and the attention epilogue (item 1), not in MoE.
