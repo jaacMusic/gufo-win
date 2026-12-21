@@ -7,7 +7,8 @@ published tables remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md.
 
 ## Git state
 
-- Branch `main`, HEAD `4515d0b46` (qwen4 mission log E17, 2026-12-21 15:50).
+- Branch `main`, HEAD `bb511ed3a` (docs: mission baseline, checkpoint-verified
+  architecture, backlog — 2026-12-21). Prior: `4515d0b46` (qwen4 E17).
 - Uncommitted user WIP present at session start — DO NOT TOUCH or commit:
   `docs/models/qwen4-35b-a3b/EXPERIMENTS.md` (M), `fetch-qwen4-35b.ps1` (M),
   `gufo-desk/*` (M/??), `tools/serving/ttft-probe/probe-turn.ps1` (M),
@@ -66,25 +67,35 @@ shares the executor profile with Qwen4-35B-A3B. Verified from `config.hpp`
   1567.55 / 1435.40, tg128 58.82 / 63.86. Single rep, greedy, early-turn-end
   caveat recorded. Architecture verified from the checkpoint GGUF header.
 
-## Known bottlenecks (documented, re-verify before acting)
+## Known bottlenecks (measured this session; OPTIMIZATION_KNOWLEDGE.md has detail)
 
-1. Fixed ~110–114 ms per prefill pass at low width = expert weight streaming
-   (~27 GB for a 26-token top-10 pass at ~237 GB/s ≈ the 240 GB/s ceiling).
-   TTFT-WARM-PATH.md "Fixed per-pass cost" section.
-2. Decode bandwidth-bound (qwen4 mission: 96% GPU busy; decode copies already
-   cover eligible classes for this model).
-3. Warm-turn TTFT floor ~131–157 ms after the Nov-29 boundary fix.
+1. **Prefill (pp2048, 1233 ms/pass)**: MoE 44% (t(w) = 3.82 ms fixed +
+   0.00363 ms/token/layer; fixed part likely gather at/near ceiling for skewed
+   bench routing), GDN chain 28% (gdnproj at ~21.7 TF/s vs sibling 32 — T8),
+   HC mix/combine 22%, full-attn 7% (attnproj ~18 TF/s, epilogue-locked per
+   qwen4 E4), head+layer47 5% (steady head ≈ 3 ms — resolved, T3 artifact),
+   PLE layer01 +12 ms.
+2. **Decode AR (24.7–25.2 ms/token)**: bandwidth-bound overall (~232 GB/s),
+   but the steady head complex is 2.6–3.0 ms (10–12%) at only ~55–70% of
+   ceiling — T7. ph-moe w1 = 7.68 ms/token (28%) at 183 GB/s (76% ceiling).
+3. **MTP cycle (41.4–42.5 ms)**: verify-body 87% busy; idle 2.4–2.7 ms/cycle
+   (6%), largest host item prefix-end→body ~0.8–0.95 ms.
+4. Fixed ~110–114 ms per prefill pass at low width (TTFT-WARM-PATH.md) — the
+   same MoE fixed term; see T3.
 
 ## Active experiment
 
-None (no code changes). T1 baseline complete; T2 decode-phase profiling
-running (`GUFO_TRACE=1`, logs `T2-trace-{ar,mtp}.txt`).
+**T7 — head GEMV microbench** (no code changes yet). T1 baseline + T2
+profiling complete; head prefill question resolved (first-call artifact,
+steady ≈ 3 ms). Next experiment after T7 verdict: T8 (gdnproj path profile).
 
 ## Next concrete actions
 
-1. Read T2 traces; attribute decode ms/token by phase; compare vs bandwidth
-   floors (expert gather ~1.3 GB/token, dense weights, KV).
-2. Per-layer attribution (GUFO_TRACE_LAYERS=1, ratios only) if phases are
-   ambiguous.
-3. Choose first experiment from measured evidence (candidates in
-   NEXT_RUN_BACKLOG.md).
+1. T7: standalone microbench of `mul_mat_vec_q8<1,false,1,false,false,true>`
+   at M=248320, K=2560, N=1 (tools/bench/build.sh); try rows-per-CTA /
+   wider-wave variants preserving per-row dot order; correctness = identical
+   logits on sample rows + sha-oracle greedy check in-engine.
+2. T7 winner → port to mmvq.hip.cpp, rebuild affected target, bench pp256/
+   2048 + tg1024 AR + MTP tg128 d0 (same conditions, interleaved pairs).
+3. T8: profile the wide-prefill ssm_in GEMM path (F16 route vs W8A8) at
+   2560→10240 before kernel work.
