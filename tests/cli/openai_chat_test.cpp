@@ -1130,6 +1130,47 @@ void TestDeepSeekRepeatedToolParameters() {
   }
 }
 
+void TestMuseToolCallsAreStructured() {
+  for (const bool stream : {false, true}) {
+    FakeBackend backend;
+    backend.pieces = {
+        "Reviewing the workspace.",
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">C:\\dev\\a b.txt</atem:parameter>\n"
+        "<atem:parameter name=\"limit\">12</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>",
+    };
+    auto body = gufo::json::parse(R"({
+      "model":"test-model",
+      "messages":[{"role":"user","content":"read the file"}],
+      "tools":[{"type":"function","function":{"name":"read","parameters":
+        {"type":"object","properties":{"path":{"type":"string"},
+         "limit":{"type":"integer"}}}}}]
+    })");
+    body["stream"] = stream;
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "Muse tool request is accepted");
+    std::string output = response.body;
+    if (response.streaming_body)
+      response.streaming_body([&](std::string_view part) {
+        output += part;
+        return true;
+      });
+    Expect(output.find(R"("finish_reason":"tool_calls")") != std::string::npos,
+           "ATEM calls report tool_calls finish reason");
+    Expect(output.find(R"("name":"read")") != std::string::npos,
+           "ATEM tool name is translated");
+    Expect(output.find(R"("arguments":"{\"path\":\"C:\\\\dev\\\\a b.txt\",)"
+                       R"(\"limit\":12}")") != std::string::npos,
+           "ATEM string keeps its spaces and the schema types the number");
+    Expect(output.find("atem:") == std::string::npos,
+           "ATEM markup never leaks into the reply");
+  }
+}
+
 void TestBackendSamplingDefaults() {
   FakeBackend backend;
   backend.defaults = {
@@ -2028,6 +2069,7 @@ int main() {
   TestHistoricalToolNumbersKeepSpelling();
   TestDeepSeekToolCallsAreStructured();
   TestDeepSeekRepeatedToolParameters();
+  TestMuseToolCallsAreStructured();
   TestWrongModelIsRejected();
   TestClientIdentityReachesBackend();
   TestStreamingOverloadIsRejectedBeforeHeaders();

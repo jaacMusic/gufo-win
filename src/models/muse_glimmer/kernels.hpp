@@ -62,6 +62,35 @@ void KAddNorm(const float* y, const float* h, const float* w, float* h_out,
 void KSoftcap(float* logits, float scale, float cap, std::uint64_t n,
               hipStream_t stream);
 
+// --- DFlash-2 drafter (dflash.cpp) -----------------------------------------
+/// h[i] = embed[tokens[i]] (raw F16 table, no norm).
+void KDfGatherEmbed(const std::int32_t* tokens, const void* embd_f16, float* h,
+                    std::uint32_t rows, std::uint32_t hidden,
+                    hipStream_t stream);
+
+/// In place: h[i] += add[i] (when add != null); then
+/// xn[i] = rmsnorm(h[i], eps) * w.  xn may alias h.
+void KDfAddRmsNorm(float* h, const float* add, const float* w, float* xn,
+                   float eps, std::uint32_t rows, std::uint32_t cols,
+                   hipStream_t stream);
+
+/// KDfQkNormRope without q: k only, position pos_base + i*pos_step.
+void KDfKRope(float* k, const float* k_norm, const float* rope_inv, float eps,
+              std::uint32_t pos_base, std::uint32_t pos_step,
+              std::uint32_t rows, std::uint32_t kv_heads,
+              std::uint32_t head_dim, hipStream_t stream);
+
+/// Per-head QK RMSNorm in place (q [rows][heads*hd] or null, k
+/// [rows][kv_heads*hd]) then adjacent-pair RoPE at position
+/// pos_base + i*pos_step (pos_step 0: a whole draft block shares one
+/// position). head_dim must equal the 128-thread block size.
+void KDfQkNormRope(float* q, float* k, const float* q_norm,
+                   const float* k_norm, const float* rope_inv, float eps,
+                   std::uint32_t pos_base, std::uint32_t pos_step,
+                   std::uint32_t rows, std::uint32_t heads,
+                   std::uint32_t kv_heads, std::uint32_t head_dim,
+                   hipStream_t stream);
+
 }  // namespace gufo::models::muse_glimmer
 
 #endif  // GUFO_MODELS_MUSE_GLIMMER_KERNELS_HPP_

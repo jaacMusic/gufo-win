@@ -11,21 +11,29 @@
 # come from the Hub API, so a finished file is verified before it keeps its name.
 # An exclusive lock keeps it to one run, which lets Task Scheduler keep
 # relaunching it after a drop, a reboot or a killed shell.
+#
+# -Repo/-Name fetch any single HF file, e.g. the Muse Glimmer 1.5 DFlash-2
+# INT4 draft:
+#   .\fetch-qwen4-35b-dflash2.ps1 -Repo meta-models/Muse-Glimmer-1.5-30B-GGUF -Name dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -Revision main -Dest "$env:USERPROFILE\models\muse-glimmer-1.5-30b\MTP"
+# The matching official INT4 trunk (same repo, at the root, ~14.6 GiB) lands next
+# to the UD-Q4_K_XL trunk:
+#   .\fetch-qwen4-35b-dflash2.ps1 -Repo meta-models/Muse-Glimmer-1.5-30B-GGUF -Name Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -Revision main -Dest "$env:USERPROFILE\models\muse-glimmer-1.5-30b"
 param(
   [string]$Draft = 'Q8_0',
   [string]$Revision = '968bfc9877f4b31a46abe753342e83eb85fb830d',
   [string]$Dest = "$env:USERPROFILE\models\qwen4-35b-a3b-dflash2",
-  [int]$Workers = 16
+  [int]$Workers = 16,
+  [string]$Repo = 'foobarbif/Qwen4-35B-A3B-DFlash2-GGUF',
+  [string]$Name = "dflash2-Qwen4-35B-A3B-$Draft.gguf"
 )
 $ErrorActionPreference = 'Stop'
-$Repo = 'foobarbif/Qwen4-35B-A3B-DFlash2-GGUF'
 $chunk = [int64]1MB    # Int64: [math]::Min must not pick the Int32 overload on large files. One dropped range costs at most 1 MB.
 
 New-Item -ItemType Directory -Force $Dest | Out-Null
 $partsRoot = Join-Path $Dest '.parts'
 New-Item -ItemType Directory -Force $partsRoot | Out-Null
 try { $lock = [IO.File]::Open((Join-Path $partsRoot 'fetch.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
-catch { Write-Host 'another fetch is already running'; exit 0 }
+catch { Add-Content -Path (Join-Path $partsRoot 'fetch.log') -Value ("{0}  another fetch is already running (lock held); exiting" -f (Get-Date).ToString('HH:mm:ss')); Write-Host 'another fetch is already running'; exit 0 }
 
 function Say($m, $color = 'Gray') {
   $line = "{0}  {1}" -f (Get-Date).ToString('HH:mm:ss'), $m
@@ -46,10 +54,10 @@ $null = $power::SetThreadExecutionState(0x80000001)
 $api = "https://huggingface.co/api/models/$Repo/revision/$Revision`?blobs=true"
 try { $listing = (Invoke-RestMethod -Uri $api -TimeoutSec 60).siblings }
 catch { throw "Hub rejected $Repo@$Revision (repo moved or offline?): $($_.Exception.Message)" }
-$name = "dflash2-Qwen4-35B-A3B-$Draft.gguf"
+$name = $Name
 $targets = @($listing | Where-Object { $_.rfilename -eq $name } |
   ForEach-Object { [pscustomobject]@{ n = $_.rfilename; size = [int64]$_.size; sha = if ($_.lfs) { if ($_.lfs.sha256) { $_.lfs.sha256 } else { $_.lfs.oid } } else { $null } } })
-if ($targets.Count -eq 0) { throw "no file in $Repo@$Revision named $name (use -Draft Q8_0 or BF16)" }
+if ($targets.Count -eq 0) { throw "no file in $Repo@$Revision named $name (pass -Repo/-Name, or -Draft Q8_0/BF16)" }
 $grand = ($targets | Measure-Object size -Sum).Sum
 $base = "https://huggingface.co/$Repo/resolve/$Revision"
 Add-Content -Path (Join-Path $partsRoot 'fetch.log') -Value ("{0}  {1}@{2}: {3} files, {4:N1} GB" -f (Get-Date).ToString('HH:mm:ss'), $Repo, $Revision, $targets.Count, ($grand / 1GB))
@@ -149,7 +157,8 @@ foreach ($s in $targets) {
       Write-Host "`r" -NoNewline
       Bar $total $s.size
       $text = "{0,3:P0}  {1,6:N2}/{2,6:N2} GB  {3,6:N1} MB/s  eta {4}  [{5}/{6}] {7}" -f ($total / $s.size), ($total / 1GB), ($s.size / 1GB), $speed, $etaText, $idx, $targets.Count, (Split-Path $s.n -Leaf)
-      $room = [math]::Max(([Console]::WindowWidth - 53), 60)
+      $ww = 120; try { $ww = [Console]::WindowWidth } catch { }   # headless host (redirected/Task Scheduler) has no console handle
+      $room = [math]::Max(($ww - 53), 60)
       $text = $text.PadRight($room)
       Write-Host $text.Substring(0, $room) -NoNewline
     }
@@ -177,3 +186,4 @@ foreach ($s in $targets) {
   $doneAll += $s.size
 }
 Say ("all {0} files present and verified in {1:d\:hh\:mm\:ss}" -f $targets.Count, ((Get-Date) - $t0)) Green
+exit 0   # explicit success code, so wrapper/Task Scheduler callers never inherit a stale $LASTEXITCODE

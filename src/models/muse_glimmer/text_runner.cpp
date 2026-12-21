@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/muse_glimmer/dflash.hpp"
 #include "src/models/muse_glimmer/engine.hpp"
 #include "src/models/muse_glimmer/harmony.hpp"
 #include "src/models/muse_glimmer/runtime.hpp"
@@ -62,6 +63,7 @@ struct Model {
   ServeConfig config;
   Config geometry;
   std::unique_ptr<Runtime> runtime;
+  std::shared_ptr<DFlash> dflash;  // null: plain single-token decode
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer;
   /// <|eot|> ends the assistant turn; the GGUF carries its id explicitly.
   tokenization::TokenId eot{tokenization::kInvalidTokenId};
@@ -84,13 +86,17 @@ class State final : public server::TextRunnerState {
     chat_ = false;
     channel_ = Channel::kContent;
     header_.clear();
+    logits_row_ = 0;
     model->runtime->Reset();
+    if (model->dflash) model->dflash->injected = 0;
   }
 
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
 
   void AddPosition(std::uint32_t tokens) noexcept { position_ += tokens; }
 
+  /// Logits() row that samples the next token (verify scores several rows).
+  std::size_t logits_row_{0};
   bool chat_{false};
   Channel channel_{Channel::kContent};
   std::string header_;
@@ -130,7 +136,7 @@ class Runner final : public server::TextModelRunner {
                 .fork = false,
                 .final_token_advance_required = true,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = false,
+                .multi_token_decode = m_->dflash != nullptr,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
                 .prefix_reuse = false,
@@ -222,7 +228,114 @@ class Runner final : public server::TextModelRunner {
       throw std::runtime_error("Muse-Glimmer prefill: " + error);
     }
     s.AddPosition(static_cast<std::uint32_t>(n));
+    s.logits_row_ = 0;
+    Inject(s, n);
     return {.consumed_tokens = n, .decode_ready = offset + n == prompt.size()};
+  }
+
+  [[nodiscard]] server::TextDecodeStep DecodeStep(
+      server::TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    auto& s = Require(state);
+    if (max_tokens == 0) throw std::invalid_argument("max_tokens is zero");
+    server::TextDecodeStep step;
+    if (s.position() >= m_->limit) {
+      step.stop = true;
+      return step;
+    }
+    if (m_->dflash == nullptr || m_->dflash->injected != s.position()) {
+      // No usable draft ring: one token through the plain path.
+      auto sel = SelectNext(s, sampler);
+      step.stop = sel.stop;
+      step.selections.push_back(std::move(sel));
+      if (!step.stop) Advance(s, step.selections.back().token);
+      return step;
+    }
+    auto working = sampler;
+    const std::size_t room =
+        std::min({max_tokens, static_cast<std::size_t>(m_->limit - s.position()),
+                  static_cast<std::size_t>(kMaxVerifyRows)});
+    const float* logits = m_->runtime->Logits();
+    const auto vocab = m_->runtime->Vocab();
+    const auto x = working.Sample(
+        std::span<const float>(logits + s.logits_row_ * vocab, vocab));
+    if (IsStop(x)) {
+      sampler.CopyDrawStateFrom(working);
+      step.stop = true;
+      return step;
+    }
+    std::vector<std::uint32_t> drafts;
+    std::string error;
+    // Adaptive width: fixed MaxDrafts is a net loss on low-acceptance
+    // workloads (prose measures 10-15% accept, 6 t/s drafted vs 10.5 plain).
+    // Shrink to a quarter once the acceptance EMA confirms it; the 0.15/0.20
+    // hysteresis band keeps effort-like cells (~35%) at full width. Width
+    // cannot change the output: emitted tokens are always trunk samples and
+    // a rejected draft defers the trunk's own token to the next step.
+    if (draft_rounds_ >= 2) {
+      if (draft_ema_ < 0.15F) draft_shrunk_ = true;
+      else if (draft_ema_ > 0.20F) draft_shrunk_ = false;
+    }
+    const std::size_t want = draft_shrunk_
+                                 ? std::max<std::size_t>(4, MaxDrafts() / 4)
+                                 : static_cast<std::size_t>(MaxDrafts());
+    if (!m_->dflash->Draft(x, static_cast<std::uint32_t>(
+                                  std::min<std::size_t>(room - 1, want)),
+                           &drafts, &error))
+      throw std::runtime_error("Muse-Glimmer draft: " + error);
+    // Verify: the trunk scores the anchor plus every draft in one pass.
+    std::vector<std::int32_t> tokens{static_cast<std::int32_t>(x)};
+    for (const auto d : drafts) tokens.push_back(static_cast<std::int32_t>(d));
+    if (!m_->runtime->Forward(tokens.data(), tokens.size(), s.position(),
+                              &error, tokens.size())) {
+      s.Invalidate();
+      throw std::runtime_error("Muse-Glimmer verify: " + error);
+    }
+    logits = m_->runtime->Logits();
+    step.selections.push_back(SelectionFor(s, x));
+    Observe(s, x);
+    working.Accept(x);
+    std::size_t keep = 1;  // anchor + accepted drafts
+    for (std::size_t j = 0; j < drafts.size(); ++j) {
+      const auto rng = working.rng_state();
+      const auto t = working.Sample(
+          std::span<const float>(logits + j * vocab, vocab));
+      if (IsStop(t)) {
+        // The stop token ends the turn as soon as it is sampled; the rows
+        // after it are not part of the output.
+        keep = j + 1;
+        step.stop = true;
+        break;
+      }
+      if (t != drafts[j]) {
+        // The draft is wrong: the trunk's own token for row j is left to
+        // the next step (frontier = row j, draw not consumed).
+        working.SetRngState(rng);
+        keep = j + 1;
+        break;
+      }
+      working.Accept(t);
+      ++step.draft_accepted_tokens;
+      step.selections.push_back(SelectionFor(s, t));
+      Observe(s, t);
+      keep = j + 2;
+    }
+    step.draft_tokens = drafts.size();
+    if (!drafts.empty()) {
+      const float acc = static_cast<float>(step.draft_accepted_tokens) /
+                        static_cast<float>(drafts.size());
+      draft_ema_ = draft_rounds_ == 0
+                       ? acc
+                       : 0.7F * draft_ema_ + 0.3F * acc;
+      ++draft_rounds_;
+    }
+    // Rows >= keep were computed over rejected drafts: their KV and taps are
+    // simply rewritten by the next committed pass.
+    s.AddPosition(static_cast<std::uint32_t>(keep));
+    s.logits_row_ = keep - 1;
+    Inject(s, keep);
+    sampler.CopyDrawStateFrom(working);
+    return step;
   }
 
   [[nodiscard]] server::TextDecodeSelection SelectNext(
@@ -230,10 +343,35 @@ class Runner final : public server::TextModelRunner {
       sampling::SamplerState& sampler) const override {
     auto& s = Require(state);
     if (s.position() >= m_->limit) return {.stop = true, .piece = {}};
-    const float* logits = m_->runtime->Logits();
-    const auto vocab = m_->runtime->Vocab();
-    const auto token = sampler.Sample(std::span<const float>(logits, vocab));
+    const auto token = SampleRow(s, sampler, s.logits_row_);
     if (IsStop(token)) return {.stop = true, .token = 0, .piece = {}};
+    return SelectionFor(s, token);
+  }
+
+ private:
+  std::uint32_t MaxDrafts() const { return m_->dflash->MaxDrafts(); }
+
+  tokenization::TokenId SampleRow(State& s, sampling::SamplerState& sampler,
+                                  std::size_t row) const {
+    (void)s;
+    return sampler.Sample(std::span<const float>(
+        m_->runtime->Logits() + row * m_->runtime->Vocab(),
+        m_->runtime->Vocab()));
+  }
+
+  /// Keeps the drafter's ring in step with the committed rows of the last
+  /// Forward. A ring that lost sync disables drafting for the state (the
+  /// plain path still runs); it never fails the request.
+  void Inject(State& s, std::size_t n) const {
+    if (m_->dflash == nullptr) return;
+    std::string error;
+    (void)m_->dflash->Inject(n, s.position() - static_cast<std::uint32_t>(n),
+                             &error);
+  }
+
+  /// Piece + channel bookkeeping of one sampled token (never a stop token).
+  [[nodiscard]] server::TextDecodeSelection SelectionFor(
+      State& s, tokenization::TokenId token) const {
     const auto t = static_cast<TextRunnerToken>(token);
     if (m_->tokenizer->IsSpecialToken(token)) {
       // Harmony channel markers become the reasoning brackets the server's
@@ -258,6 +396,25 @@ class Runner final : public server::TextModelRunner {
             .piece = m_->tokenizer->DecodeTokenCopy(token)};
   }
 
+  /// Harmony channel state after a committed token.
+  void Observe(State& s, tokenization::TokenId id) const {
+    if (!s.chat_) return;
+    if (id == m_->start || id == m_->eom) {
+      s.channel_ = State::Channel::kHeader;
+      s.header_.clear();
+    } else if (id == m_->message) {
+      if (s.channel_ == State::Channel::kHeader) {
+        s.channel_ = ToLower(s.header_).find("to=self") != std::string::npos
+                         ? State::Channel::kReasoning
+                         : State::Channel::kContent;
+        s.header_.clear();
+      }
+    } else if (!m_->tokenizer->IsSpecialToken(id) &&
+               s.channel_ == State::Channel::kHeader) {
+      s.header_ += m_->tokenizer->DecodeTokenCopy(id);
+    }
+  }
+
   [[nodiscard]] std::optional<server::TextDecodeSelection> PreviewFirstToken(
       server::TextRunnerState& state,
       sampling::SamplerState& sampler) const override {
@@ -276,22 +433,8 @@ class Runner final : public server::TextModelRunner {
       throw std::runtime_error("Muse-Glimmer decode: " + error);
     }
     s.AddPosition(1);
-    if (!s.chat_) return;
-    const auto id = static_cast<tokenization::TokenId>(token);
-    if (id == m_->start || id == m_->eom) {
-      s.channel_ = State::Channel::kHeader;
-      s.header_.clear();
-    } else if (id == m_->message) {
-      if (s.channel_ == State::Channel::kHeader) {
-        s.channel_ = ToLower(s.header_).find("to=self") != std::string::npos
-                         ? State::Channel::kReasoning
-                         : State::Channel::kContent;
-        s.header_.clear();
-      }
-    } else if (!m_->tokenizer->IsSpecialToken(id) &&
-               s.channel_ == State::Channel::kHeader) {
-      s.header_ += m_->tokenizer->DecodeTokenCopy(id);
-    }
+    Inject(s, 1);
+    Observe(s, static_cast<tokenization::TokenId>(token));
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
@@ -306,6 +449,10 @@ class Runner final : public server::TextModelRunner {
   }
 
   std::shared_ptr<Model> m_;
+  // Adaptive draft-width state (DecodeStep is const; single session).
+  mutable float draft_ema_ = 0.0F;
+  mutable unsigned draft_rounds_ = 0;
+  mutable bool draft_shrunk_ = false;
   mutable std::atomic<std::uint32_t> states_{0};
 };
 
@@ -333,10 +480,10 @@ std::shared_ptr<server::TextModelRunner> CreateTextRunner(
   if (!LoadGeometry(*reader, &model->geometry, error))
     return nullptr;
 
-  if (config.drafting == ServeConfig::Drafting::kDFlash) {
+  const bool dflash = config.drafting == ServeConfig::Drafting::kDFlash;
+  if (dflash && config.dflash_model_path.empty()) {
     if (error != nullptr)
-      *error = "--speculative dflash2 is not implemented yet (Stage 2; see "
-               "docs/models/muse-glimmer/PORT-PLAN.md)";
+      *error = "--speculative dflash2 needs --dflash-model";
     return nullptr;
   }
 
@@ -366,8 +513,25 @@ std::shared_ptr<server::TextModelRunner> CreateTextRunner(
       assistant.size() == 1 ? assistant.front() : tokenization::kInvalidTokenId;
 
   model->runtime = std::make_unique<Runtime>();
-  if (!model->runtime->Init(*reader, model->geometry, context, error))
+  // Verify scores a few rows past the last committed position.
+  if (!model->runtime->Init(*reader, model->geometry,
+                            context + static_cast<std::uint32_t>(kMaxVerifyRows),
+                            error))
     return nullptr;
+  if (dflash) {
+    std::unique_ptr<core::GgufReader> draft_reader;
+    try {
+      draft_reader = core::GgufReader::OpenFile(config.dflash_model_path, error);
+    } catch (const std::exception& e) {
+      if (error != nullptr)
+        *error = std::string("DFlash GGUF open failed: ") + e.what();
+      return nullptr;
+    }
+    if (draft_reader == nullptr) return nullptr;
+    model->dflash = DFlash::Load(*draft_reader, model->runtime.get(), context,
+                                 error);
+    if (model->dflash == nullptr) return nullptr;
+  }
 
   model->limit = context;
   model->model_id = reader->GetMetadataString("general.name")

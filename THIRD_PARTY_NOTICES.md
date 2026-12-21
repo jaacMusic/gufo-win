@@ -66,6 +66,7 @@ The following projects informed Gufo's Strix Halo optimization work:
 - [LaurentZuijdwijk/llama.cpp](https://github.com/LaurentZuijdwijk/llama.cpp) — [MIT license](https://github.com/LaurentZuijdwijk/llama.cpp/blob/11bfe8a633fa02bac251db6cf21bd5ddab282a64/LICENSE).
 - [Nathanw1014/strix-halo-llamacpp](https://github.com/Nathanw1014/strix-halo-llamacpp) — [MIT license](https://github.com/Nathanw1014/strix-halo-llamacpp/blob/ce15ecca66e5e5a9aefa1ebc82357cb901330c86/LICENSE).
 - [gaetan-puleo/llama-cpp-strix-halo](https://github.com/gaetan-puleo/llama-cpp-strix-halo) — [MIT license](https://github.com/gaetan-puleo/llama-cpp-strix-halo/blob/860c828363988d3e4b3d5c2b701dcba3d7b9f26c/LICENSE).
+- [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) — [MIT license](https://github.com/mrsirg97-rgb/libosmos/blob/main/LICENSE); its FQ4/W4A8 kernel closure is ported under `src/models/muse_glimmer/fq4/` (parity-tested on gfx1151, see docs/models/muse-glimmer/PERF-RESEARCH.md).
 
 License links pin the notices reviewed for these inspiration credits.
 The two llama.cpp forks share the

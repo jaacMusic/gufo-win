@@ -9,12 +9,15 @@
 // head -> softcap+scale -> host logits.
 #include "src/models/muse_glimmer/runtime.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "osmos/gpu/fq4.h"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/muse_glimmer/kernels.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
@@ -124,6 +127,12 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
   if (out_norm == nullptr) return false;
   if (!BindVector(*out_norm, &output_norm_, error)) return false;
 
+  // FQ4 uniformity flag: one reusable device int32, allocated before the
+  // per-layer loop because RepackFq4 (below) drives fq4_check_q4k through it.
+  if (!Ok(hipMalloc(&fq4_uniform_, sizeof(std::int32_t)), "fq4 flag", error))
+    return false;
+  scratch_bytes_ += sizeof(std::int32_t);
+
   // Per-layer weights. Projections are [in, out] with `in` contiguous.
   const auto qdim = geo_.heads * geo_.head_dim;
   layers_.resize(geo_.layers);
@@ -155,6 +164,10 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
         return false;
       if (!BindMatrix(*tensor, slot.target, /*as_f16=*/false, error))
         return false;
+      // Uniform Q4_K -> FQ4 (W4A8) copy for the prefill GEMM. Graceful: a
+      // non-uniform matrix, a misaligned shape or an OOM leaves fq4 null and
+      // the Q8_1 path on `p` as the fallback (decode/verify always use it).
+      if (!RepackFq4(*slot.target, slot.rows, slot.cols, error)) return false;
     }
     struct VSlot {
       std::string_view suffix;
@@ -175,6 +188,13 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
       if (!BindVector(*tensor, slot.target, error)) return false;
     }
   }
+  // Drain the repack stream so a kernel failure is attributed here (not deep
+  // in the first Forward) and log how much of the trunk got the FQ4 copy.
+  if (!Ok(hipStreamSynchronize(stream_), "fq4 repack drain", error))
+    return false;
+  std::fprintf(stderr, "muse fq4: repacked %llu, skipped %llu\n",
+               static_cast<unsigned long long>(fq4_repacked_),
+               static_cast<unsigned long long>(fq4_skipped_));
 
   // KV caches: SWA layers ring, global layers full context. F32 rows of
   // kv_dim (2 KV heads x 128).
@@ -216,8 +236,22 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
       !Scratch(reinterpret_cast<void**>(&up_), n * geo_.ffn * 4, "up") ||
       !Scratch(reinterpret_cast<void**>(&act_), n * geo_.ffn * 4, "act") ||
       !Scratch(&q8_, hip::QuantizedActivationBytes(n, geo_.ffn), "q8 acts") ||
+      !Scratch(&q8_ffn_, hip::QuantizedActivationBytes(n, geo_.ffn),
+               "q8 ffn acts") ||
       !Scratch(reinterpret_cast<void**>(&logits_dev_),
-               geo_.vocab * sizeof(float), "logits"))
+               kMaxVerifyRows * geo_.vocab * sizeof(float), "logits"))
+    return false;
+  // FQ4 W4A8 prefill activation bundles: int8 gs=32 quant of the hidden, ffn
+  // and attention-output widths, one chunk deep (~18 MB total).
+  const auto Fq4Bundle = [&](Fq4Bufs& b, std::uint64_t cols) {
+    return Scratch(reinterpret_cast<void**>(&b.q), n * cols, "fq4 q") &&
+           Scratch(reinterpret_cast<void**>(&b.sx),
+                   n * (cols / 32) * sizeof(float), "fq4 sx") &&
+           Scratch(reinterpret_cast<void**>(&b.xsum),
+                   n * (cols / 256) * sizeof(float), "fq4 xsum");
+  };
+  if (!Fq4Bundle(fq4_h_, geo_.hidden) || !Fq4Bundle(fq4_f_, geo_.ffn) ||
+      !Fq4Bundle(fq4_att_, qdim))
     return false;
   logits_.resize(geo_.vocab);
   return true;
@@ -242,6 +276,14 @@ Runtime::~Runtime() {
     free_all(w.ffn_gate.p);
     free_all(w.ffn_up.p);
     free_all(w.ffn_down.p);
+    free_all(w.q.fq4);
+    free_all(w.k.fq4);
+    free_all(w.v.fq4);
+    free_all(w.gate.fq4);
+    free_all(w.attn_out.fq4);
+    free_all(w.ffn_gate.fq4);
+    free_all(w.ffn_up.fq4);
+    free_all(w.ffn_down.fq4);
     free_all(const_cast<float*>(w.attn_norm));
     free_all(const_cast<float*>(w.q_norm));
     free_all(const_cast<float*>(w.k_norm));
@@ -265,7 +307,19 @@ Runtime::~Runtime() {
   free_all(up_);
   free_all(act_);
   free_all(q8_);
+  free_all(q8_ffn_);
+  free_all(fq4_h_.q);
+  free_all(fq4_h_.sx);
+  free_all(fq4_h_.xsum);
+  free_all(fq4_f_.q);
+  free_all(fq4_f_.sx);
+  free_all(fq4_f_.xsum);
+  free_all(fq4_att_.q);
+  free_all(fq4_att_.sx);
+  free_all(fq4_att_.xsum);
+  free_all(fq4_uniform_);
   free_all(logits_dev_);
+  free_all(tap_feat_);
   if (stream_ != nullptr) (void)hipStreamDestroy(stream_);
 }
 
@@ -348,6 +402,56 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
   return true;
 }
 
+bool Runtime::RepackFq4(Mat& m, std::uint64_t rows, std::uint64_t cols,
+                        std::string* error) {
+  // Only the packed Q4_K trunk matrices repack. F16, unbound, misaligned
+  // shapes and non-uniform blocks are silently left on the Q8_1 path on `p`.
+  if (m.t != core::GgmlType::kQ4_K || m.p == nullptr || rows % 16 != 0 ||
+      cols % 256 != 0)
+    return true;
+  if (!Ok(hipMemsetAsync(fq4_uniform_, 0, sizeof(std::int32_t), stream_),
+            "fq4 flag init", error))
+    return false;
+  if (!fq4_check_q4k(m.p, static_cast<std::uint32_t>(rows),
+                     static_cast<std::uint32_t>(cols), fq4_uniform_,
+                     stream_)) {
+    Fail(error, "fq4 uniformity check");
+    return false;
+  }
+  std::int32_t flag = 0;
+  if (!Ok(hipMemcpyAsync(&flag, fq4_uniform_, sizeof(flag),
+                        hipMemcpyDeviceToHost, stream_),
+            "fq4 flag readback", error) ||
+      !Ok(hipStreamSynchronize(stream_), "fq4 check sync", error))
+    return false;
+  if (flag != 1) {
+    ++fq4_skipped_;
+    std::fprintf(stderr, "muse fq4: non-uniform, Q8_1 kept (%llu x %llu)\n",
+                 static_cast<unsigned long long>(rows),
+                 static_cast<unsigned long long>(cols));
+    return true;
+  }
+  const std::size_t bytes = FQ4_MAT_BYTES(rows, cols);
+  void* fq = nullptr;
+  if (hipMalloc(&fq, bytes) != hipSuccess) {
+    // Out of memory is not fatal: this matrix stays on the proven Q8_1 path.
+    ++fq4_skipped_;
+    std::fprintf(stderr, "muse fq4: OOM, Q8_1 kept (%llu x %llu)\n",
+                 static_cast<unsigned long long>(rows),
+                 static_cast<unsigned long long>(cols));
+    return true;
+  }
+  m.fq4 = fq;
+  weights_bytes_ += bytes;
+  ++fq4_repacked_;
+  if (!fq4_repack_q4k(m.p, static_cast<std::uint32_t>(rows),
+                      static_cast<std::uint32_t>(cols), m.fq4, stream_)) {
+    Fail(error, "fq4 repack");
+    return false;
+  }
+  return true;
+}
+
 bool Runtime::BindVector(const core::GgufTensorInfo& tensor,
                          const float** device, std::string* error) {
   if (tensor.type != core::GgmlType::kF32) {
@@ -385,7 +489,12 @@ bool Runtime::Gemm(const Mat& w, const float* x, float* y, std::uint32_t m,
 }
 
 bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
-                      std::uint32_t position, std::string* error) {
+                      std::uint32_t position, std::string* error,
+                      std::size_t score_rows) {
+  if (score_rows > kMaxVerifyRows || score_rows > n) {
+    Fail(error, "scored rows out of range");
+    return false;
+  }
   if (n == 0 || n > kPrefillChunk) {
     Fail(error, "chunk size out of range");
     return false;
@@ -402,6 +511,35 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
   const auto H = geo_.hidden;
   const auto F = geo_.ffn;
   const auto qdim = geo_.heads * geo_.head_dim;
+  const bool pre = n > 1;
+  // FQ4 W4A8 GEMMs are prefill-only: decode (n=1) and verify (n<=17) stay on
+  // the proven bit-identical Q8_1 path. n>=32 matches the MH attention kernel.
+  const bool fq4_pre = n >= 32;
+  const std::size_t rows = score_rows != 0 ? score_rows : 1;
+  const std::size_t tap_width =
+      tap_slots_.empty()
+          ? 0
+          : geo_.hidden * (1 + *std::max_element(tap_slots_.begin(),
+                            tap_slots_.end()));
+  const bool fused_norm_quant = hip::IsFusedRMSNormQuantizeQ8_1Supported(H);
+  // Prefill only: norm a row and quantize it for the Q8_1 GEMM path in one
+  // pass per projection group (decode uses the FP32 GEMV path).
+  const auto pre_norm_quant = [&](const float* src, const float* w,
+                                  void* q8_out) {
+    if (fused_norm_quant) {
+      hip::LaunchBatchedFusedRMSNormQuantizeQ8_1(
+          src, nullptr, w, nullptr, q8_out, n, H, geo_.norm_epsilon, stream_);
+    } else {
+      KRmsNorm32(src, w, xn_, geo_.norm_epsilon,
+                 static_cast<std::uint32_t>(n), H, stream_);
+      hip::LaunchQuantizeActivationQ8_1FromFp32(xn_, q8_out, n, H, stream_);
+    }
+  };
+  const auto pre_gemm = [&](const Mat& w, const void* q8_x, float* y,
+                            std::uint32_t m, std::uint32_t k) {
+    hip::LaunchBatchedQuantGEMMPreQuantized(w.t, w.p, q8_x, y, n, m, k,
+                                            stream_);
+  };
   float* hc = h0_;
   float* hn = h1_;
 
@@ -410,17 +548,49 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
   for (std::uint32_t l = 0; l < geo_.layers; ++l) {
     const Layer& w = layers_[l];
     const bool swa = geo_.swa[l] != 0;
-    KRmsNorm32(hc, w.attn_norm, xn_, geo_.norm_epsilon,
-               static_cast<std::uint32_t>(n), H, stream_);
-    if (!Gemm(w.q, xn_, q_, qdim, static_cast<std::uint32_t>(n), H, error))
-      return false;
-    if (!Gemm(w.k, xn_, k_, kv_dim_, static_cast<std::uint32_t>(n), H, error))
-      return false;
-    if (!Gemm(w.v, xn_, v_, kv_dim_, static_cast<std::uint32_t>(n), H, error))
-      return false;
-    if (!Gemm(w.gate, xn_, gate_, qdim, static_cast<std::uint32_t>(n), H,
-              error))
-      return false;
+    if (fq4_pre && w.q.fq4 && w.k.fq4 && w.v.fq4 && w.gate.fq4) {
+      // W4A8: one int8 quantization of the normed rows feeds all four
+      // projections through a single multi-slice GEMM (no FP32 activation).
+      const Fq4Act a = {fq4_h_.q,    fq4_h_.sx, fq4_h_.xsum, H,
+                        static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      if (!fq4_rms_quant(hc, H, w.attn_norm, geo_.norm_epsilon,
+                         static_cast<std::uint32_t>(n), H, nullptr, 0, &a,
+                         stream_)) {
+        Fail(error, "fq4 attn rms_quant");
+        return false;
+      }
+      const Fq4Out outs[4] = {
+          {w.q.fq4, qdim, q_, qdim},      {w.k.fq4, kv_dim_, k_, kv_dim_},
+          {w.v.fq4, kv_dim_, v_, kv_dim_}, {w.gate.fq4, qdim, gate_, qdim},
+      };
+      if (!fq4_mat_multi(outs, 4, H, &a, static_cast<std::uint32_t>(n),
+                         stream_)) {
+        Fail(error, "fq4 qkvg mat_multi");
+        return false;
+      }
+    } else if (pre) {
+      // One activation quantization feeds q/k/v/gate: all four read the same
+      // normed rows.
+      pre_norm_quant(hc, w.attn_norm, q8_);
+      pre_gemm(w.q, q8_, q_, qdim, H);
+      pre_gemm(w.k, q8_, k_, kv_dim_, H);
+      pre_gemm(w.v, q8_, v_, kv_dim_, H);
+      pre_gemm(w.gate, q8_, gate_, qdim, H);
+    } else {
+      KRmsNorm32(hc, w.attn_norm, xn_, geo_.norm_epsilon,
+                 static_cast<std::uint32_t>(n), H, stream_);
+      if (!Gemm(w.q, xn_, q_, qdim, static_cast<std::uint32_t>(n), H, error))
+        return false;
+      if (!Gemm(w.k, xn_, k_, kv_dim_, static_cast<std::uint32_t>(n), H,
+                error))
+        return false;
+      if (!Gemm(w.v, xn_, v_, kv_dim_, static_cast<std::uint32_t>(n), H,
+                error))
+        return false;
+      if (!Gemm(w.gate, xn_, gate_, qdim, static_cast<std::uint32_t>(n), H,
+                error))
+        return false;
+    }
     KQkNormRope(q_, k_, w.q_norm, w.k_norm, rope_inv_, geo_.norm_epsilon,
                 position, swa ? 1 : 0, static_cast<std::uint32_t>(n),
                 geo_.heads, geo_.kv_heads, geo_.head_dim, stream_);
@@ -429,39 +599,122 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
     KAttn(q_, kv_all_k_[l], kv_all_v_[l], gate_, att_, swa ? 1 : 0, ring_rows_,
           geo_.sliding_window, position, static_cast<std::uint32_t>(n),
           geo_.heads, geo_.kv_heads, geo_.head_dim, attn_scale_, stream_);
-    if (!Gemm(w.attn_out, att_, y_, H, static_cast<std::uint32_t>(n), qdim,
-              error))
+    if (fq4_pre && w.attn_out.fq4) {
+      const Fq4Act a = {fq4_att_.q, fq4_att_.sx, fq4_att_.xsum, qdim,
+                        static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      if (!fq4_quant_x(att_, qdim, static_cast<std::uint32_t>(n), qdim, &a,
+                       stream_)) {
+        Fail(error, "fq4 attn_out quant");
+        return false;
+      }
+      if (!fq4_mat(w.attn_out.fq4, H, qdim, &a, static_cast<std::uint32_t>(n),
+                   y_, H, stream_)) {
+        Fail(error, "fq4 attn_out mat");
+        return false;
+      }
+    } else if (!Gemm(w.attn_out, att_, y_, H, static_cast<std::uint32_t>(n),
+                     qdim, error)) {
       return false;
+    }
     KAddNorm(y_, hc, w.post_attn_norm, hn, kPostNormEpsilon,
              static_cast<std::uint32_t>(n), H, stream_);
-    KRmsNorm32(hn, w.ffn_norm, xn2_, geo_.norm_epsilon,
-               static_cast<std::uint32_t>(n), H, stream_);
-    if (!Gemm(w.ffn_gate, xn2_, ga_, F, static_cast<std::uint32_t>(n), H,
-              error))
-      return false;
-    if (!Gemm(w.ffn_up, xn2_, up_, F, static_cast<std::uint32_t>(n), H, error))
-      return false;
-    KSwiGLU(ga_, up_, act_,
-            static_cast<std::uint64_t>(n) * F, stream_);
-    if (!Gemm(w.ffn_down, act_, y2_, H, static_cast<std::uint32_t>(n), F,
-              error))
-      return false;
+    if (fq4_pre && w.ffn_gate.fq4 && w.ffn_up.fq4 && w.ffn_down.fq4) {
+      // W4A8: norm+quantize once, fused gate/up/SwiGLU straight into the
+      // ffn_down int8 activation, then the down projection. No FP32 gate/up
+      // round trip and no separate SwiGLU launch.
+      const Fq4Act ah = {fq4_h_.q, fq4_h_.sx, fq4_h_.xsum, H,
+                         static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      const Fq4Act af = {fq4_f_.q, fq4_f_.sx, fq4_f_.xsum, F,
+                         static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      if (!fq4_rms_quant(hn, H, w.ffn_norm, geo_.norm_epsilon,
+                         static_cast<std::uint32_t>(n), H, nullptr, 0, &ah,
+                         stream_)) {
+        Fail(error, "fq4 ffn rms_quant");
+        return false;
+      }
+      if (!fq4_gate_up_swiglu(w.ffn_gate.fq4, w.ffn_up.fq4, F, H, &ah,
+                              static_cast<std::uint32_t>(n), &af, stream_)) {
+        Fail(error, "fq4 gate_up_swiglu");
+        return false;
+      }
+      if (!fq4_mat(w.ffn_down.fq4, H, F, &af, static_cast<std::uint32_t>(n),
+                   y2_, H, stream_)) {
+        Fail(error, "fq4 ffn_down mat");
+        return false;
+      }
+    } else if (pre) {
+      // gate/up share one norm+quantize; SwiGLU quantizes straight into the
+      // ffn_down activation layout (no FP32 activation round trip).
+      pre_norm_quant(hn, w.ffn_norm, q8_);
+      pre_gemm(w.ffn_gate, q8_, ga_, F, H);
+      pre_gemm(w.ffn_up, q8_, up_, F, H);
+      hip::LaunchBatchedFusedSwiGLUQuantizeQ8_1(ga_, up_, q8_ffn_, n, F,
+                                                stream_);
+      pre_gemm(w.ffn_down, q8_ffn_, y2_, H, F);
+    } else {
+      KRmsNorm32(hn, w.ffn_norm, xn2_, geo_.norm_epsilon,
+                 static_cast<std::uint32_t>(n), H, stream_);
+      if (!Gemm(w.ffn_gate, xn2_, ga_, F, static_cast<std::uint32_t>(n), H,
+                error))
+        return false;
+      if (!Gemm(w.ffn_up, xn2_, up_, F, static_cast<std::uint32_t>(n), H,
+                error))
+        return false;
+      KSwiGLU(ga_, up_, act_, static_cast<std::uint64_t>(n) * F, stream_);
+      if (!Gemm(w.ffn_down, act_, y2_, H, static_cast<std::uint32_t>(n), F,
+                error))
+        return false;
+    }
     KAddNorm(y2_, hn, w.post_ffw_norm, hc, kPostNormEpsilon,
              static_cast<std::uint32_t>(n), H, stream_);
+    if (tap_width != 0 && tap_slots_[l] >= 0 &&
+        !Ok(hipMemcpy2DAsync(
+                tap_feat_ + static_cast<std::size_t>(tap_slots_[l]) * H,
+                tap_width * sizeof(float), hc, H * sizeof(float),
+                H * sizeof(float), n, hipMemcpyDeviceToDevice, stream_),
+            "tap copy", error))
+      return false;
   }
 
-  // Head on the last row only: its logits are the sampling frontier.
-  KRmsNorm32(hc + (n - 1) * H, output_norm_, xn_, geo_.norm_epsilon, 1, H,
-             stream_);
-  if (!Gemm(output_, xn_, logits_dev_, geo_.vocab, 1, H, error)) return false;
-  KSoftcap(logits_dev_, geo_.logit_scale, geo_.logit_softcapping, geo_.vocab,
-           stream_);
+  // Head: the last row only is the sampling frontier, unless verify asked for
+  // the last `rows` rows.
+  KRmsNorm32(hc + (n - rows) * H, output_norm_, xn_, geo_.norm_epsilon,
+             static_cast<std::uint32_t>(rows), H, stream_);
+  if (!Gemm(output_, xn_, logits_dev_, geo_.vocab,
+            static_cast<std::uint32_t>(rows), H, error))
+    return false;
+  KSoftcap(logits_dev_, geo_.logit_scale, geo_.logit_softcapping,
+           static_cast<std::uint64_t>(rows) * geo_.vocab, stream_);
+  logits_.resize(rows * geo_.vocab);
   if (!Ok(hipMemcpyAsync(logits_.data(), logits_dev_,
                          logits_.size() * sizeof(float),
                          hipMemcpyDeviceToHost, stream_),
-           "logits download", error))
+          "logits download", error))
     return false;
   return Ok(hipStreamSynchronize(stream_), "forward sync", error);
+}
+
+bool Runtime::EnableTaps(const std::vector<int>& slots, std::string* error) {
+  if (!tap_slots_.empty() || slots.size() != geo_.layers) {
+    Fail(error, "tap slots do not match the trunk");
+    return false;
+  }
+  std::size_t width = 0;  // tap count; slots must be 0..width-1 or -1
+  for (const int slot : slots)
+    if (slot >= 0) ++width;
+  std::fprintf(stderr, "muse EnableTaps: slots %zu layers %u width %zu first %d\n", slots.size(), geo_.layers, width, slots.empty() ? -9 : slots[0]);
+  for (const int slot : slots) {
+    if (slot < -1 || slot >= static_cast<int>(width)) {
+      Fail(error, "tap slot out of range");
+      return false;
+    }
+  }
+  tap_slots_ = slots;
+  const std::size_t bytes = kPrefillChunk * geo_.hidden * width *
+                            sizeof(float);
+  if (!Ok(hipMalloc(&tap_feat_, bytes), "tap scratch", error)) return false;
+  scratch_bytes_ += bytes;
+  return Ok(hipMemset(tap_feat_, 0, bytes), "tap clear", error);
 }
 
 }  // namespace gufo::models::muse_glimmer

@@ -22,6 +22,10 @@ namespace gufo::models::muse_glimmer {
 struct Mat {
   void* p{nullptr};
   core::GgmlType t{core::GgmlType::kF16};
+  /// FQ4 (uniform gs=256 fractional INT4) repack for the W4A8 prefill GEMM.
+  /// Null when the matrix is not Q4_K, not uniform, or out of memory: the
+  /// Q8_1 WMMA path on `p` stays the fallback. Decode/verify never read this.
+  void* fq4{nullptr};
 };
 
 /// Prompt tokens per Forward call (cancellation point; also sizes the SWA
@@ -31,6 +35,9 @@ inline constexpr std::size_t kPrefillChunk = 512;
 /// Post-attention / post-FFN norm epsilon. Fixed by the architecture
 /// (MG_POST_NORM_EPS); the pre-norm epsilon comes from the GGUF metadata.
 inline constexpr float kPostNormEpsilon = 1e-8F;
+
+/// Scored rows per Forward call at most (draft verify: anchor + drafts).
+inline constexpr std::size_t kMaxVerifyRows = 17;
 
 class Runtime {
  public:
@@ -48,11 +55,18 @@ class Runtime {
   /// stay resident; a restarted sequence simply rewrites rows from 0.
   void Reset() noexcept {}
 
-  /// Runs `n` (<= kPrefillChunk) tokens from absolute `position` through the
-  /// trunk, writes their KV rows and leaves the soft-capped, scaled logits of
-  /// the LAST token in Logits(). Synchronizes before returning.
+  /// Forward runs `n` tokens through the trunk and writes their KV rows.
+  /// score_rows > 0 (<= kMaxVerifyRows): the last `score_rows` tokens are all
+  /// scored instead and Logits() = [score_rows][vocab] (speculative verify).
   bool Forward(const std::int32_t* tokens, std::size_t n,
-               std::uint32_t position, std::string* error);
+               std::uint32_t position, std::string* error,
+               std::size_t score_rows = 0);
+
+  /// DFlash context taps: per trunk layer, feature slot or -1. Afterwards
+  /// Forward leaves the residual after each tapped layer in Taps()
+  /// ([n][ntaps * hidden]) for its last call.
+  bool EnableTaps(const std::vector<int>& slots, std::string* error);
+  [[nodiscard]] const float* Taps() const noexcept { return tap_feat_; }
 
   /// Diagnostics driver switch: Forward prints per-layer hidden-state stats
   /// (min/max/NaN of row 0) and the top-5 logits. Off in serving.
@@ -71,6 +85,8 @@ class Runtime {
   }
 
  private:
+  friend class DFlash;
+
   struct Layer {
     Mat q, k, v, gate, attn_out, ffn_gate, ffn_up, ffn_down;
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr,
@@ -86,6 +102,13 @@ class Runtime {
   /// F32 vector -> device copy.
   bool BindVector(const core::GgufTensorInfo& tensor, const float** device,
                   std::string* error);
+  /// Repacks a bound Q4_K matrix into an FQ4 (W4A8) copy when every 256-col
+  /// block is uniform. Graceful no-op (leaves Mat::fq4 null, old path used)
+  /// when the matrix is not Q4_K, dims are misaligned, the check/repack fails,
+  /// or the device is out of memory. `rows`/`cols` are the fq4 orientation
+  /// (out features / in features).
+  bool RepackFq4(Mat& m, std::uint64_t rows, std::uint64_t cols,
+                 std::string* error);
   /// y[n][m] = x[n][k] @ W[m][k]^T, F32 activations out.
   bool Gemm(const Mat& weight, const float* x, float* y, std::uint32_t m,
             std::uint32_t n, std::uint32_t k, std::string* error) const;
@@ -109,8 +132,23 @@ class Runtime {
       *gate_{nullptr}, *y_{nullptr}, *y2_{nullptr}, *ga_{nullptr},
       *up_{nullptr}, *xn_{nullptr}, *xn2_{nullptr}, *att_{nullptr},
       *act_{nullptr}, *logits_dev_{nullptr};
-  void* q8_{nullptr};  // Q8_1 activation blocks for the prefill GEMM path
+  void *q8_{nullptr}, *q8_ffn_{nullptr};  // Q8_1 activations: hidden and ffn width
+  // FQ4 W4A8 prefill activation bundles, sized for kPrefillChunk rows. Each
+  // is {int8 q[n][cols], f32 sx[n][cols/32], f32 xsum[n][cols/256]}; the
+  // Fq4Act view is built in runtime.cpp with cap_rows = kPrefillChunk.
+  struct Fq4Bufs {
+    int8_t* q{nullptr};
+    float* sx{nullptr};
+    float* xsum{nullptr};
+  };
+  Fq4Bufs fq4_h_,    // hidden width (attn/ffn pre-norm quant)
+      fq4_f_,        // ffn width (gate_up_swiglu output)
+      fq4_att_;      // qdim width (attention output quant)
+  int32_t* fq4_uniform_{nullptr};  // reusable device flag for fq4_check_q4k
+  std::uint64_t fq4_repacked_{0}, fq4_skipped_{0};  // load-time tally
   std::vector<float> logits_;  // host mirror of logits_dev_
+  std::vector<int> tap_slots_;
+  float* tap_feat_{nullptr};  // [kPrefillChunk][ntaps * hidden]
 
   std::uint64_t weights_bytes_{0};
   std::uint64_t kv_bytes_{0};

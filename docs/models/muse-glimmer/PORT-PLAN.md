@@ -390,8 +390,11 @@ llama.cpp `kind:"muse"` console wiring is DEFERRED/superseded.)
   measured ~34-40 tok/s prefill including short-prompt overhead; decode matches the live figure.
 
 ### Known limits / next
-- Text-only; no vision/mmproj, DFlash-2 speculative drafting, or validated tool-call/ATEM execution
-  yet (Stage 2/3 items). Streaming responses follow the existing server shape (no usage object).
+- Text-only; no vision/mmproj or DFlash-2 speculative drafting yet (Stage 2/3 items).
+  Streaming responses follow the existing server shape (no usage object).
+- Tool calls: Harmony/ATEM output (`<atem:function_calls>`) is parsed into OpenAI `tool_calls`
+  (`ParseAtemCalls` in `src/cli/serve/openai_chat.cpp`); string parameters keep their bytes and
+  other types are typed by the advertised schema.
 - No bit-exactness guarantee against llama.cpp; q4 image outputs agree on raw completions but can
   diverge on longer reasoning at temperature 0.
 - Next: Stage 2 perf items (paged Q4_1 KV, OsmosLedger, DFlash-2), then Stage 3 vision.

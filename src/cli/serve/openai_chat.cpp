@@ -52,10 +52,10 @@ struct ParsedGeneration {
   bool hide_tool_markup{false};
 };
 
-constexpr std::array<std::string_view, 7> kToolMarkers{
+constexpr std::array<std::string_view, 8> kToolMarkers{
     "<tool_call>",          "<｜DSML｜tool_calls｜>", "<｜DSML｜tool_calls>",
     "<DSML｜tool_calls｜>", "<DSML｜tool_calls>",     "<tool_calls｜>",
-    "<tool_calls>",
+    "<tool_calls>",         "<atem:function_calls>",
 };
 
 long long Now() {
@@ -1269,6 +1269,96 @@ void ParseDsmlCalls(std::string_view text, std::vector<ParsedToolCall>* calls) {
   }
 }
 
+// Muse-Glimmer's Harmony/ATEM calls. Parameters carry no type marker, and the
+// template tells the model that string values are not stripped, so a string
+// keeps its bytes; every other type is JSON, typed by the advertised schema.
+void ParseAtemCalls(std::string_view text,
+                    std::span<const tokenization::ChatTool> tools,
+                    std::vector<ParsedToolCall>* calls) {
+  constexpr std::string_view kInvokeStart = "<atem:invoke";
+  constexpr std::string_view kInvokeEnd = "</atem:invoke>";
+  constexpr std::string_view kParameterStart = "<atem:parameter";
+  constexpr std::string_view kParameterEnd = "</atem:parameter>";
+
+  std::size_t cursor = 0;
+  while ((cursor = text.find(kInvokeStart, cursor)) != std::string_view::npos) {
+    const std::size_t tag_end = text.find('>', cursor);
+    const std::size_t invoke_end = tag_end == std::string_view::npos
+                                       ? std::string_view::npos
+                                       : text.find(kInvokeEnd, tag_end);
+    if (invoke_end == std::string_view::npos) {
+      break;  // An explicit stop can interrupt the call before its closer.
+    }
+    ParsedToolCall call;
+    call.name = Attribute(text.substr(cursor, tag_end - cursor + 1), "name")
+                    .value_or("");
+    std::optional<json::Value> schema;
+    for (const auto& tool : tools) {
+      if (tool.name == call.name)
+        schema = TryParseJson(tool.parameters_json);
+    }
+    bool valid = !call.name.empty();
+    std::size_t parameter_cursor = tag_end + 1;
+    while (valid) {
+      const std::size_t parameter_start =
+          text.find(kParameterStart, parameter_cursor);
+      if (parameter_start == std::string_view::npos ||
+          parameter_start >= invoke_end) {
+        break;
+      }
+      const std::size_t parameter_tag_end = text.find('>', parameter_start);
+      const std::size_t parameter_end =
+          parameter_tag_end == std::string_view::npos
+              ? std::string_view::npos
+              : text.find(kParameterEnd, parameter_tag_end);
+      if (parameter_end == std::string_view::npos ||
+          parameter_end > invoke_end) {
+        valid = false;
+        break;
+      }
+      const auto name = Attribute(
+          text.substr(parameter_start, parameter_tag_end - parameter_start + 1),
+          "name");
+      if (!name.has_value()) {
+        valid = false;
+        break;
+      }
+      const std::string_view value = text.substr(
+          parameter_tag_end + 1, parameter_end - parameter_tag_end - 1);
+      const auto* properties = schema ? schema->find("properties") : nullptr;
+      const auto* property = properties ? properties->find(*name) : nullptr;
+      const bool is_string =
+          property == nullptr ||
+          SchemaAccepts(*property, json::Value(std::string(value)));
+      std::string raw(is_string ? value : Trim(value));
+      if (!is_string) {
+        const auto parsed = TryParseJson(raw);
+        if (!parsed || !SchemaAccepts(*property, *parsed)) {
+          valid = false;
+          break;
+        }
+      }
+      // As for Qwen calls: drop an identical repeat and reject a conflicting
+      // one instead of letting the last value win.
+      const auto previous = std::ranges::find(
+          call.arguments, *name, [](const auto& arg) { return arg.name; });
+      if (previous == call.arguments.end()) {
+        call.arguments.push_back(
+            {.name = *name, .value = std::move(raw), .is_string = is_string});
+      } else if (previous->value != raw || previous->is_string != is_string) {
+        valid = false;
+        break;
+      }
+      parameter_cursor = parameter_end + kParameterEnd.size();
+    }
+    if (valid) {
+      call.id = RandomId("call_");
+      calls->push_back(std::move(call));
+    }
+    cursor = invoke_end + kInvokeEnd.size();
+  }
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -1352,6 +1442,7 @@ ParsedGeneration ParseGeneration(
     const std::string text_from_tools = parsed.text.substr(marker);
     ParseQwenCalls(text_from_tools, tools, &parsed.tool_calls);
     ParseDsmlCalls(text_from_tools, &parsed.tool_calls);
+    ParseAtemCalls(text_from_tools, tools, &parsed.tool_calls);
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });

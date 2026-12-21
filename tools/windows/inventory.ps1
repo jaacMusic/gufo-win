@@ -250,6 +250,13 @@ function New-GufoRecord($File, [string]$Repo, [string]$Snapshot, $Header, [int64
     $record.Family = "a3b"
     $record.HasMtp = $nextn -gt 0
     $record.MatchName = ConvertTo-GufoMatchName $name
+  } elseif ($arch -eq "muse-glimmer") {
+    # Muse Glimmer 1.5 30B: no header general.name, so $name is the file stem
+    # and the DFlash2 sidecars (base_model name "Muse Glimmer 1.5 30B") match
+    # it by prefix. Drafts ride in the model's own MTP\ directory.
+    $record.Kind = "target"
+    $record.Family = "muse"
+    $record.MatchName = ConvertTo-GufoMatchName $name
   } else {
     $record.Note = if ($arch) { "architecture '$arch' is not served by gufo on Windows" } else { "no architecture in the header" }
   }
@@ -273,6 +280,15 @@ function Get-GufoFamilyInfo([string]$Family) {
       Title = "Qwen3.6-35B-A3B"; ServedName = "a3b"; DefaultContext = 131072
       Download = 'hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf; hf download unsloth/Qwen3.6-35B-A3B-GGUF mmproj-BF16.gguf'
       DraftDownload = 'hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf'
+      Overhead = 3.0 } }
+    "muse" { @{
+      Title = "Muse-Glimmer-1.5-30B"; ServedName = "unsloth/Muse-Glimmer-1.5-30B"; DefaultContext = 32768
+      # Served id per owner request 2026-12-20 (files themselves live in the
+      # meta-models repo per the sidecar's base_model.0.repo_url — download
+      # hints below keep that repo). Measured best context: 32K (native is 1M).
+      # Official INT4 pair is the measured-faster default (see PERF-RESEARCH.md 1.1).
+      Download = 'hf download meta-models/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'
+      DraftDownload = 'hf download meta-models/Muse-Glimmer-1.5-30B-GGUF MTP/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'
       Overhead = 3.0 } }
   }
 }
@@ -316,6 +332,9 @@ function Get-GufoCompanions($Target, $All, [string]$Kind) {
         ($candidate.MatchName.StartsWith($Target.MatchName) -or $Target.MatchName.StartsWith($candidate.MatchName))) { $score += 50 }
     if ($candidate.FileName -match "(?i)shared") { $score += 10 }
     if ($candidate.Quant -match "Q8_0") { $score += 5 }
+    # The sidecar in the trunk's own quantization wins over Q8_0 tie-breaks
+    # (Muse ships an INT4 drafter next to the INT4 trunk).
+    if ($candidate.Quant -and $candidate.Quant -eq $Target.Quant) { $score += 60 }
     if ($Kind -ne "mtp" -and $score -lt 50) { continue }
     if ($Kind -eq "mmproj" -and [int](Get-HeaderValue $candidate.Header "general.file_type" 32) -ne 32) { continue }
     [pscustomobject]@{ Record = $candidate; Score = $score }
