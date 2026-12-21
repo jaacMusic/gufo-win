@@ -146,6 +146,10 @@ class Runtime {
       fq4_att_;      // qdim width (attention output quant)
   int32_t* fq4_uniform_{nullptr};  // reusable device flag for fq4_check_q4k
   std::uint64_t fq4_repacked_{0}, fq4_skipped_{0};  // load-time tally
+  // Partial pool for the libosmos GQA-16 WMMA prefill attention (split-chunk
+  // softmax states); null keeps the scalar attention kernels.
+  void* attn_scratch_{nullptr};
+  std::uint64_t attn_scratch_bytes_{0};
   std::vector<float> logits_;  // host mirror of logits_dev_
   std::vector<int> tap_slots_;
   float* tap_feat_{nullptr};  // [kPrefillChunk][ntaps * hidden]

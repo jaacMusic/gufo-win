@@ -19,13 +19,15 @@ add_library(gufo_muse_glimmer STATIC EXCLUDE_FROM_ALL
   fq4/kernels/mm.hip
   fq4/kernels/mv.hip
   fq4/kernels/quant.hip
+  fq4/kernels/attn_mg16.hip
   fq4/src/model/qtype.c)
 set_source_files_properties(kernels.hip PROPERTIES LANGUAGE HIP)
 # FQ4/W4A8 closure (ported from libosmos, parity-proven on gfx1151:
 # docs/models/muse-glimmer/PERF-RESEARCH.md). Determinism contract needs
 # -ffp-contract=off on exactly these TUs (the library default -O3 stays).
 foreach (_fq4_tu fq4/kernels/fq4.hip fq4/kernels/mm.hip
-                 fq4/kernels/mv.hip fq4/kernels/quant.hip)
+                 fq4/kernels/mv.hip fq4/kernels/quant.hip
+                 fq4/kernels/attn_mg16.hip)
   set_source_files_properties(${_fq4_tu} PROPERTIES
     LANGUAGE HIP COMPILE_OPTIONS "-ffp-contract=off")
 endforeach()

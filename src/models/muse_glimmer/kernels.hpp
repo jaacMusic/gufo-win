@@ -43,11 +43,30 @@ void KKvWrite(const float* k, const float* v, void* k_base, void* v_base,
 /// Gated GQA attention. att[i][h*hd+d] =
 ///   (sum_t softmax(q.k/sqrt(hd)) * v)[d] * sigmoid(gate[i][h*hd+d]).
 /// SWA layers attend [pos-window+1, pos]; global layers [0, pos].
+/// `scratch`/`scratch_bytes` size the WMMA core's split-chunk partial pool
+/// (null keeps the scalar kernels); the pinned 32/2/128 geometry at n >= 32
+/// runs the ported libosmos GQA-16 WMMA kernel when scratch is given.
 void KAttn(const float* q, const void* k_base, const void* v_base,
            const float* gate, float* att, int swa, std::uint32_t ring_rows,
            std::uint32_t window, std::uint32_t pos_base, std::uint32_t n,
            std::uint32_t heads, std::uint32_t kv_heads,
-           std::uint32_t head_dim, float scale, hipStream_t stream);
+           std::uint32_t head_dim, float scale, void* scratch,
+           std::uint64_t scratch_bytes, hipStream_t stream);
+
+/// Partial-pool bytes the WMMA attention core wants for a step of `max_tokens`
+/// queries over `max_keys` (capped by the caller; a smaller pool still runs,
+/// flushing more often).
+std::uint64_t KAttnWmmaScratchBytes(std::uint32_t max_tokens, std::uint32_t heads,
+                                    std::uint32_t max_keys, std::uint32_t window);
+
+/// One KAttn step on the WMMA core; false when the geometry is unsupported or
+/// the launch failed (nothing written).
+bool KAttnWmma(const float* q, const float* k_base, const float* v_base,
+               const float* gate, float* att, int swa, std::uint32_t ring_rows,
+               std::uint32_t window, std::uint32_t pos_base, std::uint32_t n,
+               std::uint32_t heads, std::uint32_t kv_heads,
+               std::uint32_t head_dim, float scale, void* scratch,
+               std::uint64_t scratch_bytes, hipStream_t stream);
 
 /// out[i] = silu(ga[i]) * up[i].
 void KSwiGLU(const float* ga, const float* up, float* out,

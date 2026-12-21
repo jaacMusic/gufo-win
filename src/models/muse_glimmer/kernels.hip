@@ -487,12 +487,19 @@ void KAttn(const float* q, const void* k_base, const void* v_base,
            const float* gate, float* att, int swa, std::uint32_t ring_rows,
            std::uint32_t window, std::uint32_t pos_base, std::uint32_t n,
            std::uint32_t heads, std::uint32_t kv_heads,
-           std::uint32_t head_dim, float scale, hipStream_t stream) {
-  // Multi-head path for prefill-sized batches: one block per (row, KV head)
-  // reuses each K/V row across the 16 query heads that share it. Decode and
-  // verify keep the per-(row, head) kernel, whose 32 blocks per row give a
-  // single query row more parallelism.
+           std::uint32_t head_dim, float scale, void* scratch,
+           std::uint64_t scratch_bytes, hipStream_t stream) {
+  // WMMA core for prefill-sized batches of the pinned geometry: tensor-core
+  // scores over the 16 query heads sharing a KV head, split-chunk softmax with
+  // a merge pass. The scalar kernels below stay for decode/verify (n < 32) and
+  // as the fallback if the core refuses the step.
   if (n >= 32 && head_dim == 128 && heads == 32 && kv_heads == 2) {
+    if (scratch != nullptr &&
+        KAttnWmma(q, static_cast<const float*>(k_base),
+                  static_cast<const float*>(v_base), gate, att, swa, ring_rows,
+                  window, pos_base, n, heads, kv_heads, head_dim, scale, scratch,
+                  scratch_bytes, stream))
+      return;
     AttnKernelMH<kAttnWarps, 4><<<dim3(n, kv_heads), kAttnWarps * 32, 0,
         stream>>>(q, static_cast<const float*>(k_base),
                   static_cast<const float*>(v_base), gate, att, swa, ring_rows,

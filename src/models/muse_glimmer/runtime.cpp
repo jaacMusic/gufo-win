@@ -253,6 +253,16 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
   if (!Fq4Bundle(fq4_h_, geo_.hidden) || !Fq4Bundle(fq4_f_, geo_.ffn) ||
       !Fq4Bundle(fq4_att_, qdim))
     return false;
+  // WMMA prefill attention partial pool. The libosmos sizing formula scales
+  // with the context; cap it and let the core flush more often when the pool
+  // is smaller than the formula wants (flushing stays correct, just costs
+  // extra launches at very deep contexts).
+  attn_scratch_bytes_ = std::min<std::uint64_t>(
+      KAttnWmmaScratchBytes(kPrefillChunk, geo_.heads, limit_,
+                            geo_.sliding_window),
+      96ULL << 20);
+  if (!Scratch(&attn_scratch_, attn_scratch_bytes_, "attn wmma scratch"))
+    return false;
   logits_.resize(geo_.vocab);
   return true;
 }
@@ -306,6 +316,7 @@ Runtime::~Runtime() {
   free_all(ga_);
   free_all(up_);
   free_all(act_);
+  free_all(attn_scratch_);
   free_all(q8_);
   free_all(q8_ffn_);
   free_all(fq4_h_.q);
@@ -598,7 +609,8 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
              position, static_cast<std::uint32_t>(n), kv_dim_, stream_);
     KAttn(q_, kv_all_k_[l], kv_all_v_[l], gate_, att_, swa ? 1 : 0, ring_rows_,
           geo_.sliding_window, position, static_cast<std::uint32_t>(n),
-          geo_.heads, geo_.kv_heads, geo_.head_dim, attn_scale_, stream_);
+          geo_.heads, geo_.kv_heads, geo_.head_dim, attn_scale_,
+          attn_scratch_, attn_scratch_bytes_, stream_);
     if (fq4_pre && w.attn_out.fq4) {
       const Fq4Act a = {fq4_att_.q, fq4_att_.sx, fq4_att_.xsum, qdim,
                         static_cast<std::uint32_t>(kPrefillChunk), nullptr};
