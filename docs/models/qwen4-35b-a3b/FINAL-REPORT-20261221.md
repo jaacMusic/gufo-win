@@ -62,10 +62,16 @@ MTP tg128 **83.20 ± 1.51 → 94.81 ± 1.54 / 94.37 ± 1.17 (+13.7%)**, AR tg128
   start), not attributable to E1's +50 MiB requantization.
 
 **Workload coverage:** short (pp1 20.9 / pp128 1034 / pp512 2144 / pp1024
-2667 t/s), medium (pp2048), long (pp32768 = 2974 t/s), context depths (d8192,
-d32768), generation lengths (16/128/512), and serving concurrency C=1–8 at
-sessions=1/2/4 (§A.1). **Not measured** (pre-existing gaps, kept honest):
-131K/262K prefill, llama.cpp comparison, engine peak-VRAM high-water counter.
+2667 t/s), medium (pp2048), long (pp32768 = 2974 t/s), **very long
+(pp131072 = 2853.30 t/s = 95.9% of the pp2048 rate → TTFT@131K ≈ 45.9 s,
+tg16 61.00 — no decode degradation at depth; F6 probe)**, context depths
+(d8192, d32768), generation lengths (16/128/512), serving concurrency C=1–8
+at sessions=1/2/4 (§A.1), and 4K-prompt prefill concurrency (E11: 4×4K
+prefills queue ~linearly, TTFT 1.4→5.4 s at -j4 C=4 — aggregate prefill ≈
+single-stream rate; no batch multiplication on Qwen4, unlike the flash-next
+1.98x precedent at 128K context). **Not measured** (remaining gaps, kept
+honest): 262K prefill, llama.cpp comparison, engine peak-VRAM high-water
+counter.
 
 ### A.1 Serving concurrency (E6, baseline deliverable)
 
