@@ -982,18 +982,33 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     if (mode == "off") {
       fprintf(stderr, "decode Q4_1 copies: off\n");
     } else {
+      // Qwen4's MTP draft alignment is sensitive to requantization noise:
+      // bisect 2026-12-21 (bench 2048/128 d0, MTP) measured acceptance
+      // 62% -> 79% with attn_out Q4_1 (+13% tg), but 57% with ssm_out and
+      // 67% with attn_out+hc combined, so Qwen4 defaults to attn_out only.
+      const bool qwen4 = w.config.hidden_size == 2048 &&
+                         w.config.hc_low_rank == 256;
       std::string classes = getenv("GUFO_DECODE_COPY_CLASSES") != nullptr
                                 ? getenv("GUFO_DECODE_COPY_CLASSES")
-                                : "ssm_in,ssm_out,attn_qkv,shexp,lm_head,"
-                                  "attn_out,hc";
+                                : (qwen4
+                                       ? "ssm_in,attn_qkv,shexp,lm_head,attn_out"
+                                       : "ssm_in,ssm_out,attn_qkv,shexp,lm_head,"
+                                         "attn_out,hc");
       // shortcut: q2 covers only plain dense projections; gated/HC decode
       // paths have no Q2_K route, so they stay on their original weights
       const bool q2_on = mode == "q2";
       const auto wants = [&classes](const char* cls) {
         return classes.find(cls) != std::string::npos;
       };
-      constexpr std::size_t kMinElements = 2560 * 6144;
-      constexpr std::size_t kHcElements = 320 * 10240;
+      // Gates scale with the profile: these products reproduce the
+      // flash-next constants (2560*6144 / 320*10240) exactly; Qwen4's dense
+      // stack and HC mixers are smaller (2048*16*256 / 256*8192), and fixed
+      // flash-next constants left its ssm_out, attn_out and HC mixers on
+      // Q8_0 for decode.
+      const std::size_t kMinElements =
+          std::size_t{w.config.hidden_size} * w.config.AttentionQDim();
+      const std::size_t kHcElements =
+          std::size_t{w.config.hc_low_rank} * w.config.HcDim();
       constexpr std::size_t kBlkBytes = 20;    // Q4_1
       constexpr std::size_t kBlkBytesQ2 = 84;  // Q2_K
       std::size_t copied = 0;
