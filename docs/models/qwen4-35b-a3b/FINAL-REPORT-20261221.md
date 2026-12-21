@@ -97,6 +97,10 @@ request (≈half of single-stream), decode 53–81, MTP acceptance 88.6–99.4%,
 ~172 MB cache snapshot per request, rss 1.9→4.3 GiB.
 
 One intermittent **cold-start hang** was observed and documented (not fixed;
+**1 occurrence in 7 attempts at the exact repro cell ≈ 14% frequency** —
+six consecutive clean repro attempts, a 20/20 sustained soak, and a repeat
+of the oversubscribed `-j 2` C=8 cell that once ended in engine death, all
+clean on the E1 build;
 repro + root-cause pointers in the mission log): with sessions=2 on a cold
 cache and C=4, one request completed batched while three hung inside
 `DecodeBatch` (no timeout in
