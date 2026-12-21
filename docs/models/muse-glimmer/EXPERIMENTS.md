@@ -76,18 +76,19 @@ clients against this server.
 
 | ID | time | change | hypothesis | result | decision |
 |---|---|---|---|---|---|
-| E2 | 2026-12-20 23:30 | Port libosmos GQA-16 WMMA flash-attention (`attn_core_mg16.h` + `attn_g16_common.h` + `x16side.h` into `fq4/kernels/`, F32-KV row format added, `KAttnWmma` wrapper, 96 MB-capped scratch pool in Runtime::Init, KAttn dispatch n≥32) | `AttnKernelMH` scalar shuffle-walk is the long-context prefill bottleneck (354→233 tok/s 1K→16K); WMMA f16 QK/PV with split chunks should flatten the depth curve | prefill(3.2K) 298→**381.1** (+27.9%); 1K 354→384, 3.2K 299→375, 8K 268→**382** (+42%), 16K 233→**370** (+59%); TTFT@16K 69.0→43.3 s; prod-sampling 25.2→31.2 (+24%); decode/effort cells unchanged within noise; correctness: 3/4 greedy probes SHA-identical, 1 late semantic-equivalent drift (char 406/680) — same class as the accepted MH rewrite; +96 MB scratch | **KEPT** |
+| E2 | 2026-12-20 23:05 | Port libosmos GQA-16 WMMA flash-attention (`attn_core_mg16.h` + `attn_g16_common.h` + `x16side.h` into `fq4/kernels/`, F32-KV row format added, `KAttnWmma` wrapper, 96 MB-capped scratch pool in Runtime::Init, KAttn dispatch n≥32) | `AttnKernelMH` scalar shuffle-walk is the long-context prefill bottleneck (354→233 tok/s 1K→16K); WMMA f16 QK/PV with split chunks should flatten the depth curve | prefill(3.2K) 298→**381.1** (+27.9%); 1K 354→384, 3.2K 299→375, 8K 268→**382** (+42%), 16K 233→**370** (+59%); TTFT@16K 69.0→43.3 s; prod-sampling 25.2→31.2 (+24%); decode/effort cells unchanged within noise; correctness: 3/4 greedy probes SHA-identical, 1 late semantic-equivalent drift (char 406/680) — same class as the accepted MH rewrite; +96 MB scratch | **KEPT** |
+| E3 | 2026-12-20 23:18 | `kPrefillChunk` 512→1024 (runtime.hpp) | olishoc ubatch 1024>512; prior 2048 rejection was state admission (+122 MB ring), 1024 adds only +41 MB KV ring (+68 MB tap_feat) | prefill(3.2K) 381.1→**394.5** (+3.5%); depth 1K +3.4%, 3.2K +3.5%, 8K +4.6%, 16K +5.1%; TTFT@16K 43.3→41.2 s; decode/effort/prod flat; greedy SHAs bit-identical to E2 run (chunking is output-neutral); server admission passes | **KEPT** |
 
 Cumulative performance table (medians, INT4 pair, serve config above):
 
-| cell | baseline m0-base | after E2 | Δ |
-|---|---:|---:|---:|
-| prefill 3.2K tok/s | 298.0 | 381.1 | +27.9% |
-| prefill 8K tok/s | 268.0 | 381.6 | +42.4% |
-| prefill 16K tok/s | 232.7 | 370.5 | +59.2% |
-| TTFT 16K s | 69.01 | 43.34 | −37.2% |
-| decode-greedy t/s | 14.5 | 14.1 | −2.8% (noise; best 16.3→16.5) |
-| effort-low t/s | 27.4 | 28.0 | +2.2% |
-| effort-xhigh t/s | 23.4 | 23.2 | −0.9% |
-| prod-sampling t/s | 25.2 | 31.2 | +23.8% |
-| peak device mem | baseline | +96 MB (attn scratch cap) | — |
+| cell | baseline m0-base | after E2 | after E3 | Δ vs base |
+|---|---:|---:|---:|---:|
+| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | +32.4% |
+| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | +48.9% |
+| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | +67.4% |
+| TTFT 16K s | 69.01 | 43.34 | 41.23 | −40.3% |
+| decode-greedy t/s | 14.5 | 14.1 | 14.1 | −2.8% (noise; best 16.3→16.5) |
+| effort-low t/s | 27.4 | 28.0 | 27.9 | +1.8% |
+| effort-xhigh t/s | 23.4 | 23.2 | 23.3 | −0.4% |
+| prod-sampling t/s | 25.2 | 31.2 | 31.5 | +25.0% |
+| peak device mem | baseline | +96 MB (attn scratch cap) | +~110 MB (ring+tap) | — |

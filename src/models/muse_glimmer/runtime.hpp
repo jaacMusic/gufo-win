@@ -30,7 +30,7 @@ struct Mat {
 
 /// Prompt tokens per Forward call (cancellation point; also sizes the SWA
 /// ring slack so a chunk cannot overwrite live window data).
-inline constexpr std::size_t kPrefillChunk = 512;
+inline constexpr std::size_t kPrefillChunk = 1024;
 
 /// Post-attention / post-FFN norm epsilon. Fixed by the architecture
 /// (MG_POST_NORM_EPS); the pre-norm epsilon comes from the GGUF metadata.
