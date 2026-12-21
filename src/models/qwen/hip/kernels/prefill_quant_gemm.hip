@@ -1464,7 +1464,14 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
         <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
     return;
   }
-  if (batch >= 96) {
+  // opt-e10: batches 129-192 (prompt tails like a 3.2K prompt's 162-row
+  // last chunk) route to the 64-token mid tile: wave64 pads them to 256
+  // columns across two x-blocks (up to 50% idle lanes and a second weight
+  // pass) while mid pads to 192 across three. Measured b=162 on gfx1151:
+  // mid 12-16% faster on the Muse shapes (19968x6656 2.38 vs 2.85 ms,
+  // 202048x6656 25.7 vs 29.0 ms), bit-identical (mismatches=0 vs control).
+  // 96-128 stays wave64 (grid.x=1, measured faster) and so does >192.
+  if (batch >= 96 && (batch <= 128 || batch > 192)) {
     constexpr int kBM = 128;
     constexpr int kBN = 128;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
