@@ -13,6 +13,7 @@ Gate rig: 4 greedy probes (3 varied-prose ~3.2K-token completions + 1 reasoning 
 | E3 prefill chunk 512→1024 | All 4 probe SHAs bit-identical to the E2 build — chunking is output-neutral (rows independent, same keys per token). |
 | E5 continuation cache | Restore path verified **bit-identical to a fresh full-prompt prefill** (served SHA-256 match); multi-turn conversations complete with live-hit reuse; greedy probes bit-identical (cold prompts never hit the cache). |
 | E6 32-token WMMA tile (batch 9-32) | All 4 probe SHAs bit-identical; kernel-level: every tile variant produced 0 mismatches vs the wave32 control (tile choice does not change the K accumulation order). Draft acceptance unchanged (397/1453 before and after). |
+| E7 WMMA attention at verify sizes (n≥2) | 3/4 probes bit-identical; prose-1 late drift at char 512/666 — the same f16-vs-f32 rounding class as E2's accepted char-406 drift (verify rows now take the WMMA score path instead of the scalar shuffle-walk). Multi-turn identity re-verified OK; long-ctx decode +23%. |
 
 ## Known semantic properties (not regressions)
 
@@ -21,6 +22,8 @@ Gate rig: 4 greedy probes (3 varied-prose ~3.2K-token completions + 1 reasoning 
   decode path (scalar attention) and the batched prefill path (WMMA attention) round
   differently. This predates the mission (it is the E2 drift class) and the cache does
   not widen it: the retained invariant is *restore == fresh*, which is bit-identical.
+  E7 moved verify rows onto the WMMA path, which shifted one late-drift site
+  (prose-1 char 512/666) but did not create a new class — the same f16 QK/PV rounding.
 - **Drafter independence:** DFlash-2 drafts only propose; the trunk verifies every
   accepted position, so output never depends on the drafter, its width, or the
   adaptive controller. A stale or lost draft ring costs speed, never correctness.

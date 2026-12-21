@@ -28,17 +28,18 @@ config. The Q8_0 drafter alone was A/B'd and rejected (E4a: reasoning cells −1
 HTTP rig (`muse_ab.py` 3 rounds / `muse_depth.py` 2 rounds, temperature per cell).
 `pp` = prompt tokens/s, `tg` = decode tokens/s.
 
-| Cell | Baseline `7c136b250` | Final `de6c5bab3` | Δ |
+| Cell | Baseline `7c136b250` | Final `e2c669a45` | Δ |
 | --- | ---: | ---: | ---: |
-| prefill 3.2K tok (pp) | 298.0 | 393.5 | +32.0% |
-| prefill 8K tok (pp) | 268.0 | 394.8 | +47.3% |
-| prefill 16K tok (pp) | 232.7 | 386.2 | +66.0% |
-| TTFT 16K (s) | 69.01 | 41.58 | −39.7% |
-| decode-greedy 256 (tg) | 14.5 | 16.8 (best 19.7) | +15.9% |
-| effort-low 512 (tg) | 27.4 | 35.5 | +29.6% |
-| effort-xhigh 512 (tg) | 23.4 | 25.2 | +7.7%† |
-| prod-sampling 256 (tg) | 25.2 | 37.4 (best 45.5) | +48.4%‡ |
-| gen512 @1K prompt (tg) | 13.9‡ | 28.7 | +26% vs pre-E6 |
+| prefill 3.2K tok (pp) | 298.0 | 387.9 | +30.2% |
+| prefill 8K tok (pp) | 268.0 | 392.6 | +46.5% |
+| prefill 16K tok (pp) | 232.7 | 384.8 | +65.4% |
+| TTFT 16K (s) | 69.01 | 41.72 | −39.5% |
+| decode-greedy 256 (tg) | 14.5 | 20.2 (best 22.3) | +39.3% |
+| effort-low 512 (tg) | 27.4 | 35.1 | +28.1% |
+| effort-xhigh 512 (tg) | 23.4 | 30.7 | +31.2%† |
+| prod-sampling 256 (tg) | 25.2 | 38.1 (best 46.1) | +51.2%‡ |
+| gen512 @1K prompt (tg) | 13.9‡ | 31.3 | +38% vs pre-E6 |
+| long-ctx decode p8k gen128 (tg) | — | 15.5 | +23% (E7) |
 | multi-turn turn-2 prefill | full prompt | 26/249 tok (−89%) | new (E5) |
 | load time | ~24 s | ~24 s | — |
 
@@ -51,12 +52,15 @@ Memory: +96 MiB device (WMMA attention scratch cap) + ~110 MiB (ring/tap slack f
 chunk 1024); continuation-cache snapshots are host RAM, budget-managed (~1.2 GiB RSS
 observed with several 3.2K-token conversations retained; 16.5 GiB budget).
 
-## Decode round anatomy (post-E6, temporary instrumentation)
+## Decode round anatomy (post-E6 instrumentation; E7 not re-instrumented)
 
 Draft 22 ms + verify 158 ms per round at ~1K context (verify = 417 Q4_K GEMMs at
 batch ≤17 + scalar attention + head). The 32-token WMMA tile (E6) cut verify from
 193 ms; the remaining GEMM floor is ~115 ms (weights read once per verify ≈ 15.4 GB
-≈ 134 GB/s effective). Draft acceptance on reasoning cells ≈ 27-35%, prose ≈ 12-15%.
+≈ 134 GB/s effective). E7 moved the verify attention itself onto the WMMA core
+(n≥2), cutting the scalar-attention share of verify — decode-greedy 16.8→20.2 t/s,
+long-ctx p8k decode 12.6→15.5 t/s. Draft acceptance on reasoning cells ≈ 27-35%,
+prose ≈ 12-15%.
 
 ## Known measurement caveats
 

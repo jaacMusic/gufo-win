@@ -109,7 +109,7 @@ Cumulative performance table (medians, INT4 pair, serve config above):
 E6's xhigh gain is corroborated by every other decode cell (+19…+28%) and by the direct
 round-time measurement (verify 193→158 ms), so it is not a machine-state artifact.
 
-## Final state (2026-12-21 03:00)
+## Final state (2026-12-21 03:40)
 
 Commit stack on `main` (all path-hook clean, none pushed):
 
@@ -119,12 +119,17 @@ Commit stack on `main` (all path-hook clean, none pushed):
 - `a3f1638ed` docs — E1 tile microbench + draft-off measurement rows
 - `a7c2dd15a` E5 — continuation cache (snapshot/restore, multi-turn turn-2 prefill −89%)
 - `e78ef6c61` E6 — 32-token WMMA tile at batch 9-32 (+19-28% decode)
+- `de6c5bab3` launcher — Muse family pairing (DFlash2 @15, feature gating)
+- `221dbf95a` docs — BENCHMARKS + QUALITY records
+- `e2c669a45` E7 — WMMA attention dispatch to verify sizes n≥2 (+20-22% decode)
 
-Final-binary validation (all on `e78ef6c61` + launcher commit, exclusive runs):
-greedy probes 4/4 bit-identical to the pre-mission baseline; A/B 3 rounds and depth
-sweep 2 rounds as tabled above; multi-turn identity (restore == fresh, bit-identical);
-long-context decode 8K/16K gen128 12.6/18.3 t/s (prose acceptance variance); quality
-samples coherent at low effort, xhigh repetition pre-existing (probe SHA identical).
+Final-binary validation (all on `e2c669a45`, exclusive runs):
+greedy probes 3/4 bit-identical to the pre-mission baseline (prose-1 late drift at
+char 512/666 — the known E2-class f16-vs-f32 rounding drift, semantically equivalent);
+A/B 3 rounds and depth sweep 2 rounds as tabled above; multi-turn identity
+(restore == fresh, bit-identical, IDENTITY: OK); long-context decode p8k 15.5 t/s
+(+23% vs E6); quality samples coherent at low effort, xhigh repetition pre-existing
+(reasoning probe SHA identical).
 
 Not staged (deliberately): the user's dirty files (docs/models/qwen4-35b-a3b/*,
 fetch-qwen4-35b.ps1, gufo-desk/*, tools/serving/ttft-probe/probe-turn.ps1) and
