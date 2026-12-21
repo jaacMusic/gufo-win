@@ -729,4 +729,126 @@ bool Runtime::EnableTaps(const std::vector<int>& slots, std::string* error) {
   return Ok(hipMemset(tap_feat_, 0, bytes), "tap clear", error);
 }
 
+std::uint64_t Runtime::StatePayloadBytes(
+    std::uint32_t position) const noexcept {
+  const std::uint64_t row = std::uint64_t{kv_dim_} * sizeof(float);
+  std::uint64_t bytes = 0;
+  for (std::size_t l = 0; l < layers_.size(); ++l) {
+    const std::uint32_t rows =
+        geo_.swa[l] != 0 ? std::min(position, geo_.sliding_window) : position;
+    bytes += 2 * std::uint64_t{rows} * row;
+  }
+  return bytes;
+}
+
+bool Runtime::SaveState(std::vector<std::uint8_t>& out,
+                        std::uint32_t position, std::string* error) const {
+  out.assign(StatePayloadBytes(position), 0);
+  if (out.empty()) return true;
+  const std::size_t row_bytes = kv_dim_ * sizeof(float);
+  std::uint8_t* dst = out.data();
+  bool ok = true;
+  for (int pass = 0; pass < 2 && ok; ++pass) {
+    const std::vector<void*>* const all =
+        pass == 0 ? &kv_all_k_ : &kv_all_v_;
+    for (std::size_t l = 0; l < layers_.size() && ok; ++l) {
+      const bool swa = geo_.swa[l] != 0;
+      const std::uint32_t first =
+          swa && position > geo_.sliding_window
+              ? position - geo_.sliding_window
+              : 0;
+      const std::uint32_t rows = position - first;
+      if (rows == 0) continue;
+      const std::uint32_t phys = swa ? first % ring_rows_ : first;
+      // Ring rows are contiguous; the valid region wraps at most once
+      // (rows <= window < ring_rows), so it is at most two 1-D blocks.
+      std::uint32_t seg = rows;
+      if (swa && phys + rows > ring_rows_) seg = ring_rows_ - phys;
+      const std::uint8_t* src =
+          static_cast<const std::uint8_t*>((*all)[l]) +
+          std::size_t{phys} * row_bytes;
+      if (!Ok(hipMemcpyAsync(dst, src, std::size_t{seg} * row_bytes,
+                             hipMemcpyDeviceToHost, stream_),
+                 "save state", error)) {
+        ok = false;
+        break;
+      }
+      dst += std::size_t{seg} * row_bytes;
+      if (ok && swa && seg < rows) {
+        if (!Ok(hipMemcpyAsync(dst, (*all)[l],
+                               std::size_t{rows - seg} * row_bytes,
+                               hipMemcpyDeviceToHost, stream_),
+                 "save state", error))
+          ok = false;
+        dst += std::size_t{rows - seg} * row_bytes;
+      }
+    }
+  }
+  if (ok && !Ok(hipStreamSynchronize(stream_), "save state sync", error))
+    ok = false;
+  return ok;
+}
+
+bool Runtime::LoadState(std::span<const std::uint8_t> in,
+                        std::uint32_t position, std::string* error) {
+  if (in.size() != StatePayloadBytes(position)) {
+    Fail(error, "snapshot KV payload size mismatch");
+    return false;
+  }
+  if (in.empty()) return true;
+  const std::size_t row_bytes = kv_dim_ * sizeof(float);
+  const std::uint8_t* src = in.data();
+  bool ok = true;
+  for (int pass = 0; pass < 2 && ok; ++pass) {
+    const std::vector<void*>* const all =
+        pass == 0 ? &kv_all_k_ : &kv_all_v_;
+    for (std::size_t l = 0; l < layers_.size() && ok; ++l) {
+      const bool swa = geo_.swa[l] != 0;
+      const std::uint32_t first =
+          swa && position > geo_.sliding_window
+              ? position - geo_.sliding_window
+              : 0;
+      const std::uint32_t rows = position - first;
+      if (rows == 0) continue;
+      const std::uint32_t phys = swa ? first % ring_rows_ : first;
+      std::uint32_t seg = rows;
+      if (swa && phys + rows > ring_rows_) seg = ring_rows_ - phys;
+      if (!Ok(hipMemcpyAsync(
+                 static_cast<std::uint8_t*>((*all)[l]) +
+                     std::size_t{phys} * row_bytes,
+                 src, std::size_t{seg} * row_bytes, hipMemcpyHostToDevice,
+                 stream_),
+             "load state", error)) {
+        ok = false;
+        break;
+      }
+      src += std::size_t{seg} * row_bytes;
+      if (ok && swa && seg < rows) {
+        if (!Ok(hipMemcpyAsync((*all)[l], src,
+                               std::size_t{rows - seg} * row_bytes,
+                               hipMemcpyHostToDevice, stream_),
+                 "load state", error))
+          ok = false;
+        src += std::size_t{rows - seg} * row_bytes;
+      }
+    }
+  }
+  if (ok && !Ok(hipStreamSynchronize(stream_), "load state sync", error))
+    ok = false;
+  return ok;
+}
+
+void Runtime::RestoreLogits(std::size_t row, std::span<const float> logits) {
+  const std::size_t vocab = geo_.vocab;
+  if (logits_.size() >= (row + 1) * vocab && logits.size() == vocab) {
+    for (std::size_t i = 0; i < vocab; ++i)
+      logits_[row * vocab + i] = logits[i];
+  }
+  if (logits_dev_ != nullptr && row < kMaxVerifyRows && logits.size() == vocab) {
+    (void)hipMemcpyAsync(logits_dev_ + row * vocab, logits.data(),
+                         logits.size() * sizeof(float),
+                         hipMemcpyHostToDevice, stream_);
+  }
+}
+
 }  // namespace gufo::models::muse_glimmer

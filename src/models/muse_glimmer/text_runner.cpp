@@ -9,6 +9,7 @@
 // (docs/models/muse-glimmer/PORT-PLAN.md).
 #include "src/models/muse_glimmer/text_runner.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <memory>
@@ -87,6 +88,7 @@ class State final : public server::TextRunnerState {
     channel_ = Channel::kContent;
     header_.clear();
     logits_row_ = 0;
+    tokens.clear();
     model->runtime->Reset();
     if (model->dflash) model->dflash->injected = 0;
   }
@@ -100,6 +102,8 @@ class State final : public server::TextRunnerState {
   bool chat_{false};
   Channel channel_{Channel::kContent};
   std::string header_;
+  /// Committed token history; size() == position(). Keys snapshot restores.
+  std::vector<std::int32_t> tokens;
 
  private:
   std::shared_ptr<Model> model;
@@ -120,6 +124,27 @@ const State& Require(const server::TextRunnerState& state) {
   return *concrete;
 }
 
+/// Immutable exact continuation at a prefill checkpoint: trunk KV valid
+/// region + drafter rings + frontier logits + the committed token history.
+class StateSnapshot final : public server::TextRunnerSnapshot {
+ public:
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return state.size() + drafter.size() +
+           tokens.size() * sizeof(std::int32_t) +
+           logits.size() * sizeof(float) + header.size() + 64;
+  }
+  const Model* owner{nullptr};
+  std::vector<std::int32_t> tokens;
+  std::vector<std::uint8_t> state;   ///< Runtime::SaveState KV blob.
+  std::vector<std::uint8_t> drafter; ///< DFlash ring blob (empty: no drafter).
+  std::uint32_t injected{0};
+  std::vector<float> logits;  ///< The frontier logits row.
+  std::uint32_t logits_row{0};
+  bool chat{false};
+  State::Channel channel{State::Channel::kContent};
+  std::string header;
+};
+
 class Runner final : public server::TextModelRunner {
  public:
   explicit Runner(std::shared_ptr<Model> model) : m_(std::move(model)) {}
@@ -132,14 +157,14 @@ class Runner final : public server::TextModelRunner {
         .capabilities =
             server::TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
+                .snapshot = true,
+                .fork = true,
                 .final_token_advance_required = true,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = m_->dflash != nullptr,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
             },
         .persistence = std::nullopt,
     };
@@ -228,6 +253,7 @@ class Runner final : public server::TextModelRunner {
       throw std::runtime_error("Muse-Glimmer prefill: " + error);
     }
     s.AddPosition(static_cast<std::uint32_t>(n));
+    s.tokens.insert(s.tokens.end(), chunk.begin(), chunk.end());
     s.logits_row_ = 0;
     Inject(s, n);
     return {.consumed_tokens = n, .decode_ready = offset + n == prompt.size()};
@@ -332,6 +358,8 @@ class Runner final : public server::TextModelRunner {
     // Rows >= keep were computed over rejected drafts: their KV and taps are
     // simply rewritten by the next committed pass.
     s.AddPosition(static_cast<std::uint32_t>(keep));
+    s.tokens.insert(s.tokens.end(), tokens.begin(),
+                    tokens.begin() + static_cast<std::ptrdiff_t>(keep));
     s.logits_row_ = keep - 1;
     Inject(s, keep);
     sampler.CopyDrawStateFrom(working);
@@ -433,6 +461,7 @@ class Runner final : public server::TextModelRunner {
       throw std::runtime_error("Muse-Glimmer decode: " + error);
     }
     s.AddPosition(1);
+    s.tokens.push_back(x);
     Inject(s, 1);
     Observe(s, static_cast<tokenization::TokenId>(token));
   }
@@ -440,6 +469,100 @@ class Runner final : public server::TextModelRunner {
   [[nodiscard]] std::size_t CheckpointPosition(
       const server::TextRunnerState& state) const override {
     return Require(state).position();
+  }
+
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const server::TextRunnerState& state) const override {
+    const auto& s = Require(state);
+    std::uint64_t bytes = m_->runtime->StatePayloadBytes(s.position());
+    if (m_->dflash != nullptr) bytes += m_->dflash->RingPayloadBytes();
+    bytes += s.tokens.size() * sizeof(std::int32_t) +
+             std::uint64_t{m_->runtime->Vocab()} * sizeof(float) +
+             s.header_.size() + 64;
+    return static_cast<std::size_t>(bytes);
+  }
+
+  [[nodiscard]] std::unique_ptr<server::TextRunnerSnapshot> Snapshot(
+      const server::TextRunnerState& state) const override {
+    const auto& s = Require(state);
+    if (s.position() == 0)
+      throw std::logic_error("Muse-Glimmer snapshot before the prompt");
+    auto snap = std::make_unique<StateSnapshot>();
+    snap->owner = m_.get();
+    snap->tokens = s.tokens;
+    snap->injected = m_->dflash != nullptr ? m_->dflash->injected : 0;
+    snap->logits_row = s.logits_row_;
+    snap->chat = s.chat_;
+    snap->channel = s.channel_;
+    snap->header = s.header_;
+    const std::size_t vocab = m_->runtime->Vocab();
+    snap->logits.resize(vocab);
+    std::copy(m_->runtime->Logits() + s.logits_row_ * vocab,
+              m_->runtime->Logits() + (s.logits_row_ + 1) * vocab,
+              snap->logits.begin());
+    std::string error;
+    if (!m_->runtime->SaveState(snap->state, s.position(), &error))
+      throw std::runtime_error("Muse-Glimmer snapshot: " + error);
+    if (m_->dflash != nullptr && !m_->dflash->SaveRing(&snap->drafter, &error))
+      throw std::runtime_error("Muse-Glimmer snapshot ring: " + error);
+    return snap;
+  }
+
+  void RestoreOrFork(
+      server::TextRunnerState& state,
+      const server::TextRunnerSnapshot& snapshot) const override {
+    const auto* snap = dynamic_cast<const StateSnapshot*>(&snapshot);
+    if (snap == nullptr || snap->owner != m_.get() || snap->tokens.empty())
+      throw std::invalid_argument("snapshot does not belong to this model");
+    auto& s = Require(state);
+    const bool rows_valid = s.tokens == snap->tokens;
+    std::string error;
+    if (rows_valid) {
+      // The pooled state still holds exactly the snapshot's prefix: write the
+      // captured rows back instead of replaying the trunk.
+      if (!m_->runtime->LoadState(
+              snap->state, static_cast<std::uint32_t>(snap->tokens.size()),
+              &error)) {
+        s.Invalidate();
+        throw std::runtime_error("Muse-Glimmer snapshot restore: " + error);
+      }
+      if (m_->dflash != nullptr) {
+        if (!snap->drafter.empty() &&
+            !m_->dflash->LoadRing(snap->drafter, &error)) {
+          s.Invalidate();
+          throw std::runtime_error("Muse-Glimmer snapshot ring: " + error);
+        }
+        m_->dflash->injected = snap->injected;
+      }
+      m_->runtime->RestoreLogits(snap->logits_row, snap->logits);
+      s.logits_row_ = snap->logits_row;
+      s.chat_ = snap->chat;
+      s.channel_ = snap->channel;
+      s.header_ = snap->header;
+      return;
+    }
+    // The state diverged: replay the snapshot's tokens through the trunk.
+    // Forward is deterministic, so KV, taps and the draft ring come back
+    // exact and the final chunk leaves the frontier logits in the mirror.
+    s.Invalidate();
+    for (std::size_t off = 0; off < snap->tokens.size();
+         off += kPrefillChunk) {
+      const std::size_t n =
+          std::min<std::size_t>(kPrefillChunk, snap->tokens.size() - off);
+      if (!m_->runtime->Forward(snap->tokens.data() + off, n, s.position(),
+                                &error)) {
+        s.Invalidate();
+        throw std::runtime_error("Muse-Glimmer snapshot replay: " + error);
+      }
+      s.AddPosition(static_cast<std::uint32_t>(n));
+      s.tokens.insert(s.tokens.end(), snap->tokens.begin() + off,
+                      snap->tokens.begin() + off + n);
+      Inject(s, n);
+    }
+    s.logits_row_ = 0;
+    s.chat_ = snap->chat;
+    s.channel_ = snap->channel;
+    s.header_ = snap->header;
   }
 
  private:

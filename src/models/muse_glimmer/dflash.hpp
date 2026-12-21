@@ -52,6 +52,15 @@ class DFlash {
   /// Positions [0, injected) are in the ring.
   std::uint32_t injected{0};
 
+  /// Raw drafter ring bytes (per layer ring_k then ring_v): the continuation
+  /// cache restores them so drafts keep full context fidelity after a fork.
+  [[nodiscard]] std::uint64_t RingPayloadBytes() const noexcept {
+    return std::uint64_t{layers_.size()} * 2 * capacity_ * kv_heads_ *
+           head_dim_ * sizeof(float);
+  }
+  bool SaveRing(std::vector<std::uint8_t>* out, std::string* error) const;
+  bool LoadRing(std::span<const std::uint8_t> in, std::string* error);
+
   private:
   DFlash(Runtime* runtime, hipStream_t stream) : rt_(runtime), s_(stream) {}
   struct Layer {

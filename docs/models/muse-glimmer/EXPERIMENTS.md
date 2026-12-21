@@ -80,17 +80,25 @@ clients against this server.
 | E3 | 2026-12-20 23:18 | `kPrefillChunk` 512→1024 (runtime.hpp) | olishoc ubatch 1024>512; prior 2048 rejection was state admission (+122 MB ring), 1024 adds only +41 MB KV ring (+68 MB tap_feat) | prefill(3.2K) 381.1→**394.5** (+3.5%); depth 1K +3.4%, 3.2K +3.5%, 8K +4.6%, 16K +5.1%; TTFT@16K 43.3→41.2 s; decode/effort/prod flat; greedy SHAs bit-identical to E2 run (chunking is output-neutral); server admission passes | **KEPT** |
 | — | 2026-12-20 23:30 | measurement: draft-off server (`muse_serve_nodraft.ps1`, no code change) | quantify the remaining drafter tax after E2/E3 | prefill 408.0 vs draft-on 394.5 → tax only **3.3%** (old build was 21%: 169 vs 212) → drafter-catchup prefill lever dead; nodraft decode-greedy 10.5, effort-low/xhigh 12.0/12.0, prod 12.1 → drafted cells are +34–160% net wins; nodraft floor = plain GEMV path (~95 ms/token, 154 GB/s effective) | measurement |
 | E1 | 2026-12-21 00:20 | microbench only (no repo change): Windows-built `tile_bench` (production flags, `%TEMP%\opencode\tile_bench\`) timing 6 wave64 tile candidates for the Q4_K prefill GEMM at the four Muse shapes (batch=1024) + Q8_0 ceiling check | prefill GEMM ≈75% of chunk time at ~45% of the 55.07 TOPS i8 ceiling; a better tile config could give +10%+ | all alternatives lose or tie: best (2×2-wave `<128,128,2,2,2>`) +0.4–1.9% ≈ noise; BN=256 −4…+1.8%, BM=256 −24…−30%, BK=4 −2.5%, 2×2+BN256 −38…−42%; production `<128,128,2,4,1,w64>` is best-in-class; **all variants bit-identical to the wave32 control** (tile config is numerically neutral for Q4_K). Q8_0 same-kernel ceiling only +12–20% → load-time Q4_K→Q8_0 pre-dequant worth ≈+9–15% e2e for +13 GB, requant error and 2× weight bandwidth → deferred as future opportunity. Side finding: Q8_0 update order is NOT pinned across wave sizes (wave32↔wave64 differ in millions of elements; production stays self-consistent via its own reference) | **REJECTED (no change)** |
+| E4a | 2026-12-21 00:50 | serve-flag A/B: Q8_0 DFlash drafter (2.96 GB) instead of INT4 (1.88 GB), trunk unchanged, 2 rounds | higher-precision drafter → higher acceptance → faster decode | medians vs INT4 pair: decode-greedy 13.1 vs 14.1, **effort-xhigh 20.4 vs 23.3 (−12%)**, prod-sampling 28.3 vs 31.5 (−10%), effort-low 27.7 vs 27.9 flat, prefill 400.9 vs 394.5 (noise); the bigger drafter's slower draft steps dominate on reasoning cells — confirms the community INT4-pair conclusion | **REVERTED (flag only)** |
+| E5 | 2026-12-21 01:30 | Enable the continuation cache for Muse: runner capabilities snapshot/fork/prefix_reuse=true; State token-history; `StateSnapshot` (KV blob + drafter rings + frontier logits + chat state); `Runtime::SaveState/LoadState/StatePayloadBytes/RestoreLogits` (valid-region copies, ring wrap split into ≤2 contiguous blocks); `DFlash::SaveRing/LoadRing` (raw 21 MB rings); `RestoreOrFork` = exact-restore fast path else deterministic replay | every Muse request logged `cache=miss (no_checkpoint)`; multi-turn should reuse the committed prefix (community: turn-2 1.9 s vs 55.6 s fresh) | multi-turn: turn-2 live hit prefills 26/249 tokens (−89%); snapshot restore == fresh full-prompt prefill **bit-identical** (sha verified); greedy probes bit-identical; interleaved A/B vs E3 same-machine: prefill 397.7 vs 400.0, decode 13.8 vs 13.9, low 27.7 vs 27.6, xhigh 20.0 vs 19.9, prod 29.0 vs 32.4 (sampling noise; E5 3-round best 35.8) — no regression; depth sweep flat (16K TTFT 41.5 vs 41.2 s — 615 MB capture overhead negligible); one bug found+fixed (hipMemcpy2DAsync pitch misuse — ring rows are contiguous, now 1-D block copies); host-RAM snapshots budget-managed (~1.2 GB RSS observed, 16.5 GB budget) | **KEPT** |
+
+Machine-state note (2026-12-21): effort-xhigh reads 23.3-23.4 in the 2026-12-20 23:20 session but 19.9-20.0 in the 2026-12-21 01:00 session **on the identical binary** (interleaved E3-vs-E5 runs both give 19.9/20.0; direct fresh-vs-restore tests identical on both binaries, same sha + draft acceptance 397/1453). The cross-session xhigh drop is environmental (clock/thermal state after hours of benchmarking), not a regression — cross-time comparisons after long sessions are unreliable; interleave A/B runs when in doubt. Also: the harness reaps detached server process trees when the launching foreground command exits non-zero — always end server-launching commands successfully.
 
 Cumulative performance table (medians, INT4 pair, serve config above):
 
-| cell | baseline m0-base | after E2 | after E3 | Δ vs base |
-|---|---:|---:|---:|---:|
-| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | +32.4% |
-| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | +48.9% |
-| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | +67.4% |
-| TTFT 16K s | 69.01 | 43.34 | 41.23 | −40.3% |
-| decode-greedy t/s | 14.5 | 14.1 | 14.1 | −2.8% (noise; best 16.3→16.5) |
-| effort-low t/s | 27.4 | 28.0 | 27.9 | +1.8% |
-| effort-xhigh t/s | 23.4 | 23.2 | 23.3 | −0.4% |
-| prod-sampling t/s | 25.2 | 31.2 | 31.5 | +25.0% |
-| peak device mem | baseline | +96 MB (attn scratch cap) | +~110 MB (ring+tap) | — |
+| cell | baseline m0-base | after E2 | after E3 | after E5 (final) | Δ vs base |
+|---|---:|---:|---:|---:|---:|
+| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | 390.0 | +30.9% |
+| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | 394.5 | +47.2% |
+| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | 387.2 | +66.4% |
+| TTFT 16K s | 69.01 | 43.34 | 41.23 | 41.48 | −39.9% |
+| decode-greedy t/s | 14.5 | 14.1 | 14.1 | 14.1 | −2.8% (noise; best 16.3→16.6) |
+| effort-low t/s | 27.4 | 28.0 | 27.9 | 27.7 | +1.1% |
+| effort-xhigh t/s | 23.4 | 23.2 | 23.3 | 19.9 | environmental† (interleaved E3 = 19.9 = E5) |
+| prod-sampling t/s | 25.2 | 31.2 | 31.5 | 29.9 (best 35.8) | +18.7% (sampling noise ±20%) |
+| multi-turn turn-2 prefill | full prompt | full prompt | full prompt | 26/249 tok (−89%) | new (E5) |
+| peak device mem | baseline | +96 MB (attn scratch cap) | +~110 MB (ring+tap) | +0 (snapshots are host RAM, budget-managed) | — |
+
+† See the machine-state note above: the E5-binary xhigh number is not comparable to the
+2026-12-20 baseline session; interleaved same-machine runs show E3 and E5 identical.

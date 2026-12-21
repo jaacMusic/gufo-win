@@ -2,6 +2,7 @@
 #define GUFO_MODELS_MUSE_GLIMMER_RUNTIME_HPP_
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,21 @@ class Runtime {
   [[nodiscard]] std::uint64_t scratch_bytes() const noexcept {
     return scratch_bytes_;
   }
+
+  /// Exact KV bytes of the valid region [0, position): per layer the SWA ring
+  /// contributes its last min(position, sliding_window) rows, global layers
+  /// their first `position` rows. Snapshot sizing for the continuation cache.
+  [[nodiscard]] std::uint64_t StatePayloadBytes(
+      std::uint32_t position) const noexcept;
+  /// Copies that valid region into `out` (layer order, K rows then V rows per
+  /// layer). The runtime must be idle: no Forward in flight on stream_.
+  bool SaveState(std::vector<std::uint8_t>& out, std::uint32_t position,
+                 std::string* error) const;
+  /// Writes a SaveState blob of the same position back (fast-path restore).
+  bool LoadState(std::span<const std::uint8_t> in, std::uint32_t position,
+                 std::string* error);
+  /// Restores one logits row into the host mirror and the device buffer.
+  void RestoreLogits(std::size_t row, std::span<const float> logits);
 
  private:
   friend class DFlash;

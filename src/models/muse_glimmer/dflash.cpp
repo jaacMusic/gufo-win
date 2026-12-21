@@ -443,4 +443,59 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
             "DFlash drafts download", error);
 }
 
+bool DFlash::SaveRing(std::vector<std::uint8_t>* out,
+                      std::string* error) const {
+  const std::size_t bytes =
+      std::size_t{capacity_} * kv_heads_ * head_dim_ * sizeof(float);
+  out->assign(RingPayloadBytes(), 0);
+  if (out->empty()) return true;
+  std::uint8_t* dst = out->data();
+  bool ok = true;
+  for (std::size_t i = 0; i < ring_k_.size() && ok; ++i) {
+    if (!Ok(hipMemcpyAsync(dst, ring_k_[i], bytes, hipMemcpyDeviceToHost, s_),
+            "ring K save", error)) {
+      ok = false;
+      break;
+    }
+    dst += bytes;
+    if (!Ok(hipMemcpyAsync(dst, ring_v_[i], bytes, hipMemcpyDeviceToHost, s_),
+            "ring V save", error)) {
+      ok = false;
+      break;
+    }
+    dst += bytes;
+  }
+  if (ok && !Ok(hipStreamSynchronize(s_), "ring save sync", error)) ok = false;
+  return ok;
+}
+
+bool DFlash::LoadRing(std::span<const std::uint8_t> in,
+                      std::string* error) {
+  if (in.size() != RingPayloadBytes()) {
+    Fail(error, "drafter ring payload size mismatch");
+    return false;
+  }
+  if (in.empty()) return true;
+  const std::size_t bytes =
+      std::size_t{capacity_} * kv_heads_ * head_dim_ * sizeof(float);
+  const std::uint8_t* src = in.data();
+  bool ok = true;
+  for (std::size_t i = 0; i < ring_k_.size() && ok; ++i) {
+    if (!Ok(hipMemcpyAsync(ring_k_[i], src, bytes, hipMemcpyHostToDevice, s_),
+            "ring K load", error)) {
+      ok = false;
+      break;
+    }
+    src += bytes;
+    if (!Ok(hipMemcpyAsync(ring_v_[i], src, bytes, hipMemcpyHostToDevice, s_),
+            "ring V load", error)) {
+      ok = false;
+      break;
+    }
+    src += bytes;
+  }
+  if (ok && !Ok(hipStreamSynchronize(s_), "ring load sync", error)) ok = false;
+  return ok;
+}
+
 }  // namespace gufo::models::muse_glimmer
