@@ -87,24 +87,29 @@ clients against this server.
 
 | E8 | 2026-12-21 04:00 | `kPrefillChunk` 1024→2048 (one-line, runtime.hpp) | fewer weight-streaming passes for multi-chunk prompts (3.2K prompt: 4→2 chunk passes); E3 showed 512→1024 was +3.5%, so 1024→2048 might add ~+2% | load-time rejection, no bench run: the request-state admission gate fails — "1 sessions x 1402291460 B/session need 1402291460 B but only 1201301504 B is free after weights" (per-session state grows with the chunk-sized host buffers; host_available was 24.2 GB, capacity-after-weights 1.20 GB). This reproduces the E3 note that 2048 was rejected on state admission. Not worth forcing: the gate protects host RAM, the bench config (ctx 32768) is fixed, and the expected prefill gain (~2%) is marginal | **REVERTED (no change)** |
 
+| E9 | 2026-12-21 03:20 | SMALL-tile warp layout `<128,32,4,4,2>` → `<128,32,4,8,1>` in both BN=32 branches of the K-quant dispatch (batch≤8 && m≥3k, and batch 9-32); found by sweeping the SMALL family (WM/WN swap, BK=2, BM=64) at the verify shape with tile_bench | the 4x2 layout holds 32x16 warp tiles; the 8x1 layout's 16x32 warp tiles stream the same weight bytes with better per-wave utilization at small batch | tile_bench at b=4/17/32 on all four Muse shapes (19968x6656, 6656x19968, 4096x6656, 202048x6656): 8x1 wins everywhere, −3.8…−8% vs 4x2, all bit-identical (mismatches=0); e2e: decode-greedy 20.0→**20.7** (best 22.2→23.5), effort-low 35.0→**36.5** (+4.3%), xhigh 30.7→**32.0** (+4.2%), gen128 19.2→20.0, gen512 31.3→**32.5**, long-ctx p8k 15.9/p16k 16.3; prefill flat (path untouched at these sizes); greedy SHAs bit-identical; multi-turn identity OK; qwen4 smoke bit-identical (same TokenTrace sha). Shared kernel: qwen4 benefits identically (bit-exact) | **KEPT** |
+
 Machine-state note (2026-12-21): effort-xhigh reads 23.3-23.4 in the 2026-12-20 23:20 session but 19.9-20.0 in the 2026-12-21 01:00 session **on the identical binary** (interleaved E3-vs-E5 runs both give 19.9/20.0; direct fresh-vs-restore tests identical on both binaries, same sha + draft acceptance 397/1453). The cross-session xhigh drop is environmental (clock/thermal state after hours of benchmarking), not a regression — cross-time comparisons after long sessions are unreliable; interleave A/B runs when in doubt. Also: the harness reaps detached server process trees when the launching foreground command exits non-zero — always end server-launching commands successfully.
 
 Cumulative performance table (medians, INT4 pair, serve config above):
 
-| cell | baseline m0-base | after E2 | after E3 | after E5 | after E6 | after E7 (final) | Δ vs base |
+| cell | baseline m0-base | after E2 | after E3 | after E5 | after E6 | after E9 (final) | Δ vs base |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | 390.0 | 393.5 | 387.9 | +30.2% |
-| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | 394.5 | 394.8 | 392.6 | +46.5% |
-| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | 387.2 | 386.2 | 384.8 | +65.4% |
-| TTFT 16K s | 69.01 | 43.34 | 41.23 | 41.48 | 41.58 | 41.72 | −39.5% |
-| decode-greedy t/s | 14.5 | 14.1 | 14.1 | 14.1 | 16.8 | 20.2 (best 22.3) | +39.3% |
-| effort-low t/s | 27.4 | 28.0 | 27.9 | 27.7 | 35.5 | 35.1 | +28.1% |
-| effort-xhigh t/s | 23.4 | 23.2 | 23.3 | 19.9 | 25.2 | 30.7 | +31.2%† |
-| prod-sampling t/s | 25.2 | 31.2 | 31.5 | 29.9 | 37.4 | 38.1 (best 46.1) | +51.2%‡ |
-| gen512 t/s (1K prompt) | 13.9§ | — | 22.8 | 22.7 | 28.7 | 31.3 (‡high variance) | +26% vs E6 (§baseline run noisy) |
-| long-ctx decode p8k t/s | — | — | — | — | 12.6 | 15.5 | +23% (E7) |
+| prefill 3.2K tok/s | 298.0 | 381.1 | 394.5 | 390.0 | 393.5 | 391.5¶ | +31.4% |
+| prefill 8K tok/s | 268.0 | 381.6 | 399.1 | 394.5 | 394.8 | 397.0 | +48.1% |
+| prefill 16K tok/s | 232.7 | 370.5 | 389.5 | 387.2 | 386.2 | 382.3¶ | +64.3% |
+| TTFT 16K s | 69.01 | 43.34 | 41.23 | 41.48 | 41.58 | 42.0¶ | −39.1% |
+| decode-greedy t/s | 14.5 | 14.1 | 14.1 | 14.1 | 16.8 | 20.7 (best 23.5) | +42.8% |
+| effort-low t/s | 27.4 | 28.0 | 27.9 | 27.7 | 35.5 | 36.5 | +33.2% |
+| effort-xhigh t/s | 23.4 | 23.2 | 23.3 | 19.9 | 25.2 | 32.0 | +36.8%† |
+| prod-sampling t/s | 25.2 | 31.2 | 31.5 | 29.9 | 37.4 | 36.8 (best 41.7) | +46.0%‡ |
+| gen512 t/s (1K prompt) | 13.9§ | — | 22.8 | 22.7 | 28.7 | 32.5 | +4% vs E7 (§baseline noisy) |
+| long-ctx decode p8k t/s | — | — | — | — | 12.6 | 15.9 | +26% (E7+E9) |
 | multi-turn turn-2 prefill | full prompt | full prompt | full prompt | 26/249 tok (−89%) | unchanged | unchanged (identity OK) | new (E5) |
 | peak device mem | baseline | +96 MB (attn scratch cap) | +~110 MB (ring+tap) | +0 (snapshots are host RAM, budget-managed) | unchanged | unchanged | — |
+
+¶ E9 does not touch the prefill path at these batch sizes (chunks are ≥96
+rows → wave64); the small deltas vs E7 are 2-round noise.
 
 † See the machine-state note above: the E5-binary xhigh number is not comparable to the
 2026-12-20 baseline session; interleaved same-machine runs show E3 and E5 identical.

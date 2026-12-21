@@ -1431,7 +1431,9 @@ void LaunchKQuantSmallBatchByType(core::GgmlType type, const void* w,
 
 // opt-q4kxl: tile-configuration dispatch for WKQuantA8BlockedWmmaGEMMKernel.
 // The configurations mirror the Q8_0 launcher exactly so the two paths share
-// the same occupancy tuning.
+// the same occupancy tuning. Exception: the two BN=32 small-batch branches
+// use the opt-e9 8x1 warp layout (4-8% faster on the Muse verify shapes,
+// bit-identical); the Q8_0 launcher keeps its own tiles.
 template<core::GgmlType WType>
 void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
                                std::size_t batch, std::size_t m, std::size_t k,
@@ -1440,7 +1442,7 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     constexpr int kBM = 128;
     const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
     if (m >= (3 * k)) {
-      WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 4, 2, WType>
+      WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 8, 1, WType>
           <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
     } else {
       WKQuantA8BlockedWmmaGEMMKernel<kBM, 16, 4, 8, 1, WType>
@@ -1448,15 +1450,17 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     }
     return;
   }
-  // opt-e6: at 9-32 tokens the 32-token tile beats the 64-token mid tile
-  // ~1.4x on the verify shapes (same weight bytes, fewer idle lanes;
+  // opt-e6/opt-e9: at 9-32 tokens the 32-token tile beats the 64-token mid
+  // tile ~1.4x on the verify shapes (same weight bytes, fewer idle lanes;
   // bit-identical - the tile choice does not change the K accumulation).
   // Measured on gfx1151 at M in {4096, 6656, 19968, 202048}, K in {4096,
-  // 6656, 19968}: e.g. 19968x6656 b17 0.55 ms vs 0.78 ms mid.
+  // 6656, 19968}: e.g. 19968x6656 b17 0.55 ms vs 0.78 ms mid. opt-e9: the
+  // 8x1 warp layout (16x32 warp tiles) beats 4x2 by 4-8% at batch 4/17/32
+  // on every Muse shape, still bit-identical (mismatches=0 vs control).
   if (batch <= 32 && m >= 1024) {
     constexpr int kBM = 128;
     const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
-    WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 4, 2, WType>
+    WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 8, 1, WType>
         <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
     return;
   }
