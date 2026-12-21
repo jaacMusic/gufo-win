@@ -146,8 +146,17 @@ acceptance lift (92.89 t/s, acc 79%); adding `ssm_out` or HC classes *degrades*
 draft alignment (78.3–81.3 t/s, acc 55–67%) — excluded from the default set.
 The acceptance lift is specific to this XL+Q5_K sidecar pair (documented).
 
-**Workloads that benefit:** all MTP decode (serving and bench), AR decode
-marginally. No prefill cost, no memory concern (+50 MiB of 0.97 GiB copies).
+**Workloads that benefit:** MTP decode on the bench workload (**+14.0%**,
+re-verified post-mission identity-gated at F8: base 81.26 → new 92.67 tg128,
+three consistent interleaved pairs), AR decode marginally (+1.1%).
+**Transferability caveat (F8 serve A/B — valid redo, all four arms
+identity-gated):** on real-prose serving prompts the acceptance lift vanishes
+(base mean 74.9% vs new 74.6% — the 62→79% lift is bench-filler-specific: the
+attn_out numeric shift only matters when draft alignment is weak) and the C=1
+t/s advantage shrinks to **+2.6% (within round noise; directionally positive
+in both interleaved pairs)**. E1 stays KEPT: reproducible bench win,
+production-neutral-to-slightly-positive, no regressions. No prefill cost, no
+memory concern (+50 MiB of 0.97 GiB copies).
 
 ---
 
@@ -227,6 +236,15 @@ prefill and decode phase** — which is why most experiments closed NO CHANGE.
   `gufo-new.exe` in `%TEMP%\opencode\qwen4-mission\`; `build\release\gufo.exe`
   = final E1-equivalent build. Final validation suite F1–F4 re-run on it
   (§A).
+- **Post-mission re-verification (F8):** bench A/B reconfirms E1 at
+  **+14.0%** (81.26 → 92.67 tg128 MTP; identity gates sha `2ebfaa04…`/
+  `4503699f…` + copies 0.92/0.97 GiB per arm; pair deltas +12.3–15.9%).
+  Serve A/B (valid redo after an invalid first attempt — kill-guard name
+  mismatch sent all traffic to one engine; full postmortem in the mission
+  log): acceptance equal on prose (base 74.9% vs new 74.6%) and C=1 t/s
+  +2.6% (within noise) → **the acceptance lift is bench-filler-specific;
+  the production-path benefit is small but non-negative**. E1 remains KEPT.
+  131K and 262K prefill measured post-report (§A; F6/F7).
 
 ---
 
