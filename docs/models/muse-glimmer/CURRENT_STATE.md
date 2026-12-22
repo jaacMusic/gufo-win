@@ -7,11 +7,13 @@ BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md / MISSION-REPORT.md.
 
 ## Git state
 
-- Branch `main`, HEAD `53d491a76` "fix(serve): correct -c/--context help text".
-- Prior Muse mission final commit `37a90bc47` is an **ancestor** of HEAD, so HEAD
-  already contains all Muse E2–E10 optimizations plus later qwen3.8 / qwen4 work.
-- `build/release/gufo.exe` rebuilt 2026-12-21 22:49 from HEAD (ninja delta was a
-  single qwen3.8 executor object; Muse code unchanged since `37a90bc47`).
+- Branch `main`, HEAD `41937eaaa` "docs(muse-glimmer): session baseline + EXP-1
+  shrink-width A/B (reverted) + grounded tree-verify/W4A8 backlog" (this
+  session's docs checkpoint). Muse engine code == `53d491a76` (unchanged; EXP-1
+  reverted). Prior Muse mission final commit `37a90bc47` is an **ancestor**, so
+  HEAD contains all Muse E2–E10 optimizations plus later qwen3.8 / qwen4 work.
+- `build/release/gufo.exe` = known-good baseline build (rebuilt after EXP-1
+  revert); Muse code unchanged since `37a90bc47`.
 - User-dirty files left untouched and unstaged (qwen4 / gufo-desk work): see
   `git status`. Never stage them.
 
@@ -64,3 +66,10 @@ running.
    (draft-width policy confirmed optimal; chunk-2048 hard memory-gated; fq4 W4A8
    inert on this checkpoint). Next session should pursue T2 or T3, or re-profile to
    confirm the 134 GB/s decode GEMM bottleneck before committing.
+4. **New T2 blocker found + resolved in-source (this session):** under greedy the
+   drafter selector exports only `candidate_ids` (pre-transition order) + one-hot
+   probs; the true ranking signal `path_scores` (top_scores + low-rank transition)
+   is computed but NOT exported (dflash_kernels.hip FinalizeSelector 530-672). A
+   faithful best-first tree must first export `path_scores` (additive change to the
+   qwen36_a3b-shared selector → parity gate) or approximate with candidate_ids
+   order. Recorded in NEXT_RUN_BACKLOG T2 + OPTIMIZATION_KNOWLEDGE.

@@ -52,6 +52,17 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
   is the universal decode+prefill GEMM lever — but it is a large kernel port.
 - Draft acceptance is the decode ceiling: reasoning 27–35%, prose 12–15%.
   More accepted tokens/round (tree verification) is the largest remaining lever.
+- **Drafter selector ranking is NOT exported under greedy (blocks faithful
+  best-first tree; found in-source, dflash_kernels.hip FinalizeSelector 530-672).**
+  `LaunchDFlashSelectorBatch` computes per-position top-k and selects
+  `best_index = argmax path_scores`, `path_scores[c] = top_scores[c] + transition[c]`
+  (transition = low-rank pred_·projected_hidden·succ_ codebook dot). But it exports
+  only `candidate_ids` (ordered by PRE-transition top_scores) and, under greedy,
+  `candidate_probabilities` = one-hot. The true ranking signal `path_scores` is
+  computed but discarded. So a best-first tree cannot be ranked faithfully from the
+  current outputs; T2 must export `path_scores` (additive kernel change, selector is
+  SHARED with qwen36_a3b → parity gate) or approximate with candidate_ids order.
+  Lattice *token* extraction itself is cheap (pass non-null candidate buffers).
 - Prefill: chunk 1024 + WMMA attention to n≥2 + tail routing captured most of
   the easy win; chunk 2048 blocked by per-session state admission budget.
 

@@ -55,6 +55,21 @@ only at C1. Five pieces (all in-graph, no host read):
   (contract: src/models/qwen/hip/kernels/dflash_kernels.hpp:64-91). Pass device
   buffers sized count×sel_topk (sel_topk_ ≤16, validated dflash.cpp:147) to get
   the 15×16 lattice + probs. Greedy probs are one-hot (dflash_kernels.hip:430-680).
+- **RANKING signal under greedy — a real complication (resolved in-source this
+  session, dflash_kernels.hip FinalizeSelector 530-672).** `candidate_ids[i] =
+  top_ids[i]` is the per-position top-k tokens but ordered by the **pre-transition**
+  score (`MergeSelectorLists` sorts by partial_scores). The token the drafter
+  actually selects is `best_index = argmax path_scores`, where
+  `path_scores[c] = top_scores[c] + transition[c]` and `transition` is the low-rank
+  pred_·projected_hidden·succ_ codebook dot (530-624). Under **greedy** the exported
+  `candidate_probabilities` is **one-hot** (662-667), and `path_scores` is computed
+  but **NOT exported** — so the true confidence ranking is unavailable from the
+  current outputs, and candidate_ids order can differ from best-first order (the
+  transition re-ranks). For a faithful best-first tree T2 must EITHER (a) export
+  `path_scores` (small additive change to FinalizeSelector; the selector is SHARED
+  with qwen36_a3b → parity care + its own quality gate), OR (b) approximate with
+  candidate_ids pre-transition order (cheaper, may lower tree quality). Decide (a)
+  vs (b) before building tree_build.
 - **Per-row depth/RoPE.** kernels.hip: QkNormRopeKernel (line 68; angle
   `(pos_base+i)*rope_inv[j]` line 107), AttnKernel (141) / AttnKernelMH (237;
   `gpos=pos_base+i`), KKvWrite (478). Replace scalar `i` with a per-row depth[];
