@@ -63,9 +63,16 @@ clang++ from TheRock 10.0.0 (`-O2 -DNDEBUG -g`), `CMAKE_HIP_ARCHITECTURES=gfx115
   Microsoft DirectX Compute Graph Compiler (DXCGC) on RX 9000 / Radeon AI
   PRO / Ryzen AI MAX — the engine does not use DirectML/DX compute, so the
   expected inference gain is neutral-to-unknown, not proven. Official
-  installer: `https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-b.exe`.
-  `winget` carries no Adrenalin package on this host, so updates must come
-  from AMD Software or that page. Installing it resets GPU state: the running
+  installer: `https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-c.exe`
+  (1,786,344,096 bytes; the CDN 302s to a "Download-Incomplete" page unless
+  the request carries a browser User-Agent and an `amd.com` Referer — plain
+  `curl` without them fails). `winget` carries no Adrenalin package on this
+  host, so updates must come from AMD Software or that page.
+  Status 2026-12-22: installer downloaded and staged for the maintenance
+  window; size matches the CDN Content-Length exactly (1,786,344,096 bytes)
+  and the Authenticode signature verifies as Valid, signer "Advanced Micro
+  Devices" (CN/O=Advanced Micro Devices, California, US). Not installed: updating the GPU driver resets GPU state and
+  would take down the running model server. Installing it resets GPU state: the running
   `gufo serve` (and any loaded model) must be stopped first; do not update
   mid-session without a maintenance window.
 
