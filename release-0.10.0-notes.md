@@ -1,4 +1,4 @@
-**Muse-Glimmer-1.5-30B is now served** — a new model family lands end to end: text runtime with Harmony chat and streaming split, DFlash-2 drafter with adaptive draft width, FQ4 W4A8 closure, INT4 pairing, and the inkling2/o200k tokenizer. Its optimization mission moved prefill 3.2K **+33%** and 16K **+66%**, TTFT@16K **69.0 s → 41.5 s (−40%)**, decode-greedy **14.5 → 20.9 tok/s (+44%)**, and a continuation cache turns a multi-turn second prompt into a **26-of-249-token** delta (**−89%** prefill). On Qwen4-35B-A3B, profile-scaled decode-copy gates plus the Q4_1 `attn_out` default lift MTP decode **+13.7%** on the bench workload (acceptance 62% → 79%), the Dec-16/17 perf batch is re-landed (**32K prefill +39.1%**, load **22.4 s → 9.6 s**), and a ProposalSupport port adds **+3.1%** MTP decode. Two fixes: `serve`'s `-c/--context` help text, and Qwen's official 2026-11-07 chat template is accepted, so official-repo GGUFs load.
+**Muse-Glimmer-1.5-30B is now served** — a new model family lands end to end: text runtime with Harmony chat and streaming split, DFlash-2 drafter with adaptive draft width, FQ4 W4A8 closure, INT4 pairing, and the inkling2/o200k tokenizer. Its optimization mission moved prefill 3.2K **+33%** and 16K **+66%**, TTFT@16K **69.0 s → 41.5 s (+40% faster)**, decode-greedy **14.5 → 20.9 tok/s (+44%)**, and a continuation cache turns a multi-turn second prompt into a **26-of-249-token** delta (**+89%** less prefill). On Qwen4-35B-A3B, profile-scaled decode-copy gates plus the Q4_1 `attn_out` default lift MTP decode **+13.7%** on the bench workload (acceptance 62% → 79%), the Dec-16/17 perf batch is re-landed (**32K prefill +39.1%**, load **22.4 s → 9.6 s**), and a ProposalSupport port adds **+3.1%** MTP decode. Two fixes: `serve`'s `-c/--context` help text, and Qwen's official 2026-11-07 chat template is accepted, so official-repo GGUFs load.
 
 **Muse-Glimmer-1.5-30B optimization mission** (INT4 trunk 14.61 GiB + INT4 DFlash-2 drafter 1.88 GiB, `--sessions 1 --context 32768 --think on --speculative dflash2 --draft-tokens 15`; baseline `7c136b250` → final `37a90bc47`):
 
@@ -7,12 +7,12 @@
 | Prefill 3.2K | 298.0 | **396.0** (+33%) |
 | Prefill 8K | 268.0 | **394.5** (+47%) |
 | Prefill 16K | 232.7 | **386.6** (+66%) |
-| TTFT 16K | 69.01 s | **41.53 s** (−40%) |
+| TTFT 16K | 69.01 s | **41.53 s** (+40% faster) |
 | Decode-greedy | 14.5 | **20.9** (+44%) |
 | Effort-low 512 | 27.4 | **36.5** (+33%) |
 | Prod-sampling | 25.2 | **33.4** (+33%) |
 | Long-ctx decode p8k | 12.6 | **17.5** (+39%) |
-| Turn-2 prefill (multi-turn) | full prompt | **26/249 tok** (−89%) |
+| Turn-2 prefill (multi-turn) | full prompt | **26/249 tok** (+89% less) |
 
 Load stays ~24 s and peak device memory grows ~206 MiB. Quality gate: 4/4 greedy probes SHA-stable (3 bit-identical, 1 documented drift site). Kept: WMMA GQA-16 prefill attention (+28%/+59% at 16K), prefill chunk 1024 (+3.5%), continuation cache (restore bit-identical to fresh), 32-token WMMA tile (+19–28% decode), WMMA attention at verify sizes (+20–22%), 8x1 warp layout (+4%), prompt-tail mid tile (+1%). Rejected: Q8_0 drafter (slower), prefill chunk 2048 (state-admission gate), tile microbench (no gain). Tree verification was investigated and deliberately skipped — see `docs/models/muse-glimmer/MISSION-REPORT.md`.
 
@@ -27,11 +27,11 @@ Load stays ~24 s and peak device memory grows ~206 MiB. Quality gate: 4/4 greedy
 
 | Arm | Metric | Baseline | Re-landed | Δ |
 | --- | --- | ---: | ---: | ---: |
-| AR d0 | load | 22.4 s | **9.6 s** | −57% |
+| AR d0 | load | 22.4 s | **9.6 s** | +57% faster |
 | MTP d0 | pp2048 | 2830.7 ± 14.4 | **2971.3 ± 33.0** | +5.0% |
 | MTP d0 | tg128 | 77.6 ± 0.8 | **79.8 ± 4.1** | +2.9% |
 | AR 32K | pp32768 | 2150.0 | **2989.6** | +39.1% |
-| AR 32K | load | 20.5 s | **11.6 s** | −43% |
+| AR 32K | load | 20.5 s | **11.6 s** | +43% faster |
 
 The load drop is the native Q6_K routed experts: the Q6_K → Q8_0 re-encode the baseline performed is gone. Splice (#1814) stays out.
 
@@ -44,8 +44,8 @@ The load drop is the native Q6_K routed experts: the Q6_K → Q8_0 re-encode the
 - **Serving tools**: probe-turn MTP sidecar flag and the TTFT anatomy report; gufo-desk GUI rebuild (Outfit-embedded, `/metrics` readout, single-instance guard, kill-on-close engine job) — repo tool, not in the release zip.
 
 *Performance*
-- **Muse-Glimmer**: prefill +33%/+47%/+66% at 3.2K/8K/16K, TTFT@16K −40%, decode-greedy +44%, long-ctx p8k +39%, continuation cache (turn-2 prefill −89%), and the kept kernel work listed above.
-- **Qwen4-35B-A3B**: E1 MTP tg128 +13.7% on the bench workload; re-landed batch (native Q6_K experts, WMMA wide-prefill scorer with causal-extent gate, router fusion) 32K prefill +39.1%, load −57%, MTP pp2048 +5.0%; ProposalSupport binary search + grid swaps (gufo #2140/#2088) +3.1% MTP decode, bit-identical.
+- **Muse-Glimmer**: prefill +33%/+47%/+66% at 3.2K/8K/16K, TTFT@16K +40% faster, decode-greedy +44%, long-ctx p8k +39%, continuation cache (turn-2 prefill +89% less), and the kept kernel work listed above.
+- **Qwen4-35B-A3B**: E1 MTP tg128 +13.7% on the bench workload; re-landed batch (native Q6_K experts, WMMA wide-prefill scorer with causal-extent gate, router fusion) 32K prefill +39.1%, load +57% faster, MTP pp2048 +5.0%; ProposalSupport binary search + grid swaps (gufo #2140/#2088) +3.1% MTP decode, bit-identical.
 - **Qwen4 long context**: pp131072 2,853 tok/s and pp262144 2,725 tok/s (TTFT ≈ 45.9 s / 96.2 s), tg16 no degradation — the v0.9.0 "no long-context stress test" gap is closed for prefill; real-document long context is still TODO.
 
 *Fixes*
