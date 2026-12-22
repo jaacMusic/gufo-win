@@ -780,7 +780,7 @@ void PrintServeHelp(std::string_view program_name,
                      &served_model_name);
     parser.AddOption(
         "-c", "--context", "N",
-        "Context tokens per session (default: 0 = model native context)",
+        "Context tokens per session (default: 0 = per-model default)",
         "Model", &max_context);
 
     // Sampling Defaults
@@ -1322,7 +1322,7 @@ int RunServe(std::span<const char* const> args) {
                          &served_model_name);
     llm_parser.AddOption(
         "-c", "--context", "N",
-        "Context tokens per session (default: 0 = model native context)",
+        "Context tokens per session (default: 0 = per-model default)",
         "Model", &max_context);
     llm_parser.AddOption(
         "-n", "--max-tokens", "N",

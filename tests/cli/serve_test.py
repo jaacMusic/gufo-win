@@ -55,7 +55,7 @@ def main():
                  ["llm", "--served-model-name", "--verbose", "--model", "audio"]):
         check(["serve", *args], 1, "Error loading model 'audio'")
     check(["serve", "help", "unknown"], 2, "unknown serve command")
-    help_text = check(["serve", "llm", "--help"], 0, "model native context")
+    help_text = check(["serve", "llm", "--help"], 0, "per-model default")
     assert "-1 = until EOS or context full" in help_text
     assert "Path to GGUF model file (required)" in help_text
     assert "8589934592" in help_text
