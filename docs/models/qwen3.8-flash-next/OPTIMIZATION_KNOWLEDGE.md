@@ -64,6 +64,10 @@ Logs `T2-trace-{ar,mtp}.txt`. AR (n-gen 1024, d0):
   [mark_NN → mark_NN+1]. **No layer47 bucket exists**: "head wW" =
   [mark_47 → kVerifyEnd] = all of layer47 + the head phase. kVerifyBegin
   resets the chain.
+- Phase marks fire at phase END: when mark(ph) fires, busy["ph-<ph>"] +=
+  tick − previous mark tick (trace.hpp:295–306). So "gdnproj" = the ssm_in +
+  alpha_beta projections, "gdnscan" = the GatedDeltaNet call, "gdnout" = the
+  ssm_out output projection, "moe" = the routed-MoE work.
 - Bench structure (src/cli/bench/bench.cpp:1222–1263): each pp measurement =
   fresh session; loop runs `repetition 0..reps` with only `repetition > 0`
   timed → with `--repetitions 1` the trace window holds 2 prefill passes
@@ -100,6 +104,16 @@ Width sweep (T2-wsweep-p{256,512,1024}.txt; same trace, -n-gen 384 rep 1):
 
 - moe fits t(w) ≈ **3.82 ms fixed + 0.00363 ms/token** (fixed weight-gather +
   linear compute; 17.9 TF/s aggregate at w2048 vs ~35 TF/s class ceiling).
+- **Dense TF/s audit (EXP-2, read-only)**: ssm_in is STACKED
+  Stack({ssm_qkv 2560→10240, ssm_gate 2560→6144}) = 2560→**16384** Q8_0
+  (device_model.cpp:593–607; weights.cpp:189–196). gdnproj = 2×2048×2560×
+  16384 ≈ 172 GF/layer ÷ 4.96 ms = **34.6 TF/s ≥ the qwen4 sibling's 32 TF/s
+  WMMA ceiling** — no gap (the earlier 21.7 TF/s estimate wrongly assumed
+  10240 outputs, forgetting the stacked z-gate). Cross-checks: gdnout
+  (ssm_out 6144→2560) 64.4 GF ÷ 2.03 ms = 31.7 TF/s; full-attn attnproj
+  18.2 TF/s remains the known epilogue plateau (qwen4 E4 retune failed). The
+  prefill dense stack runs at its ceiling; remaining prefill levers are the
+  MoE fixed gather (T3), HC small-GEMM fusion (22%, diffuse), PLE (T5).
 - **Head bucket nearly FIXED ~50–63 ms across widths** in 2-pass averages.
   **RESOLVED (T3-reps5-p256.txt, --repetitions 5 → 6 w255 passes/window):
   `head w255 6x24.20`** → with steady s ≈ 2.9 ms (decode head, 286–368
@@ -109,14 +123,14 @@ Width sweep (T2-wsweep-p{256,512,1024}.txt; same trace, -n-gen 384 rep 1):
   prefill head ≈ 3 ms** = 0.24% of pp2048, ~1% of pp256. Prefill head is NOT
   a bottleneck; small-sample trace averages can be dominated by first-call
   cost — always separate with more reps before attributing.
-- **Remaining head target (steady, real)**: decode head 2.6–3.0 ms =
-  **10–12% of the AR body** at ~130–160 GB/s (55–70% of the 240 ceiling):
-  HcMix(hc_head) + Quantize + Q4_1 GEMV (358 MB) + 1 MB D2H. MTP verify head
-  is the same ~2.5–3 ms per cycle (6–7% of a 41.4–42.5 ms cycle) at any
-  w ≤ 8. Potential AR tg +3–5% / MTP +2% if the GEMV reaches ~200 GB/s with
-  per-row dot order preserved (the scatter variant re-associates the Q4_1 fma
-  chain — mmvq.hip.cpp:762–764 — so restructure must keep each row's
-  accumulation identical).
+- **Head target — CLOSED by EXP-1 (T7)**: the decode head (2.6–3.0 ms =
+  10–12% of the AR body) looked like 55–70% of ceiling, but the standalone
+  microbench (tools/bench/head_gemv_bench.hip) put the retained Q4_1 GEMV at
+  233.6 GB/s = **1.01× its read ceiling**; rows-per-CTA variants bit-identical,
+  no gain. The in-engine extra ~0.9–1.3 ms over the standalone GEMV is
+  HcMix/Quantize/D2H/launch small kernels — no kernel-level lever (EXP-1).
+  Vocab screening (the architectural avoidance) is correctness-blocked for
+  exact AR greedy. Do not re-open without new evidence.
 
 ## Head code path (executor.cpp:4693–4728, verified)
 
@@ -160,3 +174,7 @@ Width sweep (T2-wsweep-p{256,512,1024}.txt; same trace, -n-gen 384 rep 1):
   retune (epilogue-topology-bound, not tiles), LM-head prefill tile sweep
   (1-row GEMV at bandwidth floor), MTP draft-depth retune (controller picks
   width regardless of cap), MTP-block decode copies (Q5_K source ineligible).
+- From this mission: head GEMV geometry (EXP-1: 1.01× read ceiling;
+  rows-per-CTA variants bit-identical, no gain). gdnproj TF/s retune (EXP-2:
+  premise invalid — ssm_in is stacked 2560→16384 → 34.6 TF/s, above the 32
+  TF/s ceiling; no gap existed).

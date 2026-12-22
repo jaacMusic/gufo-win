@@ -7,8 +7,10 @@ published tables remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md.
 
 ## Git state
 
-- Branch `main`, HEAD `bb511ed3a` (docs: mission baseline, checkpoint-verified
-  architecture, backlog — 2026-12-21). Prior: `4515d0b46` (qwen4 E17).
+- Branch `main`, HEAD `f46e037f1` + this docs commit (EXP-2/T8 closure, T9
+  next — 2026-12-21). Prior: `f46e037f1` (EXP-1 head GEMV at ceiling + bench
+  tool), `0f50b1230` (prefill attribution), `bb511ed3a` (mission baseline),
+  `4515d0b46` (qwen4 E17).
 - Uncommitted user WIP present at session start — DO NOT TOUCH or commit:
   `docs/models/qwen4-35b-a3b/EXPERIMENTS.md` (M), `fetch-qwen4-35b.ps1` (M),
   `gufo-desk/*` (M/??), `tools/serving/ttft-probe/probe-turn.ps1` (M),
@@ -71,10 +73,12 @@ shares the executor profile with Qwen4-35B-A3B. Verified from `config.hpp`
 
 1. **Prefill (pp2048, 1233 ms/pass)**: MoE 44% (t(w) = 3.82 ms fixed +
    0.00363 ms/token/layer; fixed part likely gather at/near ceiling for skewed
-   bench routing), GDN chain 28% (gdnproj at ~21.7 TF/s vs sibling 32 — T8),
-   HC mix/combine 22%, full-attn 7% (attnproj ~18 TF/s, epilogue-locked per
-   qwen4 E4), head+layer47 5% (steady head ≈ 3 ms — resolved, T3 artifact),
-   PLE layer01 +12 ms.
+   bench routing — T3), GDN chain 28% (gdnproj 34.6 TF/s ≥ sibling ceiling —
+   T8 CLOSED EXP-2; gdnout 31.7 TF/s), HC mix/combine 22% (small skinny
+   GEMMs, launch-bound; fusion = project-scale), full-attn 7% (attnproj
+   ~18 TF/s, epilogue-locked per qwen4 E4), head+layer47 5% (steady head
+   ≈ 3 ms — resolved, T3 artifact; GEMV at 1.01× ceiling — EXP-1), PLE
+   layer01 +12 ms.
 2. **Decode AR (24.7–25.2 ms/token)**: bandwidth-bound overall (~232 GB/s),
    but the steady head complex is 2.6–3.0 ms (10–12%) at only ~55–70% of
    ceiling — T7. ph-moe w1 = 7.68 ms/token (28%) at 183 GB/s (76% ceiling).
@@ -85,18 +89,18 @@ shares the executor profile with Qwen4-35B-A3B. Verified from `config.hpp`
 
 ## Active experiment
 
-**None in flight — GPU BLOCKED.** An external `gufo.exe serve` process
-(PID 19708, started 19:20, qwen4-35b-a3b + MTP, port 8888) holds ~36.5 GB
-of the ~110.9 GiB device memory; a flash-next engine run (~104 GiB + scratch)
-would not fit alongside it. In-engine A/Bs deferred until it exits (check
-`tasklist /fi "imagename eq gufo.exe"`). T1–T3 profiling + T7 microbench
-complete (EXP-0/EXP-1 in OPTIMIZATION_LOG.md).
+**None in flight — GPU FREE** (the external serve exited; verified via
+tasklist). T8 closed read-only (EXP-2: premise invalid, gdnproj at ceiling).
+Next: T9 MTP idle/host-work audit (read-only first), then PLE scoping (T5)
+and online research per mission rules.
 
 ## Next concrete actions
 
-1. When the GPU is free: T8 investigation is read-only and can proceed now —
-   identify the wide-prefill ssm_in GEMM path (F16 route vs W8A8 tiled,
-   executor.cpp:1791–1855) and why it reaches ~21.7 TF/s vs the sibling's 32.
-2. T8 in-engine A/B (pp2048/256, same conditions) once the serve exits.
-3. If the serve persists: continue read-only work (T8 analysis, MTP idle
-   host-work audit, PLE fusion scoping) and surface the conflict to the user.
+1. T9: audit the MTP per-cycle host work (prefix-end→body 0.77–0.95 ms;
+   idle 2.4–2.7 ms/cycle) — itemize before editing; speculative-sampling
+   correctness is the risk gate (sha oracle + seeded replay).
+2. T5 scoping: PLE layer01 decode +0.5 ms/token (2%) / prefill +12 ms (1%);
+   ~10 small kernels, launch-bound (qwen4 E5 carry-over).
+3. Online research for new ideas (mission no-busywork rule); record in
+   UNCONVENTIONAL_IDEAS.md / NEXT_RUN_BACKLOG.md.
+4. Final validation + report as the window nears its end (~02:00).

@@ -37,14 +37,24 @@ REJECTED. Every unfinished task must appear here with its exact next action.
 - No production change. Bench kept in tools/bench (not wired into engine).
 - Next action: none for T7.
 
-## T8 — gdnproj prefill efficiency (21.7 TF/s vs sibling 32) — NEXT (investigation ready, in-engine runs BLOCKED by external qwen4 serve, see CURRENT_STATE)
+## T8 — gdnproj prefill efficiency — CLOSED: premise invalid (2026-12-21)
 
-- gdnproj 4.96 ms × 36 layers = 178.6 ms = 14.5% of pp2048 at ~21.7 TF/s;
-  qwen4 sibling hits 32 TF/s on its gdnproj (near WMMA ceiling). If matched:
-  ~57 ms/pass saved = +4.6% pp2048.
-- Next action: identify the wide-prefill path for ssm_in (F16 route vs W8A8
-  tiled; executor.cpp:1791-1855) and profile/measure that GEMM's achieved
-  TF/s at shape 2560→10240 before touching kernels.
+- EXP-2 (read-only): ssm_in is stacked 2560→16384 (qkv 10240 + z-gate 6144),
+  not 2560→10240. gdnproj achieves 34.6 TF/s ≥ the sibling's 32 TF/s WMMA
+  ceiling; gdnout 31.7 TF/s. No gap, no change. See OPTIMIZATION_LOG EXP-2.
+- Next action: none for T8.
+
+## T9 — MTP idle / host-work audit — NEXT (GPU free)
+
+- MTP cycle 41.4–42.5 ms: verify-body 87% busy, idle 2.4–2.7 ms/cycle (6%),
+  largest host item prefix-end→body ~0.77–0.95 ms (sampling/acceptance/
+  controller between GPU phases). Biggest remaining measured lever (~+5–6%
+  MTP tg if mostly recoverable), but it touches the speculative-sampling
+  host path — high correctness-risk area (seeded replay, p/q rejection);
+  needs a read-only audit first, then a minimal fix + sha-oracle A/B.
+- Next action: locate the per-cycle host loop (the kPrefixEnd→kVerifyBegin
+  gap; engine/runner/sampler code), itemize the 0.8–0.95 ms of host work,
+  and decide overlap/elimination candidates before any edit.
 
 ## T3 — Low-width prefill expert sweep (ideas 1/2) — PROMISING-UNINVESTIGATED
 

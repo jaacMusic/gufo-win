@@ -14,6 +14,30 @@ One section per completed experiment, newest first. Template:
 
 Retained results are mirrored into EXPERIMENTS.md (repo convention) when kept.
 
+## EXP-2 gdnproj prefill TF/s (T8) — NO CHANGE: premise invalid (2026-12-21)
+
+- Hypothesis: gdnproj (4.96 ms × 36 = 178.6 ms = 14.5% of pp2048) runs at
+  ~21.7 TF/s vs the qwen4 sibling's ~32 TF/s (near WMMA ceiling); matching it
+  would save ~57 ms/pass (+4.6% pp2048).
+- Investigation (read-only; GPU freed mid-mission, no runs needed): the
+  21.7 TF/s figure assumed ssm_in = 2560→10240. Actual shape: ssm_in is
+  STACKED Stack({ssm_qkv [2560→SsmConvChannels 10240], ssm_gate [2560→
+  SsmValueDim 6144]}) = 2560→16384 Q8_0 (device_model.cpp:593–607;
+  weights.cpp:189–196; config.hpp:83–88). Phase-mark semantics verified
+  (marks fire at phase END, trace.hpp:295–306): the gdnproj bucket = the
+  ssm_in + alpha_beta projections; wide prefill takes the fused
+  DenseF16SsmGemm (GEMM + conv in the projection's LDS tile,
+  executor.cpp:2760–2834) when stackable, else Dense() F16/W8A8 routes.
+- Achieved: 2×2048×2560×16384 ≈ 172 GF/layer ÷ 4.96 ms = **34.6 TF/s**, at
+  or above the sibling's 32 TF/s WMMA ceiling. Cross-check gdnout (ssm_out
+  6144→2560): 64.4 GF ÷ 2.03 ms = 31.7 TF/s. Even charging the whole "attn"
+  tail (0.62 ms/layer) to the projections: 30.8 TF/s.
+- Decision: **no production change** — the premise was a shape-assumption
+  error. The prefill dense stack runs at its ceiling; attnproj's 18.2 TF/s
+  stays the known epilogue plateau (qwen4 E4 failed to fix it).
+- Lessons: derive FLOP shapes from the weight-loading code (Stack/concat
+  changes rows) before targeting a trace bucket; bucket names hide shapes.
+
 ## EXP-1 Head GEMV geometry (T7) — NO MEANINGFUL IMPROVEMENT (2026-12-21)
 
 - Hypothesis: the steady decode/verify head complex (2.6–3.0 ms = 10–12% of
