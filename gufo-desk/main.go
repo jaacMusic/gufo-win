@@ -13,7 +13,88 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
+
+// ---------- windows process helpers ----------
+
+var (
+	pCreateJob      = k32.NewProc("CreateJobObjectW")
+	pSetJobInfo     = k32.NewProc("SetInformationJobObject")
+	pAssignProcJob  = k32.NewProc("AssignProcessToJobObject")
+	pOpenProcessJob = k32.NewProc("OpenProcess")
+	pCreateMutexW   = k32.NewProc("CreateMutexW")
+	pFindWindowW    = u32.NewProc("FindWindowW")
+	pSetForegroundW = u32.NewProc("SetForegroundWindow")
+	pGetLastError   = k32.NewProc("GetLastError")
+)
+
+// Resolve eagerly so no lazy GetProcAddress lands between CreateMutexW and
+// GetLastError, which would clobber the ERROR_ALREADY_EXISTS we must read.
+func init() {
+	pCreateMutexW.Find()
+	pFindWindowW.Find()
+	pSetForegroundW.Find()
+	pGetLastError.Find()
+}
+
+// jobExtLimitInfo mirrors JOBOBJECT_EXTENDED_LIMIT_INFORMATION; must stay 136
+// bytes on x64 or SetInformationJobObject rejects it.
+type jobExtLimitInfo struct {
+	perProcTime, perJobTime, limitFlags uint32
+	minWS, maxWS                        uintptr
+	activeProc                          uint32
+	affinity                            uint64
+	prioClass, schedClass               uint32
+	io                                  [6]uint64
+	procMemLim, jobMemLim               uintptr
+	procMemPeak, jobMemPeak             uintptr
+}
+
+// jobKillOnClose puts pid in a job that kills it when this app dies, so a
+// crashed gufo-desk never leaves gufo.exe holding the GPU (Strata does the
+// same). The job handle is kept open for the app's lifetime; returns 0 on
+// failure, in which case there is simply no crash protection.
+func jobKillOnClose(pid int) uintptr {
+	j, _, _ := pCreateJob.Call(0, 0)
+	if j == 0 {
+		return 0
+	}
+	var li jobExtLimitInfo
+	li.limitFlags = 0x2000 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if unsafe.Sizeof(li) != 136 {
+		procCloseHandle.Call(j)
+		return 0
+	}
+	if r, _, _ := pSetJobInfo.Call(j, 9, uintptr(unsafe.Pointer(&li)), uintptr(unsafe.Sizeof(li))); r == 0 {
+		procCloseHandle.Call(j)
+		return 0
+	}
+	if h, _, _ := pOpenProcessJob.Call(0x1F0FFF, 0, uintptr(pid)); h != 0 { // PROCESS_ALL_ACCESS
+		pAssignProcJob.Call(j, h)
+		procCloseHandle.Call(h)
+	}
+	return j
+}
+
+// singleInstance returns false and focuses the running app when another copy
+// of gufo-desk is already up, so two engines never fight over the GPU.
+func singleInstance() bool {
+	h, _, _ := pCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(ptr("GufoDesk.SingleInstance"))))
+	if h == 0 {
+		return true
+	}
+	if e, _, _ := pGetLastError.Call(); e == 183 { // ERROR_ALREADY_EXISTS
+		if wf, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(ptr("gufoDeskMain"))), 0); wf != 0 {
+			pShowWin.Call(wf, 9) // SW_RESTORE
+			pSetForegroundW.Call(wf)
+		} else {
+			alert("Gufo Desk is already running.")
+		}
+		return false
+	}
+	return true
+}
 
 // ---------- settings ----------
 
@@ -89,6 +170,7 @@ type Engine struct {
 	port    int
 	started time.Time
 	exit    string
+	job     uintptr  // kill-on-close job handle, open for the app lifetime
 	lines   []string // ring, cap 800, each prefixed with seq + tab
 	logSeq  int64
 }
@@ -147,8 +229,16 @@ func (e *Engine) start(args []string) error {
 	e.started = time.Now()
 	e.exit = ""
 	e.lines = nil
-	go e.pump(out)
+	if e.job != 0 {
+		procCloseHandle.Call(e.job) // previous engine is dead; release its job
+		e.job = 0
+	}
+	e.job = jobKillOnClose(e.pid)
+	done := make(chan struct{})
+	go func() { e.pump(out); close(done) }()
 	go func() {
+		<-done // drain all output before Wait closes the pipe, or the crash
+		// log tail is lost
 		err := cmd.Wait()
 		e.mu.Lock()
 		if err != nil {
@@ -460,6 +550,9 @@ func tryLaunch(form map[string]string) error {
 }
 
 func main() {
+	if !singleInstance() {
+		return
+	}
 	loadSettings()
 
 	startSampler()
