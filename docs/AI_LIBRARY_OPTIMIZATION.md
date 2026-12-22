@@ -100,6 +100,43 @@ native kernels embedded in the bench source, not library behavior. Engine
 throughput is dominated by the fork's own HIP kernels (custom wave64 GEMM,
 MMQ, attention), so external library versions are not the bottleneck here.
 
+### 3b. Engine-level A/B (`gufo bench`, flash-next UD-Q4_K_XL, 2026-12-22)
+
+Full engine built per tree (`build\release` = 10.0.0/clang 23,
+`build\release-rock102` = 10.2.0/clang 24, same repo commit), benched with
+the documented quick-bench command (`--n-prompt 2048 --n-gen 128 --n-depth
+0,16384 --temperature 0`), one engine at a time, GPU otherwise idle. Round 1
+ran 1 rep (10.0 first); round 2 ran 2 reps with reversed order (10.2 first).
+
+| Test | R1: 10.0 | R1: 10.2 | R2: 10.2 (first) | R2: 10.0 (second) |
+| --- | --- | --- | --- | --- |
+| Model load | 48.9 s | 58.9 s | 47.2 s | 46.3 s |
+| pp2048 | 1306.1 | 1306.5 | 1549.3 ± 19.3 | **1664.2 ± 6.9** |
+| tg128 (d0) | 36.12 | 36.25 | 38.37 ± 0.44 | 38.09 ± 0.40 |
+| pp2048 @ d16384 | **1176.5** | 1121.9 | 1386.9 ± 0.5 | **1474.5 ± 2.7** |
+| tg128 @ d16384 | 33.65 | 33.58 | 35.17 ± 0.01 | 35.48 ± 0.07 |
+
+(Round 2 absolutes are higher than round 1 on both builds — clock/thermal
+drift between sessions; only within-round order matters.)
+
+Verdict: **10.2 regresses prefill 5-7% and never wins.** In round 2 the 10.2
+build ran first (best-case clocks) and still lost pp2048 by 6.9% and
+pp@d16384 by 6.0%; round 1 showed the same d16384 gap (4.6%) with 10.0 first.
+Decode (tg) and model load are equal within noise. The regression is not in
+the ROCm libraries (microbenchmarks above are equal) — it is clang 24
+codegen for the fork's own prefill kernels compiled into `gufo.exe`.
+
+Numerics also diverge, deterministically per build: the d0 tg run ends its
+turn after 4 of 128 tokens on 10.0 vs 13 on 10.2, and 56 vs 36 at d16384 —
+the fused-kernel rounding shift docs/WINDOWS.md warns about, now observed at
+the generation level. Any future adoption would have to re-run the quality
+gates, not just the bench.
+
+Build-script gap found while standing up the 10.2 tree: hipBLASLt 1.5.0
+needs `libtensilelite-host.dll`, which was missing from the runtime copy
+list (fresh exe died with 0xC0000135 until it was copied next to the exe);
+`tools\windows\build.ps1` now copies it.
+
 ## 4. Isolated candidate: TheRock 10.2.0
 
 - Downloaded from AMD's official endpoint and extracted to an isolated tree
@@ -107,8 +144,10 @@ MMQ, attention), so external library versions are not the bottleneck here.
   repo was modified. SHA-256 of the tarball:
   `ACED4FF1733A08992140DE463276512B27FB4EC0D4602A5E50E91FABD36DF109`
   (no official sidecar checksum exists to compare against).
-- Not adopted: no measured benefit (§3), and docs/WINDOWS.md pins the port to
-  TheRock 10.0.0 because a newer clang can round fused kernels differently.
+- Not adopted: the engine-level A/B (§3b) shows a 5-7% prefill regression
+  with the 10.2/clang-24 toolchain and no decode gain, and docs/WINDOWS.md
+  pins the port to TheRock 10.0.0 because a newer clang rounds fused kernels
+  differently (confirmed at generation level in §3b).
 - Exact next-step recipe if a future measurement justifies it: configure a
   separate build directory with the same flags as docs/WINDOWS-DEV.md
   (`RelWithDebInfo`, `CMAKE_HIP_ARCHITECTURES=gfx1151`,
@@ -138,7 +177,8 @@ MMQ, attention), so external library versions are not the bottleneck here.
 ## 6. Recommended configuration (as of this audit)
 
 - Runtime/toolchain: TheRock ROCm 10.0.0 for Windows gfx1151 (pinned,
-  verified). No replacement adopted; none showed a measured gain.
+  verified). No replacement adopted; the 10.2.0 candidate regressed engine
+  prefill 5-7% with equal decode (§3b) and diverges numerically.
 - GPU driver: installed 26.10.1 (32.0.32015.7029). 26.12.1 WHQL (32.0.32031.5009)
   is available and supported on 8060S; no proven inference benefit (its DXCGC
   feature is DirectML-side), so update only in a maintenance window, then
