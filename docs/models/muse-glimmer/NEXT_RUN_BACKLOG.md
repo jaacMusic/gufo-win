@@ -92,11 +92,21 @@ only at C1. Five pieces (all in-graph, no host read):
 multi-turn/continuation (KV compaction) + EOS/cancellation + seeded replay.
 Preserve Q8_1 arithmetic (changing reduction order breaks byte-identity).
 
-**Next action:** read runtime.cpp Forward (502-760) + KAttn/KKvWrite in full;
-prototype tree_build/tree_meta/tree_accept as HOST code with an offline validator
-(feed existing linear-verify logits; confirm tree_accept == linear keeps) BEFORE
-any kernel surgery. Reference also: lxe/mgx (Rust, "15×16×16 bilinear Markov
-lattice" → 16-node tree via Exponential-Race, exact ZE / monotone MZE +15-35%).
+**Host prototype — COMPLETE (2026-12-22):** `docs/models/muse-glimmer/tree_verify_ref.py`
+is a validated host-side reference for `tree_build`/`tree_meta`/`tree_accept`/
+`tree_move_kv` (best-first over the per-position top-k lattice; ancestor-bitmask;
+sequential gather of the accepted path). `validate()` passes (invariants: ≤16 nodes,
+parent row < child row, depth=parent+1, masks reference only earlier rows) and
+`demo_gain()` shows the mechanism (a trap-branch lattice: linear accepts 0, tree
+accepts 3 via branching). It is a DESIGN reference, NOT a perf measurement — the
+real gain needs the trunk to score branched tokens (kernel work). It resolves the
+path_scores question for a first tree: build_tree ranks by lattice order
+(candidate_ids PRE-transition proxy), which is byte-identical-safe because the trunk
+re-verifies every row; exporting path_scores is an optional later fidelity
+refinement. Kernel surgery (per-row depth RoPE + ancestor-mask attention + KV
+staging/gather across SWA-ring AND global) remains 8-15h and is the next run's work.
+Reference also: lxe/mgx (Rust, "15×16×16 bilinear Markov lattice" → 16-node tree
+via Exponential-Race, exact ZE / monotone MZE +15-35%).
 
 ## T3 — Q4_K→Q8_0 load-time pre-dequant — PROMISING-UNINVESTIGATED
 
