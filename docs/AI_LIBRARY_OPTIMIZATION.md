@@ -137,6 +137,37 @@ needs `libtensilelite-host.dll`, which was missing from the runtime copy
 list (fresh exe died with 0xC0000135 until it was copied next to the exe);
 `tools\windows\build.ps1` now copies it.
 
+### 3c. Engine-level A/B on Qwen4-35B-A3B (2026-12-22)
+
+Same two builds, same quick-bench flags, production MTP head
+(`mtp-Qwen4-35B-A3B-Q5_K.gguf`, `--speculative mtp --draft-tokens 6`).
+Order 10.2 first, then 10.0; plain runs 2 reps, MTP runs 1 rep, plus a
+reversed-order MTP d0 confirmation at 2 reps.
+
+| Test | 10.2 (first) | 10.0 (second) | Winner |
+| --- | --- | --- | --- |
+| Model load | 14.9 s | 15.6 s | equal |
+| pp2048 | 2923.8 ± 32.0 | **3069.4 ± 1.2** | 10.0 +5.0% |
+| tg128 (d0, plain) | 63.77 ± 0.91 | 63.67 ± 0.76 | equal |
+| pp2048 @ d16384 | 2614.7 ± 10.3 | **2749.5 ± 5.4** | 10.0 +5.2% |
+| tg128 @ d16384 (plain) | 57.25 ± 0.18 | 56.84 ± 0.02 | equal (±0.7%) |
+| MTP pp2048 | 2795.3 | **2911.6** | 10.0 +4.2% |
+| MTP tg128 (d0) | 76.69 | **96.72** | 10.0 +26% |
+| MTP pp2048 @ d16384 | 2488.7 | **2604.8** | 10.0 +4.7% |
+| MTP tg128 @ d16384 | 172.58 | 171.19 | equal |
+
+MTP d0 confirmation, reversed order (10.0 first), 2 reps: pp2048
+2996.3 ± 2.5 (10.0) vs 2795.4 ± 25.8 (10.2); MTP tg128 **99.09 ± 0.22
+(10.0) vs 77.82 ± 0.78 (10.2)** — the ~26% MTP decode gap reproduces in
+both orders and is not an ordering artifact.
+
+Verdict: on the production model the 10.2/clang-24 toolchain loses prefill
+by 4-7% in every configuration and loses MTP speculative decode at d0 by
+~26% (reproduced); plain decode and d16384 MTP are equal. Part of the MTP
+gap is acceptance-rate sensitivity to the numerical divergence noted in
+§3b (different tokens drafted/accepted), but whichever mechanism dominates,
+the measured production-path throughput favors TheRock 10.0.0. Stay pinned.
+
 ## 4. Isolated candidate: TheRock 10.2.0
 
 - Downloaded from AMD's official endpoint and extracted to an isolated tree
@@ -177,8 +208,10 @@ list (fresh exe died with 0xC0000135 until it was copied next to the exe);
 ## 6. Recommended configuration (as of this audit)
 
 - Runtime/toolchain: TheRock ROCm 10.0.0 for Windows gfx1151 (pinned,
-  verified). No replacement adopted; the 10.2.0 candidate regressed engine
-  prefill 5-7% with equal decode (§3b) and diverges numerically.
+  verified). No replacement adopted: the 10.2.0 candidate regresses engine
+  prefill 4-7% on both bench models, cuts MTP speculative decode ~26% at
+  d0 (reproduced in both run orders, §3c), is equal on plain decode, and
+  diverges numerically at generation level.
 - GPU driver: installed 26.10.1 (32.0.32015.7029). 26.12.1 WHQL (32.0.32031.5009)
   is available and supported on 8060S; no proven inference benefit (its DXCGC
   feature is DirectML-side), so update only in a maintenance window, then
