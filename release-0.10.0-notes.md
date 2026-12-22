@@ -14,7 +14,7 @@
 | Long-ctx decode p8k | 12.6 | **17.5** (+39%) |
 | Turn-2 prefill (multi-turn) | full prompt | **26/249 tok** (−89%) |
 
-Load stays ~24 s and peak device memory grows ~206 MiB. Quality gate: 4/4 greedy probes SHA-stable (3 bit-identical, 1 documented drift site). Kept: WMMA GQA-16 prefill attention (+28%/+59% @16K), prefill chunk 1024 (+3.5%), continuation cache (restore bit-identical to fresh), 32-token WMMA tile (+19–28% decode), WMMA attention at verify sizes (+20–22%), 8x1 warp layout (+4%), prompt-tail mid tile (+1%). Rejected: Q8_0 drafter (slower), prefill chunk 2048 (state-admission gate), tile microbench (no gain). Tree verification was investigated and deliberately skipped — see `docs/models/muse-glimmer/MISSION-REPORT.md`.
+Load stays ~24 s and peak device memory grows ~206 MiB. Quality gate: 4/4 greedy probes SHA-stable (3 bit-identical, 1 documented drift site). Kept: WMMA GQA-16 prefill attention (+28%/+59% at 16K), prefill chunk 1024 (+3.5%), continuation cache (restore bit-identical to fresh), 32-token WMMA tile (+19–28% decode), WMMA attention at verify sizes (+20–22%), 8x1 warp layout (+4%), prompt-tail mid tile (+1%). Rejected: Q8_0 drafter (slower), prefill chunk 2048 (state-admission gate), tile microbench (no gain). Tree verification was investigated and deliberately skipped — see `docs/models/muse-glimmer/MISSION-REPORT.md`.
 
 **Qwen4-35B-A3B, E1 decode-copy gates** (UD-Q4_K_XL + Q5_K MTP sidecar, in-session interleaved A/B, greedy `-p 2048 -n 128 -r 5`):
 
