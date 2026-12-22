@@ -14,10 +14,28 @@ Ranked by expected value from MISSION-REPORT.md §5 + this session's findings.
 
 ## T2 — EXACT tree verification (Form A) — PROMISING-UNINVESTIGATED (HIGHEST VALUE)
 
-**Expected:** +7.8–23.5% greedy, +6.6–35.2% sampled (olishoc, same model/APU).
-**Byte-identical to plain greedy** → SHA-gate safe. Largest decode lever: amortizes
-the fixed ~15.4 GB/round weight read across more accepted tokens; helps most on
-prose where linear acceptance is only 12–15% (batch capacity idle at n≤17).
+**Expected (REFINED 2026-12-22 by online research — supersedes the old +8-23%
+note):** the real C1 gain is ~**6-14%** and **C1-ONLY** (Form A official challenge
+1-user +6.0%, local wall -12.3% at 1 user; every 2+ request extension was killed —
+tree16@2-4req gave acceptance +10.7% but throughput -5.5%). Decode is
+WEIGHT-BOUND at 1 request (~15.4 GB/Forward regardless of rows) so extra verified
+rows are ~free and accepted-length gain is profit; with more requests the extra
+rows cost real work. Maps to gufo-win (dense 30B, C1 bench) — premise holds, but
+the production win is SINGLE-USER. **Target reasoning/code (acceptance 27-61%,
+adaptive already full width), NOT prose** (EXP-1: forcing width regressed -3.9%).
+The old "+7.8-23.5% / helps prose most" framing was olishoc's different workload
+mix — distrust it; the lxe Form A numbers are the closer reference.
+
+**#1 RISK = bit-stability, NOT correctness (correction to "byte-identical → SHA-gate
+safe").** A tree changes row positions, so a BF16 near-tie argmax can flip and the
+output changes; byte-identity is NOT automatic and the 512-token SHA gate may miss
+rare flips (Form A saw 163-175 differing verifies, all near-ties in both top-4).
+Their fix list, adopted here: a **chain-shaped tree must match the linear path BIT
+FOR BIT first** (before any branching); RoPE position = prefix+depth; the ancestor
+mask must live INSIDE the fused verify-attention kernel (a flat-layout mask variant
+FAILED parity). gufo-win: put the mask test in AttnKernel (the n≤17 verify path),
+and prove chain-tree==linear bit-for-bit as the first kernel milestone. Also verify
+the tree path actually ACTIVATES (worker transitions / acceptance histogram).
 
 **Why not done:** needs trunk ancestor-mask attention + per-row-depth RoPE + KV
 compaction across SWA-ring/global pools. No tree infra exists in gufo. ~8–15 h

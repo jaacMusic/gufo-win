@@ -5,15 +5,49 @@ expected impact / risks / prototype status / experiments / lessons / next.
 
 ## Candidate ideas (pre-experiment, to validate or kill with measurements)
 
-1. **Draft-tree verification.** Problem: linear dflash2 accepts only one path;
-   prose acceptance is 12–15%. Current verify runs one candidate sequence per
-   round. Mechanism: verify a small draft *tree* in one batched pass (shared
-   prefix, branching tails) and accept the longest matching path, raising
-   accepted tokens/round without more GEMM weight traffic. Why insufficient now:
-   linear speculation wastes the idle batch capacity at n≤17. Expected: largest
-   decode lever (acceptance-bound). Risks: per-row-depth RoPE, tree-tail KV
-   compaction, cancellation/rollback correctness; riskiest change. Status:
-   candidate — see NEXT_RUN_BACKLOG.
+1. **Exact draft-tree verification (Form A).** Problem: linear dflash2 accepts
+   only one path; prose acceptance is 12–15%. Verify runs one candidate sequence
+   per round, wasting idle batch capacity at n≤17. Mechanism: best-first tree
+   over the drafter's per-position top-k lattice, verified in ONE pass inside the
+   existing 16-row forward; accept the longest trunk-consistent root path.
+   **Online research (2026-12-22) refined the estimate — see below.**
+   - **Reference blueprint = lxe/inference-optimization `token-tree-verification.md`
+     ("Form A", DDTree)**: 5 pieces, all in-graph, no host read — (1) tree_build
+     best-first by cumulative path prob, stop 16 nodes, node=`parent<<32|token`;
+     (2) tree_meta per-node token/position(prefix_len+depth)/depth/ancestor-bitmask;
+     (3) verify attention = existing fused kernel + ONE test (tree-node keys: query
+     attends only to keys whose bit is set in its ancestor mask; a per-row DEPTH
+     array supplies RoPE position AND SWA-window start); (4) tree_accept walk vs
+     target argmax → accepted length + rows; (5) tree_move_kv copy accepted path
+     K/V into sequential slots in BOTH KV pools (full-attn + SWA) in one launch +
+     gather drafter hidden rows by accepted node. Measured overhead ~26us/cycle
+     (build+meta+accept 13.5us, move_kv 5.4us, gather 7.4us); kernels only ~7.2KB.
+     This makes the kernel work MORE tractable than a from-scratch 8-15h guess.
+   - **GAIN CORRECTION (critical):** earlier "+8-23%" was too optimistic. Form A's
+     real C1 gain is ~**6-14%** (official challenge 1-user +6.0%; local wall
+     -12.3% at 1 user) and is **C1-ONLY** — every 2+ request extension was killed
+     (tree16@2-4req: acceptance +10.7% but throughput -5.5%). WHY: at 1 request
+     decode is WEIGHT-BOUND (extra rows ~free), so accepted-length gain is profit;
+     with more requests extra rows cost real work. Maps to gufo-win (dense 30B,
+     ~15.4 GB/Forward regardless of rows, bench is C1) — premise holds, but the
+     production win is SINGLE-USER only.
+   - **#1 RISK = bit-stability, NOT correctness.** Tree changes row positions →
+     BF16 near-tie argmax can flip → output changes; byte-identity is NOT
+     automatic and the 512-token SHA gate may miss rare flips. Their fix list: a
+     chain-shaped tree must match chain16 BIT FOR BIT first; RoPE position =
+     prefix+depth; ancestor mask INSIDE the fused verify kernel (a flat-layout
+     mask variant FAILED parity). gufo-win implication: put the mask test in
+     AttnKernel (the verify path), and prove chain-tree==linear bit-for-bit BEFORE
+     building the branching tree. Also verify the tree path actually ACTIVATES.
+   - **Target reasoning/code (acceptance 27-61%, adaptive already full width →
+     tree ≈ free), NOT prose** (EXP-1: forcing width regressed -3.9%).
+   - Status: **host prototype BUILT + VALIDATED + COMMITTED**
+     (`docs/models/muse-glimmer/tree_verify_ref.py`, commit 4643d5fd1):
+     build_tree/tree_meta/accept_tree/move_kv + assert-tested validate() and a
+     demo_gain() (linear 0 vs tree 3 on a trap branch). path_scores question
+     RESOLVED for a first tree: lattice (candidate_ids) order is byte-identical-
+     safe; exporting path_scores (qwen36_a3b-shared selector) is an optional later
+     fidelity refinement. Kernel surgery remains ~8-15h — see NEXT_RUN_BACKLOG T2.
 
 2. **Q4_K→Q8_0 load-time pre-dequant.** Problem: decode GEMM reads ~15.4 GB of
    Q4_K weights/round at only ~134 GB/s. Mechanism: dequantize to Q8_0 once at
