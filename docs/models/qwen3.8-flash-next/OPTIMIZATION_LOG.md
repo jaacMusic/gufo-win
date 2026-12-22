@@ -14,6 +14,44 @@ One section per completed experiment, newest first. Template:
 
 Retained results are mirrored into EXPERIMENTS.md (repo convention) when kept.
 
+## EXP-3 MTP idle / PLE I/O audit (T9) — NO CHANGE: cost is small, fixes constrained (2026-12-21)
+
+- Hypothesis: the MTP cycle's 2.4–2.7 ms idle (6%), largest item prefix-end→body
+  0.77–0.95 ms, is recoverable host work or overlappable PLE I/O.
+- Static itemization (engine.cpp PrepareDecode/FinishDecode): the verify chain
+  is fully host-known before verify launches; per-cycle host = acceptance loop
+  + sampler + controller + graph-launch gaps — no single heavy item; candidate
+  logits D2H only on the sampled fallback path. Greedy path runs
+  GreedyMtpPredictions (verify GPU pass + argmax) then a cheap accept loop.
+- Serve measurement (T10 run #1): under prose decode the PLE path does ~4200
+  disk reads + ~3900 cache hits per 112-token request (~50% unique-row miss on
+  diverse text). The PLE hash table (shard 4, 26.82 GiB) is NOT fully
+  device-resident (gpu_device_used 98.7 GiB vs ~109+ GiB for full residency).
+  Under bench filler (repetitive) hit rates are high → the 0.77–0.95 ms wait
+  is mostly overhead, not I/O.
+- Decision: **NO CHANGE**. (1) Residual critical-path PLE cost ≈ 2% of the MTP
+  cycle; (2) cross-stream overlap is constrained by broken gfx1151 stream
+  concurrency (UNCONVENTIONAL_IDEAS #8, ROCm/rocm-systems#10836); (3) full PLE
+  residency is infeasible at long context (KV headroom); (4) host-path edits
+  carry speculative-sampling correctness risk disproportionate to ~2%.
+- Lessons: serve's per-request log line carries ngram_rows/dedup/cache_hits/
+  disk_reads — the cheap way to get PLE I/O statistics without instrumentation;
+  the model thinks (reasoning_content) — text oracles must read that field.
+- Parked as serving levers: PLE hot-set residency / GPU n-gram speculation
+  (UNCONVENTIONAL_IDEAS #2 ext., #11); graph-launch-count instrumentation (T12).
+
+## EXP-4 MTP flag A/B on current build (T10) — IN PROGRESS (2026-12-21)
+
+- Question: do the documented MTP flags (--mtp-draft-vocab latin +4.9%,
+  --mtp-policy survival +8.7% w/ latin, README/Sept board) hold on this build?
+  bench.cpp lacks these flags → A/B through serve (prose prompt, 256 tok greedy).
+- Run #1 (single sample): decode_tps A 60.39 / B-latin 62.56 / C-survival
+  62.03 / D-both 61.55; identical draft stats (193/156, 80.8%) all configs.
+  Text oracle failed (reasoning_content) — fixed in v2.
+- Run #2: 4 configs × 2 interleaved rounds (t10-serve-ab-v2.ps1), reasoning
+  oracle + full metric lines. Decision rule: consistent gain across rounds AND
+  identical greedy text across configs. Result: (pending).
+
 ## EXP-2 gdnproj prefill TF/s (T8) — NO CHANGE: premise invalid (2026-12-21)
 
 - Hypothesis: gdnproj (4.96 ms × 36 = 178.6 ms = 14.5% of pp2048) runs at

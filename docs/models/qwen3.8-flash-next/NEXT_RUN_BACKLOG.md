@@ -44,17 +44,63 @@ REJECTED. Every unfinished task must appear here with its exact next action.
   ceiling; gdnout 31.7 TF/s. No gap, no change. See OPTIMIZATION_LOG EXP-2.
 - Next action: none for T8.
 
-## T9 — MTP idle / host-work audit — NEXT (GPU free)
+## T9 — MTP idle / host-work audit — CLOSED: no code change (2026-12-21)
 
-- MTP cycle 41.4–42.5 ms: verify-body 87% busy, idle 2.4–2.7 ms/cycle (6%),
-  largest host item prefix-end→body ~0.77–0.95 ms (sampling/acceptance/
-  controller between GPU phases). Biggest remaining measured lever (~+5–6%
-  MTP tg if mostly recoverable), but it touches the speculative-sampling
-  host path — high correctness-risk area (seeded replay, p/q rejection);
-  needs a read-only audit first, then a minimal fix + sha-oracle A/B.
-- Next action: locate the per-cycle host loop (the kPrefixEnd→kVerifyBegin
-  gap; engine/runner/sampler code), itemize the 0.8–0.95 ms of host work,
-  and decide overlap/elimination candidates before any edit.
+- Static itemization done (engine.cpp PrepareDecode/FinishDecode; see
+  OPTIMIZATION_LOG EXP-3): chain fully host-known before verify; per-cycle
+  host = acceptance loop + sampler + controller + graph-launch gaps; no
+  single heavy item; candidate-logits D2H only on sampled fallback.
+- Serve measurement (T10 run #1 logs): under prose decode the PLE path does
+  ~4200 disk reads + ~3900 cache hits per request (~50% unique-row miss);
+  under bench filler the 0.77–0.95 ms prefix-end→body wait is mostly
+  overhead, not I/O (high hit rate). Residual critical-path PLE cost ≈ 2%
+  of MTP cycle.
+- Decision: NO CHANGE tonight. Overlap fixes are constrained by broken
+  gfx1151 stream concurrency (UNCONVENTIONAL_IDEAS #8) and the GPU-sync
+  structure; PLE table full residency is infeasible at long context (memory
+  budget). Parked as serving levers: PLE hot-set residency (idea 2 ext.) and
+  graph-launch-count instrumentation (#7 → T12 below).
+- Next action: none for T9.
+
+## T10 — MTP flag A/B on current build (serve path) — IN PROGRESS (2026-12-21)
+
+- bench.cpp lacks --mtp-policy/--mtp-draft-vocab → A/B runs through serve.
+- Run #1 (single sample, 112-tok prose, 256 tok greedy): decode_tps
+  A-default 60.39 / B-latin 62.56 (+3.6%) / C-survival 62.03 (+2.7%) /
+  D-both 61.55 (+1.9%); identical draft stats (193 proposed/156 accepted,
+  80.8%) across all four. Text oracle failed (model thinks: all 256 tokens
+  are reasoning_content, content null) — fixed in v2.
+- Run #2 (v2 script, t10-serve-ab-v2.ps1): 4 configs x 2 interleaved rounds,
+  reasoning_content text oracle, full http metric lines. RUNNING.
+- Decision rule: retain/report a flag only with a consistent measured gain
+  across both rounds AND identical greedy text across configs (exact
+  verification). qwen4 E10 precedent: production MTP flags were neutral
+  there; README documents latin +4.9% / survival+latin +8.7% on the Sept
+  board — verify whether they hold on this build.
+- Next action: read v2 results, compute per-config means, write EXP-4 in
+  OPTIMIZATION_LOG, update report §3, commit.
+
+## T11 — Prefill chunk-tail split (short-prompt TTFT) — PROMISING-UNINVESTIGATED
+
+- Serve run #1 observed: a 112-token cold prompt ran as prefill_chunks=2
+  (max chunk 107 tokens). A 5-token tail pass pays the ~110–130 ms fixed
+  per-pass cost (TTFT-WARM-PATH) for 5 tokens. If the scheduler can avoid
+  splitting short prompts (or batch the tail with the first decode step),
+  cold short-prompt TTFT could drop ~25–45%.
+- Next action: read text_generation_scheduler.cpp prefill step sizing
+  (consumed_tokens accounting ~line 684); find why 112 split into 107+5;
+  check whether kMinBoundaryStep=128 (warm-path fix) governs; measure with
+  serve (ttft_ms) before/after if a minimal fix exists.
+
+## T12 — Graph-launch-count instrumentation (idea #7 carry-over) — PROMISING-UNINVESTIGATED
+
+- ROCm/rocm-systems#10834 reports graph replay dispatch ~10x Vulkan's. MTP
+  idle 2.4–2.7 ms/cycle, host/launch items ~1.5–1.8 ms. Count graph launches
+  per cycle (graph pool / capture-replay path in executor.cpp); attribute
+  idle fraction to replay dispatch before proposing merges.
+- Next action: locate the graph pool replay path; add a temporary counter
+  (diagnostic build only, not committed) or read capture/replay site counts
+  statically; decide whether merged-graph work is justified.
 
 ## T3 — Low-width prefill expert sweep (ideas 1/2) — PROMISING-UNINVESTIGATED
 

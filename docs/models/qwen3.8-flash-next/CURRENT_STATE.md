@@ -89,18 +89,19 @@ shares the executor profile with Qwen4-35B-A3B. Verified from `config.hpp`
 
 ## Active experiment
 
-**None in flight — GPU FREE** (the external serve exited; verified via
-tasklist). T8 closed read-only (EXP-2: premise invalid, gdnproj at ceiling).
-Next: T9 MTP idle/host-work audit (read-only first), then PLE scoping (T5)
-and online research per mission rules.
+**T10-v2 running** (serve flag A/B, 4 configs × 2 rounds, background shell
+sh_29b662d4e001AYQ5Dyi3KD0Aoi, started ~20:47, ETA ~20:57). GPU occupied by
+the A/B's own serve processes (one at a time, script-guarded). T9 CLOSED
+read-only (EXP-3: PLE cost ~2%, fixes constrained; no change). T8 CLOSED
+(EXP-2). Research persisted (UNCONVENTIONAL_IDEAS #7–14).
 
 ## Next concrete actions
 
-1. T9: audit the MTP per-cycle host work (prefix-end→body 0.77–0.95 ms;
-   idle 2.4–2.7 ms/cycle) — itemize before editing; speculative-sampling
-   correctness is the risk gate (sha oracle + seeded replay).
-2. T5 scoping: PLE layer01 decode +0.5 ms/token (2%) / prefill +12 ms (1%);
-   ~10 small kernels, launch-bound (qwen4 E5 carry-over).
-3. Online research for new ideas (mission no-busywork rule); record in
-   UNCONVENTIONAL_IDEAS.md / NEXT_RUN_BACKLOG.md.
-4. Final validation + report as the window nears its end (~02:00).
+1. Read T10-v2 results → per-config means across rounds; decide flags
+   (consistent gain + identical greedy text); write EXP-4 result, update
+   report §3, commit.
+2. T11 (backlog): prefill chunk-tail split (112-tok prompt → 107+5 two
+   passes; tail pays ~110–130 ms fixed) — read scheduler chunk sizing.
+3. T12 (backlog): graph-launch-count instrumentation for the MTP idle gap
+   (ROCm/rocm-systems#10834 carry-over).
+4. Final report fill-in (§1, §3, §4, §10, §11) + window-end handoff (~02:00).
