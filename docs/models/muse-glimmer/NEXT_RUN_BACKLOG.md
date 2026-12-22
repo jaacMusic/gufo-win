@@ -1,0 +1,115 @@
+# NEXT RUN BACKLOG — Muse Glimmer (2026-12-21 mission)
+
+Statuses: IN PROGRESS / AWAITING VALIDATION / PROMISING-UNINVESTIGATED /
+REJECTED. Every unfinished task must appear here with its exact next action.
+Ranked by expected value from MISSION-REPORT.md §5 + this session's findings.
+
+## T1 — Establish fresh session baseline — COMPLETE (2026-12-21)
+
+- Current build (HEAD 53d491a76, Muse code == 37a90bc47) reproduces the recorded
+  baseline within noise. Greedy SHA gate `muse_greedy_fix.py s0base` matches
+  `muse_greedy_final.json` 4/4. `muse_ab.py 3 s0base` medians: prefill 390.7,
+  decode-greedy 20.4, effort-low 36.1, effort-xhigh 31.7, prod-sampling 34.2.
+  Recorded in BENCHMARK_RESULTS.md "Session baseline".
+
+## T2 — EXACT tree verification (Form A) — PROMISING-UNINVESTIGATED (HIGHEST VALUE)
+
+**Expected:** +7.8–23.5% greedy, +6.6–35.2% sampled (olishoc, same model/APU).
+**Byte-identical to plain greedy** → SHA-gate safe. Largest decode lever: amortizes
+the fixed ~15.4 GB/round weight read across more accepted tokens; helps most on
+prose where linear acceptance is only 12–15% (batch capacity idle at n≤17).
+
+**Why not done:** needs trunk ancestor-mask attention + per-row-depth RoPE + KV
+compaction across SWA-ring/global pools. No tree infra exists in gufo. ~8–15 h
+kernel effort; do NOT sacrifice the linear path.
+
+**EXP-1 caveat (this session):** verify row count is NOT free at low acceptance —
+forcing full width (16 rows) on prose regressed decode-greedy -3.9%. The tree fits
+the SAME 16-row budget as full-width linear, so it must beat the CURRENT ADAPTIVE
+baseline (which shrinks prose to ~5 rows), not full-width linear. A/B the tree
+against adaptive, and consider combining tree + adaptive width (tree at shrunk width
+when acceptance is low). The olishoc +7.8-23.5% was measured on their fork; confirm
+it transfers against gufo's adaptive policy before committing to the full surgery.
+
+**Reference design — lxe/inference-optimization
+`techniques/speculative/token-tree-verification.md` ("Form A", built for the Muse
+Spark challenge, DFlash2):** 16-node best-first tree verified in ONE pass, used
+only at C1. Five pieces (all in-graph, no host read):
+1. `tree_build` — best-first over the drafter's per-position top-k lattice by
+   cumulative path probability, stop at 16 nodes; node = `parent<<32 | token`.
+2. `tree_meta` — per-node token id, position (`prefix_len+depth`), depth,
+   ancestor bitmask.
+3. verify attention — existing kernel + ONE test: for tree-node keys, a query row
+   attends only to keys whose bit is set in its ancestor mask; a per-row depth
+   array supplies the RoPE position and the SWA window start.
+4. `tree_accept` — walk tree vs target argmax → accepted length + rows on path.
+5. `tree_move_kv` — copy accepted path K/V into sequential slots in BOTH KV pools
+   (full-attn + SWA) in one launch; gather drafter hidden rows by accepted node
+   (index_select over the target taps) so the next draft starts right.
+
+**gufo-win adaptation map (exact targets, all re-verified in-source this session):**
+- **Lattice extraction — CHEAP, no kernel change.** dflash.cpp:419-423
+  `LaunchDFlashSelectorBatch(... sc->tok, sc->conf, sc->ps, sc->pi, nullptr,
+  nullptr, nullptr, {seq}, Vocab, sel_rank_, sel_topk_, s_)`. The three trailing
+  `nullptr`s are uniforms, **candidate_ids(out), candidate_probabilities(out)**
+  (contract: src/models/qwen/hip/kernels/dflash_kernels.hpp:64-91). Pass device
+  buffers sized count×sel_topk (sel_topk_ ≤16, validated dflash.cpp:147) to get
+  the 15×16 lattice + probs. Greedy probs are one-hot (dflash_kernels.hip:430-680).
+- **Per-row depth/RoPE.** kernels.hip: QkNormRopeKernel (line 68; angle
+  `(pos_base+i)*rope_inv[j]` line 107), AttnKernel (141) / AttnKernelMH (237;
+  `gpos=pos_base+i`), KKvWrite (478). Replace scalar `i` with a per-row depth[];
+  Runtime::Forward (runtime.cpp:502) must carry positions + ancestor mask.
+- **Verify attention mask.** gufo KAttn = WMMA core n≥32, scalar below (verify is
+  n≤17 → scalar). Add the ancestor-bitmask test for tree-node keys.
+- **KV compaction (THE hard, gufo-specific part).** runtime.cpp:199-262: SWA
+  layers use a ring (`ring_rows_ = sliding_window + kPrefillChunk + 16`), global
+  layers a full `[limit][kv_dim]`; both F32. ~39 SWA + 13 global (read `geo_.swa`).
+  Prefer scratch-KV-for-tree-nodes + copy-accepted-path→sequential slots (avoids
+  in-place ring compaction); handle ring wraparound + both pools in one launch.
+- **Verify-loop integration.** text_runner.cpp:262-367 DecodeStep. Keep the linear
+  path as a clean fallback (tree only when C1 + lattice present). Note line 358:
+  today rejected rows' KV/taps are "rewritten by the next committed pass" — a tree
+  breaks that assumption, hence tree_move_kv.
+- **Drafter hidden gather.** Next Draft() must resume from accepted-path context;
+  Inject(s, keep) re-feeds the ring, tree needs per-node gather of the 5 taps.
+
+**Validation:** greedy SHA gate (byte-identical) + muse_ab decode A/B +
+multi-turn/continuation (KV compaction) + EOS/cancellation + seeded replay.
+Preserve Q8_1 arithmetic (changing reduction order breaks byte-identity).
+
+**Next action:** read runtime.cpp Forward (502-760) + KAttn/KKvWrite in full;
+prototype tree_build/tree_meta/tree_accept as HOST code with an offline validator
+(feed existing linear-verify logits; confirm tree_accept == linear keeps) BEFORE
+any kernel surgery. Reference also: lxe/mgx (Rust, "15×16×16 bilinear Markov
+lattice" → 16-node tree via Exponential-Race, exact ZE / monotone MZE +15-35%).
+
+## T3 — Q4_K→Q8_0 load-time pre-dequant — PROMISING-UNINVESTIGATED
+
+- Opportunity: +9–15% e2e est (E1 GEMM ceiling +12–20%).
+- Files: runtime.cpp weight load path; quality study required.
+- Obstacles: +~13 GiB resident; requant error; load time.
+- Next action: confirm headroom in OS-visible/GPU carve; prototype dequant-on-load.
+
+## T4 — W4A8 runtime dispatch — SUPERSEDED (fq4 dispatch inert; see idea #3)
+
+- fq4 W4A8 dispatch is INERT on this checkpoint: `fq4_check_q4k` finds 0/416 trunk
+  matrices uniform (FQ4 needs one uniform scale across Q4_K's 8 sub-blocks), so all
+  fall back to Q8_1. Not a lever unless weights are re-quantized uniform.
+- The real W4A8 lever is the blocked GEMM port (snailbrainx `w4a8_blocked`,
+  22.5 TMAC/s ≈82% ceiling, per-256-group `sum_256` sidecar) — see
+  UNCONVENTIONAL_IDEAS idea #3 / OPTIMIZATION_KNOWLEDGE. Large kernel port, needs a
+  quality gate (W4A8 alters FP rounding).
+- Next action: if pursued, scope the `w4a8_blocked` port for verify GEMM shapes;
+  benchmark vs current Q8_1 batched GEMM at n≤17 before integrating.
+
+## T5 — Chunk 2048 w/ host-RAM-aware admission — PROMISING-UNINVESTIGATED (low)
+
+- Opportunity: ~+2% prefill; unblock prior E8 state gate.
+- Next action: compute admission budget from free host RAM; re-run E8 gate.
+
+## REJECTED (do not repeat without new justification)
+
+- Q8_0 drafter (prior E4a): slower e2e.
+- Q4_K tile geometry retuning (prior E1): production tile best-in-class.
+- Always-full draft width (EXP-1, this session): regresses prose decode-greedy
+  -3.9%; adaptive shrink-to-4 policy confirmed still beneficial. See OPTIMIZATION_LOG.

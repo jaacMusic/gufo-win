@@ -1,0 +1,54 @@
+# BENCHMARK RESULTS — Muse Glimmer mission working record (2026-12-21)
+
+Working record for this optimization session. Published/retained tables live in
+BENCHMARKS.md; this file carries the session's fresh measurements with exact
+conditions. Logs and raw JSON stay in `%TEMP%\opencode\` (muse_* files).
+
+## Conditions
+
+- Host: gfx1151 (Radeon 8060S), Windows 11 build 26300, 128 GiB LPDDR5X (~96 GiB
+  GPU carve), OS-visible 31.65 GiB. See CURRENT_STATE.md.
+- Binary: `build/release/gufo.exe` rebuilt 2026-12-21 22:49 from HEAD `53d491a76`
+  (Muse engine code identical to baseline `37a90bc47`).
+- Model: `%USERPROFILE%\models\muse-glimmer-1.5-30b\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+  (14.61 GiB) + drafter `MTP\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.75 GiB).
+- Server: `gufo serve --host 127.0.0.1 --port 8901 --sessions 1 llm --context 32768
+  --think on --speculative dflash2 --dflash-model <draft> --draft-tokens 15`.
+- Rig: `%TEMP%\opencode\muse_ab.py` (3-round A/B), `muse_depth.py`, `muse_greedy_fix.py`
+  (4-probe greedy SHA gate). One engine at a time; nothing else on the GPU.
+
+## Session baseline (2026-12-21, build HEAD 53d491a76, Muse code == 37a90bc47)
+
+`muse_ab.py 3 s0base` (3 rounds, log `muse_ab_s0base.log`). Greedy SHA gate
+`muse_greedy_fix.py s0base` matches `muse_greedy_final.json` 4/4 (correctness
+preserved). Reproduces the published baseline within run-to-run noise.
+
+| cell | 37a90bc47 record | this session (median / best) | Δ vs record |
+|---|---|---|---|
+| prefill 3.2K (pp tok/s) | 396.0 | 390.7 / 409.1 | −1.3% (noise) |
+| decode-greedy 256 (tg) | 20.9 | 20.4 / 22.9 | −2.4% (noise) |
+| effort-low 512 | 36.5 | 36.1 | −1.1% (noise) |
+| effort-xhigh 512 | 32.0 | 31.7 | −0.9% (noise) |
+| prod-sampling 256 | 33.4 | 34.2 | +2.4% (noise) |
+
+Baseline is sound. Any experiment must beat these medians beyond noise (≥~3%
+on decode/prefill, interleaved A/B when drift is suspected).
+
+## Experiment measurements (newest first)
+
+### EXP-1 always-full draft width — FAILURE (reverted), 2026-12-21
+
+muse_ab.py 3 rounds, identical conditions (server s0full, always MaxDrafts=15):
+
+| cell | s0base adaptive med/best | s0full always-15 med/best |
+|---|---|---|
+| prefill 3.2K | 390.7 / 409.1 | 388.7 / 394.5 |
+| decode-greedy 256 | 20.4 / 22.9 | 19.6 / 21.9 |
+| effort-low 512 | 36.1 | 35.5 |
+| effort-xhigh 512 | 31.7 | 30.6 |
+| prod-sampling 256 | 34.2 | 38.8 |
+
+Verdict: full-width regresses decode-greedy (prose, low acceptance) −3.9%; the
+adaptive shrink-to-quarter policy is still correct. effort-xhigh gap is noise
+(adaptive already runs full width at high acceptance). Reverted; known-good
+binary rebuilt. See OPTIMIZATION_LOG.md EXP-1.
