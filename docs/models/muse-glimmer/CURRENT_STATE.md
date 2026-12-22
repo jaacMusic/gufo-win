@@ -7,11 +7,12 @@ BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md / MISSION-REPORT.md.
 
 ## Git state
 
-- Branch `main`, HEAD `41937eaaa` "docs(muse-glimmer): session baseline + EXP-1
-  shrink-width A/B (reverted) + grounded tree-verify/W4A8 backlog" (this
-  session's docs checkpoint). Muse engine code == `53d491a76` (unchanged; EXP-1
-  reverted). Prior Muse mission final commit `37a90bc47` is an **ancestor**, so
-  HEAD contains all Muse E2–E10 optimizations plus later qwen3.8 / qwen4 work.
+- Branch `main`, HEAD `fdaacf32e` "docs(muse-glimmer): record selector
+  greedy-ranking blocker for tree-verify" on top of `41937eaaa` (session docs
+  checkpoint: baseline + EXP-1 + grounded backlog). Muse engine code ==
+  `53d491a76` (unchanged; EXP-1 reverted). Prior Muse mission final commit
+  `37a90bc47` is an **ancestor**, so HEAD contains all Muse E2–E10 optimizations
+  plus later qwen3.8 / qwen4 work.
 - `build/release/gufo.exe` = known-good baseline build (rebuilt after EXP-1
   revert); Muse code unchanged since `37a90bc47`.
 - User-dirty files left untouched and unstaged (qwen4 / gufo-desk work): see
