@@ -641,6 +641,11 @@ void TextModelRunner::StreamPersistentSnapshot(
   sink(payload);
 }
 
+/// A shared-prefix boundary closer than this to the resume point or the prompt
+/// end cannot repay the extra prefill pass it forces: every pass sweeps all
+/// experts (about 130 ms) whatever its width.
+constexpr std::size_t kMinBoundaryStep = 128;
+
 struct TextRunnerPool::Request::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner,
        std::shared_ptr<ContinuationDiskStore> persistent_store,
@@ -668,6 +673,12 @@ struct TextRunnerPool::Request::Impl {
     // prefix the next turn can reuse.
     auto count = cache_prefix_tokens == 0 ? prompt.size() : cache_prefix_tokens;
     if (lease.restored_from_disk() && prefill_offset == prompt.size())
+      count = prompt.size();
+    // A stable boundary one short pass from the live frontier checkpoints
+    // almost nothing here, yet splits the suffix into passes that each pay
+    // the full expert sweep and serializes the capture into TTFT. The next
+    // turn falls back to the full-prompt snapshot published after first token.
+    if (count < prefill_offset + kMinBoundaryStep)
       count = prompt.size();
     snapshot_tokens.reserve(prompt.size());
     snapshot_tokens.assign(prompt.begin(), prompt.begin() + count);
