@@ -2,6 +2,27 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## End-of-Feed draft-head sync (serving TTFT)
+
+2026-12-18. The MTP draft head (`mtp_position`) is never advanced by the trunk
+`Forward`, and `Session::Feed` skips its start-of-loop `DraftCatchUp` while the
+token buffer is empty — the first prefill chunk of a cold session. The boundary
+snapshot captured after that chunk therefore stored a stale `mtp_position=0`,
+and the next turn's `DraftCatchUp` replayed the whole restored context (~2064
+tokens) to rebuild draft KV the trunk had already computed. Syncing the head to
+the trunk frontier at the end of `Feed` (guarded on `MtpEnabled &&
+!tokens_.empty() && !after.empty() && mp < size`) made that snapshot store a
+consistent position: turn2's chunk-1 forward dropped 183.1→100.3 ms, ≈ the
+MTP-off control's 84.1 ms, confirming the redundant replay was gone.
+
+**Verdict: REJECTED** — no TTFT win. The replay was overlapped with the PLE
+n-gram gather (~106 ms `ple-wait`), the binding cost, so removing the overlapped
+work did not shorten turn2's wall time (316.7→326.2 ms, within noise). The
+`[ttft]` "forward" mark spans `DraftCatchUp` + trunk `Forward` together, so a
+shrinking forward mark is not a shrinking TTFT. Reverted — liability on the
+draft/snapshot/decode path without reward. Full anatomy and the structural floor
+behind the remaining warm-turn cost: [TTFT-ANATOMY.md](TTFT-ANATOMY.md).
+
 ## One engine, profile whitelist
 
 **Tried:** a second executor for Qwen4. **Chosen:** add `qwen4_35b_a3b` next to

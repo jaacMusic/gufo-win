@@ -7,7 +7,8 @@ param(
   [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path,
   [string]$Model = "$env:USERPROFILE\models\qwen38-flash-next-v31\UD-Q4_K_XL\Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
   [string]$HipBin = 'C:\dev\TheRock\build\bin',
-  [string]$Dir = "$env:TEMP\opencode\ttft"
+  [string]$Dir = "$env:TEMP\opencode\ttft",
+  [string]$Mtp = ''  # MTP sidecar GGUF; empty = no speculative decoding
 )
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $Root 'build\release\gufo.exe'
@@ -25,10 +26,13 @@ function Payload($messages) {
     ConvertTo-Json -Depth 6
 }
 
-$proc = Start-Process -FilePath $exe -ArgumentList @(
+$serveArgs = @(
   'serve', '--host', '127.0.0.1', '--port', '8899', '--sessions', '1',
   '--model', "`"$Model`"", '--context', '32768'
-) -RedirectStandardOutput "$Dir\serve-turn.out" -RedirectStandardError "$Dir\serve-turn.err" -PassThru -NoNewWindow
+)
+if ($Mtp) { $serveArgs += @('--speculative', 'mtp', '--mtp-model', "`"$Mtp`"") }
+$proc = Start-Process -FilePath $exe -ArgumentList $serveArgs `
+  -RedirectStandardOutput "$Dir\serve-turn.out" -RedirectStandardError "$Dir\serve-turn.err" -PassThru -NoNewWindow
 
 try {
   $up = $false

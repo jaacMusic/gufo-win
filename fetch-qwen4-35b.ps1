@@ -1,4 +1,4 @@
-# Resumable, parallel download of ukisai/Swift-Qwen4-35B-A3B-GGUF for gufo.
+# Resumable, parallel download of unsloth/Muse-Glimmer-1.5-30B-GGUF for gufo.
 #
 # Each file is pulled as independent 1 MiB byte ranges under <Dest>\.parts with
 # $Workers curl processes at once, so a rerun fetches only the missing or short
@@ -8,12 +8,12 @@
 # relaunching it after a drop, a reboot or a killed shell.
 param(
   [string]$Quant = 'Q4_K_XL',
-  [string]$Revision = '660ec6cb76afef682697c24d03c331ee2d9c0d05',
-  [string]$Dest = "$env:USERPROFILE\models\qwen4-35b-a3b-swift",
+  [string]$Revision = '2dd5a0f81302c37277e463196ef0f0fe71d331ee',
+  [string]$Dest = "$env:USERPROFILE\models\muse-glimmer-1.5-30b",
   [int]$Workers = 16
 )
 $ErrorActionPreference = 'Stop'
-$Repo = 'ukisai/Swift-Qwen4-35B-A3B-GGUF'
+$Repo = 'unsloth/Muse-Glimmer-1.5-30B-GGUF'
 $chunk = [int64]1MB    # Int64: [math]::Min must not pick the Int32 overload on 20 GB files. One dropped range costs at most 1 MB.
 
 New-Item -ItemType Directory -Force $Dest | Out-Null
@@ -46,9 +46,10 @@ $null = $power::SetThreadExecutionState(0x80000001)
 $api = "https://huggingface.co/api/models/$Repo/revision/$Revision`?blobs=true"
 try { $listing = (Invoke-RestMethod -Uri $api -TimeoutSec 60).siblings }
 catch { throw "Hub rejected $Repo@$Revision (repo moved or offline?): $($_.Exception.Message)" }
-$targets = @($listing | Where-Object { $_.rfilename -like "$Quant/*" } |
+# This repo keeps root-level files named Muse-Glimmer-1.5-30B-UD-<quant>.gguf, not a quant folder.
+$targets = @($listing | Where-Object { $_.rfilename -eq "Muse-Glimmer-1.5-30B-UD-$Quant.gguf" } |
   ForEach-Object { [pscustomobject]@{ n = $_.rfilename; size = [int64]$_.size; sha = if ($_.lfs) { if ($_.lfs.sha256) { $_.lfs.sha256 } else { $_.lfs.oid } } else { $null } } })
-if ($targets.Count -eq 0) { throw "no file in $Repo@$Revision matches: $Quant/*" }
+if ($targets.Count -eq 0) { throw "no file in $Repo@$Revision matches: Muse-Glimmer-1.5-30B-UD-$Quant.gguf" }
 $grand = ($targets | Measure-Object size -Sum).Sum
 $base = "https://huggingface.co/$Repo/resolve/$Revision"
 Add-Content -Path (Join-Path $partsRoot 'fetch.log') -Value ("{0}  {1}@{2}: {3} files, {4:N1} GB" -f (Get-Date).ToString('HH:mm:ss'), $Repo, $Revision, $targets.Count, ($grand / 1GB))
