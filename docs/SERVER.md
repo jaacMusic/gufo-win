@@ -64,14 +64,25 @@ Their detailed contracts are defined in [Command-Line Interface](CLI.md) and
 Qwen HTTP requests share one immutable `QwenGpuModel` containing the mapped
 weights and tokenizer. Each request leases a preallocated `QwenGpuExecutor`
 with independent KV, recurrent, graph, activation, and logit state.
-`--sessions N` controls the bounded session pool. The scheduler batches ready
-requests when the model runner supports their execution mode. Each batched
-prefill amortizes the per-pass weight traffic, so the pool, not the chunk size,
-is what raises aggregate throughput on concurrent requests: on gfx1151 with
-this class of model, four concurrent 2K-token prefills take 3210 ms with two
-sessions against 6371 ms sequentially (1.98x), and four sessions add nothing
-beyond 2.0x. Request state is capped in aggregate, so `-j 4 --context 262144`
-fails to load while `-j 2 --context 131072` fits.
+`--sessions N` controls the bounded session pool. The scheduler serializes
+model execution; the unit of parallelism is a batched decode plan that
+advances one token per leased session, so more than one request only gains
+when the pool is larger than one (at `--sessions 1` every concurrency level
+runs serial plans). Prefill is per-request: concurrent prefills queue at
+roughly the single-stream aggregate rate. The historical 1.98x figure (four
+concurrent 2K prompts, 3210 ms vs 6371 ms sequential, Flash-Next `-j 2`) is
+end-to-end wall time from batched decode interleaving, not batched prefill.
+Request state is capped in aggregate, so `-j 4 --context 262144` fails to
+load while `-j 2 --context 131072` fits.
+
+Measured on gfx1151 (2026-12-22, [docs/CONCURRENCY-REPORT-20261222.md](CONCURRENCY-REPORT-20261222.md)):
+Qwen4-35B-A3B gains +15-22% aggregate output throughput at C>=2 with
+`--sessions 4` at context 524288 — the capacity cap (16.8 GB of request state
+per session) — with bit-identical greedy outputs and no single-stream change;
+Flash-Next loses ~8% end-to-end at `--sessions 2` (its batched step costs more
+than two serial steps) and two sessions do not fit at context 262144, so keep
+`--sessions 1` there. Reproduce with
+`python tools/serving/sessions-sweep.py`.
 
 Text serving defaults match llama.cpp for context and generation length:
 
