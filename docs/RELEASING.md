@@ -67,12 +67,15 @@ Set the code page first, and read the file as UTF-8 without a BOM:
 
 ```powershell
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$b = (gh release view v0.10.0 -R jaacMusic/gufo-win --json body -q .body) -join "`n"
-$a = [System.IO.File]::ReadAllText((Resolve-Path release-0.10.0-notes.md),
-      (New-Object System.Text.UTF8Encoding($false))) -replace "`r`n", "`n"
-$a.TrimEnd() -eq ($b -replace "`r`n", "`n")   # must be True
-($b.ToCharArray() | ? { $_ -eq [char]0x2212 }).Count   # must be 0
+$enc = New-Object System.Text.UTF8Encoding($false)
+$a = (([System.IO.File]::ReadAllText((Resolve-Path release-0.10.0-notes.md), $enc)) -replace "`r`n", "`n")
+$b = (((gh release view v0.10.0 -R jaacMusic/gufo-win --json body -q .body) -join "`n") -replace "`r`n", "`n")
+$a.TrimEnd() -eq $b.TrimEnd()                        # must be True
+([char[]]$b | Where-Object { $_ -eq [char]0x2212 }).Count   # must be 0
 ```
+
+Normalise **and trim both sides** — trimming only one reports a false mismatch
+on the trailing newline.
 
 `--json body -q .body` yields an **array of lines** here, so `-join` it before
 comparing lengths. `gh release view` has no `title` field — the release title
