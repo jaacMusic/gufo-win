@@ -9,14 +9,27 @@ memory).
 
 ## 1. Executive summary
 
-[PLACEHOLDER — fill after T9/T10]
+**Result: no production-code change was retained — this engine build is
+already at the hardware ceiling on every lever the mission measured, or the
+premise was invalid, or the behavior proved by-design.** Five investigations
+ran: (EXP-0) the "prefill head 35–50 ms" signal was a first-call artifact
+(steady head ≈ 3 ms); (EXP-1) the LM-head GEMV is at 1.01× the memory
+ceiling — bit-identical variants, no gain; (EXP-2) gdnproj prefill runs at
+34.6 TF/s ≥ the qwen4 sibling's WMMA ceiling — premise invalid; (EXP-3/T9)
+the PLE decode wait is ~2% of cycle and overhead-dominated under filler,
+~47% disk-hit under prose but hidden by async workers, full residency
+infeasible at 98.7/112.6 GiB; (EXP-4/T10) MTP flag A/B over serve
+(latin/survival/both × 2 interleaved rounds): default best both rounds,
+greedy text + draft behavior identical — flags are no-ops on this workload;
+(T11) the serve prefill 107+5 split is by design (stable chat-template
+frontier snapshot for prefix reuse; ~89 ms tail pass ≈ 18–21% of short-prompt
+TTFT — engine-layer redesign parked as backlog).
 
-Headline: this session established the first reproducible same-conditions
-baseline for this model on this board, verified the architecture from the
-checkpoint itself, attributed prefill/decode time per phase with a new trace
-semantics understanding, and measured the three largest candidate levers
-(LM-head GEMV, GDN input projection, MTP decode idle) — the first two are at
-the hardware ceiling (no code win available), the third is itemized below.
+What was retained: the first reproducible same-conditions baseline for this
+model on this board, checkpoint-verified architecture, per-phase prefill and
+decode attribution with corrected trace semantics, a standalone head-GEMV
+bench, the serve measurement instrument (request log line +
+`GUFO_TTFT_DEBUG=1`), and a quantified, risk-ranked backlog.
 
 ## 2. Original vs final results
 
@@ -28,7 +41,11 @@ full conditions in BENCHMARK_RESULTS.md):
 | AR  | 1619.48   | 1476.80       | 37.07    | 32.81        |
 | MTP | 1567.55   | 1435.40       | 58.82    | 63.86        |
 
-Final: [PLACEHOLDER — unchanged unless T10 retains a flag config]
+Final: **identical to baseline — no code change retained** (every experiment
+closed at ceiling, premise invalid, no measurable gain, or by-design). Serve-path
+addenda measured this session: MTP chat decode 62.6 tok/s (112-token prose
+prompt, 256 tok, C1, greedy, acceptance 80.8%); TTFT 457–512 ms on the short
+prompt, dominated by the two-pass prefill split (§4/T11).
 
 Caveats recorded at baseline: tg filler prompt ends its turn after 4/128
 tokens (AR) — tg rates include post-turn handling; single repetition;
@@ -37,17 +54,18 @@ historical only.
 
 ## 3. Successful optimizations kept
 
-[PLACEHOLDER — T10 outcome]
-
-No production-code change was retained from the kernel-level experiments:
-EXP-1 and EXP-2 both measured at the hardware ceiling (below). The retained
-artifacts are tooling and knowledge:
+No production-code change was retained (T10: the default config is best —
+flags are no-ops on this workload; §4). The retained artifacts are tooling
+and knowledge:
 
 - `tools/bench/head_gemv_bench.hip` — standalone LM-head GEMV bench with
   read-ceiling control and bit-identical rows-per-CTA variants.
 - Trace semantics documentation (OPTIMIZATION_KNOWLEDGE.md) — how to measure
   this engine correctly (eager/graph inflation, width labels, layer-bucket
   attribution, first-call artifacts).
+- Serve measurement instrument: the per-request log line (ngram counters,
+  cache state, ttft, decode_tps, acceptance) + `GUFO_TTFT_DEBUG=1` ttft
+  probes; scripts in the mission temp dir.
 - `head_gemv_bench` + reps-separation methodology now available for future
   head/decode work.
 
@@ -77,7 +95,46 @@ sibling's narrower projection) explains the earlier apparent gap. No change.
 Lesson: compare achieved TF/s on the actual shape, not bucket labels across
 models.
 
-**[T9/T10 outcome — PLACEHOLDER]**
+**EXP-3 (T9 — PLE wait on the decode critical path): NO CHANGE.** Under bench
+filler the prefix-end→body wait is 0.77–0.95 ms/cycle (~2% of the 42 ms MTP
+cycle) but is overhead, not I/O: filler PLE rows are highly repetitive →
+cache hits. Serve measurement under prose: 8192 rows/request, 112 unique,
+~47% hit rate, ~4205 disk reads/request — yet mean ITL matches filler-era
+cycle math (async workers hide the I/O); one ~110 ms ITL spike per request
+(unattributed: PLE disk read or first-post-prefill token). Full residency of
+the 26.82 GiB PLE table is infeasible beside the 103.7 GiB model
+(98.7/112.6 GiB device used). Cross-stream overlap is a dead end on gfx1151
+(stream concurrency ~21× slower than Vulkan — ROCm/rocm-systems#10836).
+Decision: no change; PLE hot-set residency parked as a serving lever.
+
+**EXP-4 (T10 — MTP flag A/B via serve): NO CHANGE.** Four configs (default /
+`--mtp-draft-vocab latin` / `--mtp-policy survival` / both) × 2 interleaved
+rounds, 112-token prose prompt, 256 tok, greedy, C1: decode_tps means
+A 62.63 / B 62.05 / C 61.79 / D 61.31 — **default best in both rounds**
+(run #1's apparent B +3.6% did not reproduce → single-sample noise). Greedy
+text SHA identical across all 8 samples (exact verification holds); draft
+stats identical (193 proposed / 156 accepted / 80.8%) — the latin flag is
+wired (startup log: draft vocabulary 130202/248320, +243 MB) but
+behaviorally a no-op on this workload. README's Sept claims (latin +4.9%,
+survival+latin +8.7%) are bounded to a different board/era/prompt mix;
+consistent with qwen4 E10 (flags neutral there). Recommendation: keep
+defaults; flags remain available for other workloads.
+
+**T11 (serve prefill 107+5 split): BY DESIGN — mechanism identified.** Every
+chat request splits prefill at the stable chat-template frontier:
+`PreparePrompt` renders a continuation variant (empty user turn appended);
+`cache_prefix_tokens` = first mismatch position (107 of 112) → the prompt
+snapshot (246 MB) is placed at that boundary → the runner's snapshot_position
+cap splits the prefill → the 5-token tail pass pays the full ~89 ms fixed
+prefill cost ≈ 18–21% of the 512 ms TTFT on this prompt. The split is
+required for prefix reuse (the tail tokens are replaced by the assistant
+reply on the next turn; mid-pass frontier capture is unsupported — the
+frontier must be complete incl. logits + draft catch-up). Consistent with
+TTFT-WARM-PATH's warm-turn 131–157 ms. Fix = engine-layer redesign (single
+pass + mid-pass frontier snapshot) with checkpoint-correctness risk →
+backlog. Lesson: the serve instrumentation (request log line +
+`GUFO_TTFT_DEBUG=1`) resolved in one run what hours of code reading left
+open.
 
 ## 5. Architecture and bottleneck discoveries
 
@@ -112,6 +169,11 @@ idle 2.4–2.7 ms/cycle itemized: prefix-end→body ~0.77–0.95 (PLE wait +
 launch), rollback-end→draft 0.76–0.80 (host 0.48–0.50), verify-end→rollback
 0.66 (host 0.45), draft-end→draft 0.13–0.25.
 
+**Serve path**: chat requests split prefill at the stable template frontier
+(T11); PLE ~47% disk-hit under prose with async-hidden I/O; one ~110 ms ITL
+spike/request; load ~51 s; prefix snapshot 246 MB/request
+(cache_snapshot_ms ~99–158, partially overlapped).
+
 **Trace semantics** (OPTIMIZATION_KNOWLEDGE.md): GUFO_TRACE_LAYERS forces
 eager (+8% decode inflation); width labels min(rows,255)/min(rows,16);
 "head" bucket = layer47 + head phase; w0 = overlap-calibration (384 calls);
@@ -133,7 +195,8 @@ needs ≥384 generated tokens to flush.
   already; no software lever found at these widths.
 - Low-width prefill (the ~110–114 ms fixed term, TTFT-WARM-PATH.md) is the
   same fixed gather; amortizing it needs a dispatch redesign (project-scale,
-  UNCONVENTIONAL_IDEAS.md #1).
+  UNCONVENTIONAL_IDEAS.md #1). The T11 tail pass (~89 ms for 5 tokens) is a
+  second, serving-side instance of the same fixed term.
 
 ## 7. Methodology and conditions
 
@@ -141,8 +204,10 @@ needs ≥384 generated tokens to flush.
   cache history; interleaved pairs where session drift mattered (qwen4
   methodology carried over); repetitions≥5 for steady-state attribution.
 - Correctness gates per the optimize-kernel skill: greedy token identity
-  (sha/text oracle), shapes/tails, seeded replay for spec changes. [Note
-  which gates ran for T10 below.]
+  (sha/text oracle), shapes/tails, seeded replay for spec changes. Gates
+  that ran: T10 — greedy text SHA oracle (identical across all 8 samples) +
+  draft-stat identity; EXP-1 — bit-identical variant outputs (0 mismatches);
+  EXP-2 — analytic TF/s on the production shape.
 - One engine process at a time (tasklist guard before every GPU run);
   external serve process respected (not killed) when it held the device.
 - Logs: %TEMP%\opencode\flashnext-mission\ (UTF-16 → decode with
@@ -152,32 +217,106 @@ needs ≥384 generated tokens to flush.
 
 - Mission commits on `main`: `bb511ed3a` (baseline+backlog) → `0f50b1230`
   (prefill attribution) → `f46e037f1` (EXP-1 + tool) → `0afd4390f` (EXP-2/T8
-  closure) → [T10 commit — PLACEHOLDER].
-- No production code change retained → zero regression risk to AR/prefill
-  paths. [T10: if a flag config is retained, the gate is greedy text identity
-  + decode_tps/acceptance deltas under identical prompts.]
+  closure) → `73abe7049` (T9 closed + research findings) → [this docs
+  commit: T10/T11 closure + final report].
+- No production code change retained → zero regression risk to AR/prefill/
+  serving paths. T10 oracle: greedy text identity across configs (verified —
+  all 8 samples identical).
 - User WIP untouched throughout (verified via git status).
 
 ## 9. Unfinished experiments and next steps
 
-1. **T9 (PLE wait)**: serve-measurement data [PLACEHOLDER — hit rates];
-   decision on prefetch/overlap option.
-2. **T10 (MTP flag A/B)**: [PLACEHOLDER — outcome].
-3. **MTP host chunks** (~1.0 ms/cycle across rollback-end→draft and
+1. **T9 (PLE wait)**: CLOSED — no change (§4). Hit rates measured (prose
+   ~47%, filler ~100%); disk reads hidden by async workers; the ~110 ms
+   ITL spike stays unattributed.
+2. **T10 (MTP flag A/B)**: CLOSED — no change (§4); default config
+   recommended; flags documented for other workloads.
+3. **T11 (prefill split)**: CLOSED — by design (§4). Engine-layer
+   single-pass + mid-pass frontier snapshot = backlog candidate (correctness
+   risk; needs multi-turn reuse validation). Also observed: serve prefill
+   per-token cost on the 107-token pass = 3.33 ms/token vs bench pp256 =
+   1.18 ms/token (~2.8×) — unattributed (first-request arena growth? PLE
+   lookahead staging? eager path?) — worth its own investigation for
+   medium-prompt serve TTFT.
+4. **T12 (graph-launch counts)**: OPEN — count graph launches per MTP cycle
+   and attribute the 2.4–2.7 ms idle before merging graphs (ROCm#10834
+   hypothesis; ~2–4% MTP tg potential).
+5. **MTP host chunks** (~1.0 ms/cycle across rollback-end→draft and
    verify-end→rollback, host 0.45–0.50 each): launch/acceptance overhead —
    needs scheduler-level work (graph-launch batching), risk to spec
    correctness; scoping only.
-4. **PLE layer01 fusion**: decode +0.5 ms/token (2%), prefill +12 ms (1%);
+6. **PLE layer01 fusion**: decode +0.5 ms/token (2%), prefill +12 ms (1%);
    ~10 small kernels, launch-bound (qwen4 E5 carry-over) — project-scale.
-5. **Low-width expert-sweep amortization**: the ~110 ms fixed prefill term —
+7. **Low-width expert-sweep amortization**: the ~110 ms fixed prefill term —
    separate-project sized (UNCONVENTIONAL_IDEAS.md #1).
-6. **Attention epilogue rewrite**: ~3% pp potential; topology-locked per
+8. **Attention epilogue rewrite**: ~3% pp potential; topology-locked per
    qwen4 E4 — only with an epilogue redesign.
 
 ## 10. Online-research ideas
 
-[PLACEHOLDER — per mission no-busywork rule]
+Per the mission no-busywork rule, research ran while T10-v2 executed. Full
+detail in UNCONVENTIONAL_IDEAS.md #7–14; applicability to this model/engine/
+hardware:
+
+1. **HIP graph-replay dispatch overhead (ROCm/rocm-systems#10834, lhl/hipEngine)** —
+   reported ~10x higher than Vulkan command buffers on ROCm. Directly relevant:
+   the MTP cycle's 2.4–2.7 ms idle (6%) is largely host/launch gaps. Next step
+   (T12): count graph launches per cycle and attribute the idle before merging
+   graphs. Potential ~2–4% MTP tg.
+2. **gfx1151 stream concurrency broken (ROCm/rocm-systems#10836)** — independent
+   streams ~21x slower than Vulkan queues. Durable constraint: all future
+   overlap work (draft/verify, PLE prefetch, decode overlap) must be
+   single-stream; corroborates our measured decode-overlap loss (9.71 vs
+   13.78 ms).
+3. **HIP vs RADV/Vulkan gap (ROCm/ROCm#6409)** — Vulkan sometimes much faster
+   on gfx1100/gfx1151. Toolchain-level; production stays HIP. Note only.
+4. **Strix Halo native engine lab (willitrunai.com)** — independent gfx1151
+   engine rejected hipGraph decode capture, token trees, Q8 drafts; adopted
+   adaptive verify window {2,4,8} with an online cost model — validates gufo's
+   controller design; their graph failure diverges from gufo's working graphs.
+5. **vLLM ecosystem (2026-04)** — NGram GPU speculative decoding, zero-bubble
+   async scheduling, full-graph MTP, P-EAGLE. Applicability: gufo has PLE +
+   prompt-lookup infra; measured this session ~4200 PLE disk reads/request
+   under prose → GPU-resident/hot PLE table and scheduler-level async are
+   backlog candidates (serving TTFT levers).
+6. **FLA/GDN kernel techniques (flash-linear-attention)** — slice Q/K to cut
+   register spills; BF16-state HBM + FP32 compute; fuse Conv1D+GDN. The lever
+   here is gdnscan (2.46 ms/layer prefill, 7.2% of pass) since gdnproj is at
+   the WMMA ceiling (EXP-2). Inspect via tools/prof/isa_mix.py.
+7. **PyTorch#171687 (gfx1151)** — that stack's decode is 82–90% memcpy-bound
+   at 39% efficiency; gufo's 232 GB/s (97% of ceiling) is near-best-class.
+   Corroborating, not actionable.
+8. **yasp/Gaia** — "next gains from moving fewer bytes: lower-precision formats
+   + speculative decoding": corroborates this mission's two validated
+   conclusions (bandwidth ceiling; MTP acceptance-bound gains).
+9. **MLxcel/AMD** — capping in-flight GPU work cut peak memory 3.4x with no
+   decode-speed change: memory hygiene relevant if PLE residency grows.
+
+Measurement-driven idea (from T9, not online): the PLE hash table (26.82 GiB
+shard 4) is not fully device-resident (98.7 GiB used vs ~109+ GiB needed);
+hot-set residency sized to the conversational working set is the viable form
+(full residency infeasible at long context). See UNCONVENTIONAL_IDEAS idea-2
+extension.
 
 ## 11. Recommended priorities
 
-[PLACEHOLDER — fill after research]
+1. **Serve TTFT (largest measured remaining gap)**: (a) investigate the serve
+   prefill per-token cost (3.33 ms/token vs bench 1.18 — §9.3); (b) engine-layer
+   single-pass + mid-pass frontier snapshot to remove the ~89 ms tail pass
+   every chat request pays (checkpoint-correctness risk; multi-turn reuse
+   validation required); (c) PLE hot-set residency for the ~110 ms ITL spike
+   and cold-start latency.
+2. **MTP cycle host overhead (~6% of tg)**: T12 — count graph launches per
+   cycle (ROCm#10834 hypothesis); merge/reduce graphs only if measured.
+   Constraint: no cross-stream overlap on gfx1151 (#10836).
+3. **PLE layer01 fusion**: decode +0.5 ms/token (2%); qwen4 E5 carry-over —
+   project-scale.
+4. **Low-width expert-sweep amortization** (~110 ms fixed prefill term):
+   separate-project sized (UNCONVENTIONAL_IDEAS #1).
+5. **Attention epilogue rewrite** (~3% pp): only with an epilogue redesign
+   (qwen4 E4 topology lock).
+
+No further cheap wins identified on this build: AR decode is at 97% of the
+bandwidth ceiling; head GEMV and gdnproj are at their ceilings; prefill MoE
+is a gather+compute mix at/near ceiling for skewed routing; MTP flags are
+no-ops here; the serve prefill split is by design.

@@ -14,6 +14,30 @@ One section per completed experiment, newest first. Template:
 
 Retained results are mirrored into EXPERIMENTS.md (repo convention) when kept.
 
+## EXP-5 serve prefill split (T11) — NO CHANGE: BY DESIGN (2026-12-21)
+
+- Question: serve splits a 112-token chat prompt into prefill_chunks=2
+  (max 107); the 5-token tail pass pays the full fixed prefill cost (~89 ms
+  measured ≈ 18–21% of the 512 ms TTFT). Can short prompts avoid the split?
+- Investigation (GUFO_TTFT_DEBUG=1 probe + code trace; t11-probe.ps1):
+  PreparePrompt (inference_backend.cpp:1778–1799) renders a continuation
+  variant (empty user turn appended); cache_prefix_tokens = first mismatch
+  position = 107 = the stable chat-template frontier. Impl ctor sets
+  snapshot_tokens to that prefix (text_model_runner.cpp:669) →
+  snapshot_position=107 → the runner cap (1341–1343) splits the prefill;
+  grid (skipped at offset 0) and boundaries (empty fresh) not factors;
+  scheduler budget 112 on both passes. Pass2 (5 tok) forward = 89.1 ms.
+- Decision: **NO CHANGE — BY DESIGN**. The split places the 246 MB prompt
+  snapshot exactly at the reusable prefix boundary (tail tokens are replaced
+  by the assistant reply next turn); mid-pass frontier capture unsupported
+  (frontier must be complete incl. logits + draft catch-up). Consistent with
+  TTFT-WARM-PATH warm-turn 131–157 ms. Engine-layer single-pass + mid-pass
+  snapshot = backlog (correctness risk; multi-turn reuse validation).
+- Side observation (backlog): serve prefill 3.33 ms/token vs bench pp256
+  1.18 ms/token (~2.8×) — unattributed; potential serve-TTFT lever.
+- Lessons: the serve request log line + GUFO_TTFT_DEBUG=1 resolved in one
+  run what hours of code reading left open.
+
 ## EXP-3 MTP idle / PLE I/O audit (T9) — NO CHANGE: cost is small, fixes constrained (2026-12-21)
 
 - Hypothesis: the MTP cycle's 2.4–2.7 ms idle (6%), largest item prefix-end→body
@@ -40,7 +64,7 @@ Retained results are mirrored into EXPERIMENTS.md (repo convention) when kept.
 - Parked as serving levers: PLE hot-set residency / GPU n-gram speculation
   (UNCONVENTIONAL_IDEAS #2 ext., #11); graph-launch-count instrumentation (T12).
 
-## EXP-4 MTP flag A/B on current build (T10) — IN PROGRESS (2026-12-21)
+## EXP-4 MTP flag A/B on current build (T10) — NO CHANGE: default best; flags no-op here (2026-12-21)
 
 - Question: do the documented MTP flags (--mtp-draft-vocab latin +4.9%,
   --mtp-policy survival +8.7% w/ latin, README/Sept board) hold on this build?
@@ -48,9 +72,22 @@ Retained results are mirrored into EXPERIMENTS.md (repo convention) when kept.
 - Run #1 (single sample): decode_tps A 60.39 / B-latin 62.56 / C-survival
   62.03 / D-both 61.55; identical draft stats (193/156, 80.8%) all configs.
   Text oracle failed (reasoning_content) — fixed in v2.
-- Run #2: 4 configs × 2 interleaved rounds (t10-serve-ab-v2.ps1), reasoning
-  oracle + full metric lines. Decision rule: consistent gain across rounds AND
-  identical greedy text across configs. Result: (pending).
+- Run #2 (FINAL): 4 configs × 2 interleaved rounds. decode_tps means: A
+  62.63 / B-latin 62.05 / C-survival 61.79 / D-both 61.31 — default best in
+  both rounds (A per-round 62.47/62.79). Run #1's apparent B +3.6% did not
+  reproduce → single-sample noise. Mean ITL: A 16.05 / B 16.20 / C 16.27 /
+  D 16.40 ms.
+- Correctness: greedy text SHA identical across ALL 8 samples (E4D772F8…,
+  TEXT-LEN 1145); draft stats identical (193 proposed / 156 accepted / 80.8%;
+  lookup 43/56). Latin flag wired (startup log "draft vocabulary 130202 of
+  248320 tokens (354 MB)", +243 MB device) but behaviorally no-op here.
+- Decision: **NO CHANGE** — the rule (consistent gain across rounds AND
+  identical text) fails; default best. README Sept claims (latin +4.9%,
+  survival+latin +8.7%) bounded to a different board/era/prompt mix;
+  consistent with qwen4 E10 (flags neutral). Keep defaults; flags documented
+  for other workloads.
+- Lessons: single-sample serve A/Bs invert rankings with noise — interleaved
+  rounds + text oracle + draft-stat identity are the minimum viable design.
 
 ## EXP-2 gdnproj prefill TF/s (T8) — NO CHANGE: premise invalid (2026-12-21)
 

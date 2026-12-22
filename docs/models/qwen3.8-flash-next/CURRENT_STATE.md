@@ -7,9 +7,10 @@ published tables remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md.
 
 ## Git state
 
-- Branch `main`, HEAD `f46e037f1` + this docs commit (EXP-2/T8 closure, T9
-  next — 2026-12-21). Prior: `f46e037f1` (EXP-1 head GEMV at ceiling + bench
-  tool), `0f50b1230` (prefill attribution), `bb511ed3a` (mission baseline),
+- Branch `main`, HEAD `73abe7049` + this docs commit (T10/T11 closure + final
+  report — 2026-12-21). Prior: `73abe7049` (T9 closed + research findings),
+  `0afd4390f` (EXP-2/T8 closure), `f46e037f1` (EXP-1 head GEMV + bench tool),
+  `0f50b1230` (prefill attribution), `bb511ed3a` (mission baseline),
   `4515d0b46` (qwen4 E17).
 - Uncommitted user WIP present at session start — DO NOT TOUCH or commit:
   `docs/models/qwen4-35b-a3b/EXPERIMENTS.md` (M), `fetch-qwen4-35b.ps1` (M),
@@ -89,19 +90,21 @@ shares the executor profile with Qwen4-35B-A3B. Verified from `config.hpp`
 
 ## Active experiment
 
-**T10-v2 running** (serve flag A/B, 4 configs × 2 rounds, background shell
-sh_29b662d4e001AYQ5Dyi3KD0Aoi, started ~20:47, ETA ~20:57). GPU occupied by
-the A/B's own serve processes (one at a time, script-guarded). T9 CLOSED
-read-only (EXP-3: PLE cost ~2%, fixes constrained; no change). T8 CLOSED
-(EXP-2). Research persisted (UNCONVENTIONAL_IDEAS #7–14).
+**None — mission wrap (2026-12-21 ~22:15).** All experiments closed: EXP-0
+artifact (reps separation), EXP-1 head GEMV at the 1.01× ceiling, EXP-2
+gdnproj premise invalid (34.6 TF/s ≥ sibling), EXP-3/T9 PLE no change,
+EXP-4/T10 flags no change (default best; text + draft identical across all
+8 samples), T11/EXP-5 prefill split by design (stable-template frontier
+snapshot). No production-code change retained; baseline = final. Final
+report: FINAL-REPORT-20261221.md. Backlog: NEXT_RUN_BACKLOG.md (T3/T4/T5/T6/
+T12 + T11 fix candidate).
 
 ## Next concrete actions
 
-1. Read T10-v2 results → per-config means across rounds; decide flags
-   (consistent gain + identical greedy text); write EXP-4 result, update
-   report §3, commit.
-2. T11 (backlog): prefill chunk-tail split (112-tok prompt → 107+5 two
-   passes; tail pays ~110–130 ms fixed) — read scheduler chunk sizing.
-3. T12 (backlog): graph-launch-count instrumentation for the MTP idle gap
-   (ROCm/rocm-systems#10834 carry-over).
-4. Final report fill-in (§1, §3, §4, §10, §11) + window-end handoff (~02:00).
+1. None for this mission — window ends with the final report + docs commit.
+2. Next session: pick from NEXT_RUN_BACKLOG.md — top candidates: serve
+   prefill per-token gap (T11 observation), T12 graph-launch counts, T11
+   single-pass frontier snapshot (engine-layer, correctness risk), PLE
+   hot-set residency, T3/T4/T5/T6.
+3. Re-run the baseline only if engine code changes (build/release/gufo.exe =
+   HEAD engine code as of this mission).

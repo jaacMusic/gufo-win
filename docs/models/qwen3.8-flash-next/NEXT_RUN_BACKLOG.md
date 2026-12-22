@@ -62,7 +62,7 @@ REJECTED. Every unfinished task must appear here with its exact next action.
   graph-launch-count instrumentation (#7 → T12 below).
 - Next action: none for T9.
 
-## T10 — MTP flag A/B on current build (serve path) — IN PROGRESS (2026-12-21)
+## T10 — MTP flag A/B on current build (serve path) — CLOSED: NO CHANGE (2026-12-21)
 
 - bench.cpp lacks --mtp-policy/--mtp-draft-vocab → A/B runs through serve.
 - Run #1 (single sample, 112-tok prose, 256 tok greedy): decode_tps
@@ -70,27 +70,43 @@ REJECTED. Every unfinished task must appear here with its exact next action.
   D-both 61.55 (+1.9%); identical draft stats (193 proposed/156 accepted,
   80.8%) across all four. Text oracle failed (model thinks: all 256 tokens
   are reasoning_content, content null) — fixed in v2.
-- Run #2 (v2 script, t10-serve-ab-v2.ps1): 4 configs x 2 interleaved rounds,
-  reasoning_content text oracle, full http metric lines. RUNNING.
-- Decision rule: retain/report a flag only with a consistent measured gain
-  across both rounds AND identical greedy text across configs (exact
-  verification). qwen4 E10 precedent: production MTP flags were neutral
-  there; README documents latin +4.9% / survival+latin +8.7% on the Sept
-  board — verify whether they hold on this build.
-- Next action: read v2 results, compute per-config means, write EXP-4 in
-  OPTIMIZATION_LOG, update report §3, commit.
+- Run #2 (v2 script, t10-serve-ab-v2.ps1) — FINAL: 4 configs x 2 interleaved
+  rounds; decode_tps means A-default 62.63 / B-latin 62.05 / C-survival
+  61.79 / D-both 61.31 — default best in BOTH rounds (run #1's B +3.6% did
+  not reproduce → single-sample noise). Greedy text SHA + draft stats
+  (193/156, 80.8%) identical across all 8 samples (oracle PASS); latin flag
+  wired (startup log "draft vocabulary 130202 of 248320") but behaviorally
+  a no-op here.
+- Decision: NO CHANGE — keep defaults; flags remain for other workloads.
+  Full result in OPTIMIZATION_LOG EXP-4; report §4.
+- Next action: none for T10.
 
-## T11 — Prefill chunk-tail split (short-prompt TTFT) — PROMISING-UNINVESTIGATED
+## T11 — Prefill chunk-tail split (short-prompt TTFT) — CLOSED: BY DESIGN (2026-12-21)
 
-- Serve run #1 observed: a 112-token cold prompt ran as prefill_chunks=2
-  (max chunk 107 tokens). A 5-token tail pass pays the ~110–130 ms fixed
-  per-pass cost (TTFT-WARM-PATH) for 5 tokens. If the scheduler can avoid
-  splitting short prompts (or batch the tail with the first decode step),
-  cold short-prompt TTFT could drop ~25–45%.
-- Next action: read text_generation_scheduler.cpp prefill step sizing
-  (consumed_tokens accounting ~line 684); find why 112 split into 107+5;
-  check whether kMinBoundaryStep=128 (warm-path fix) governs; measure with
-  serve (ttft_ms) before/after if a minimal fix exists.
+- RESOLVED (probe GUFO_TTFT_DEBUG=1 + code trace; t11-probe.ps1, log
+  T11-probe.err.txt): EVERY chat request splits prefill at the stable
+  chat-template frontier. PreparePrompt (inference_backend.cpp:1778–1799)
+  renders a continuation variant (empty user turn appended); cache_prefix_
+  tokens = first mismatch position (107 of 112 here) → Impl ctor places the
+  246 MB prompt snapshot there (text_model_runner.cpp:669 →
+  snapshot_position) → the runner's snapshot_position cap (1341–1343) splits
+  the prefill. Probe trace: pass1 n=107 forward 356.0 ms, capture-run
+  18.9 ms (overlapped), pass2 n=5 forward 89.1 ms = the full fixed cost ≈
+  18–21% of the 512 ms TTFT. Grid (skipped at offset 0) and boundaries
+  (empty fresh; pruning 680–683 with shared_prefix_reuse=128) NOT factors;
+  scheduler budget was 112 on both passes.
+- BY DESIGN: the snapshot must land on the reusable prefix — the tail tokens
+  are replaced by the assistant reply on the next turn; mid-pass frontier
+  capture unsupported (frontier must be complete incl. logits + draft
+  catch-up, comment 1359–1360). Consistent with TTFT-WARM-PATH warm-turn
+  131–157 ms. Direct-API callers bypass PreparePrompt → no split.
+- Backlog candidate (engine-layer, checkpoint-correctness risk): single-pass
+  prefill + mid-pass frontier snapshot (needs multi-turn reuse validation).
+- Separate observation: serve prefill per-token cost 3.33 ms/token (107-tok
+  pass) vs bench pp256 1.18 ms/token (~2.8x) — unattributed (first-request
+  arena? PLE lookahead staging? eager path?); investigate for medium-prompt
+  serve TTFT.
+- Next action: none for T11 (fix = backlog candidate above).
 
 ## T12 — Graph-launch-count instrumentation (idea #7 carry-over) — PROMISING-UNINVESTIGATED
 
