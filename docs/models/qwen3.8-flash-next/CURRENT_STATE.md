@@ -85,17 +85,18 @@ shares the executor profile with Qwen4-35B-A3B. Verified from `config.hpp`
 
 ## Active experiment
 
-**T7 — head GEMV microbench** (no code changes yet). T1 baseline + T2
-profiling complete; head prefill question resolved (first-call artifact,
-steady ≈ 3 ms). Next experiment after T7 verdict: T8 (gdnproj path profile).
+**None in flight — GPU BLOCKED.** An external `gufo.exe serve` process
+(PID 19708, started 19:20, qwen4-35b-a3b + MTP, port 8888) holds ~36.5 GB
+of the ~110.9 GiB device memory; a flash-next engine run (~104 GiB + scratch)
+would not fit alongside it. In-engine A/Bs deferred until it exits (check
+`tasklist /fi "imagename eq gufo.exe"`). T1–T3 profiling + T7 microbench
+complete (EXP-0/EXP-1 in OPTIMIZATION_LOG.md).
 
 ## Next concrete actions
 
-1. T7: standalone microbench of `mul_mat_vec_q8<1,false,1,false,false,true>`
-   at M=248320, K=2560, N=1 (tools/bench/build.sh); try rows-per-CTA /
-   wider-wave variants preserving per-row dot order; correctness = identical
-   logits on sample rows + sha-oracle greedy check in-engine.
-2. T7 winner → port to mmvq.hip.cpp, rebuild affected target, bench pp256/
-   2048 + tg1024 AR + MTP tg128 d0 (same conditions, interleaved pairs).
-3. T8: profile the wide-prefill ssm_in GEMM path (F16 route vs W8A8) at
-   2560→10240 before kernel work.
+1. When the GPU is free: T8 investigation is read-only and can proceed now —
+   identify the wide-prefill ssm_in GEMM path (F16 route vs W8A8 tiled,
+   executor.cpp:1791–1855) and why it reaches ~21.7 TF/s vs the sibling's 32.
+2. T8 in-engine A/B (pp2048/256, same conditions) once the serve exits.
+3. If the serve persists: continue read-only work (T8 analysis, MTP idle
+   host-work audit, PLE fusion scoping) and surface the conflict to the user.

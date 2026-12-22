@@ -130,6 +130,12 @@ Width sweep (T2-wsweep-p{256,512,1024}.txt; same trace, -n-gen 384 rep 1):
   Decode head comment (device_model.cpp:1088–1098): Q4_1 copy default since
   Nov 2026, AR +18%, MTP +4.8%, acceptance unharmed.
 - kVecBatch = 8 (executor.cpp:114); Q4_1 vec path asserts tokens ≤ 8.
+- **Head GEMV is at the memory ceiling (EXP-1, tools/bench/head_gemv_bench.hip):
+  retained <<<248320,32>>> Q4_1 GEMV = 1.701 ms = 233.6 GB/s; read ceiling at
+  the same geometry = 1.689 ms (1.01× headroom); rows-per-CTA R∈{2,4,8}
+  bit-identical, no gain. The in-engine head complex (2.6–3.0 ms) = GEMV at
+  ceiling + small mixer/quantize/D2H/launch work. No kernel-level lever;
+  vocab screening is correctness-blocked for exact AR output.**
 
 ## Engine facts
 

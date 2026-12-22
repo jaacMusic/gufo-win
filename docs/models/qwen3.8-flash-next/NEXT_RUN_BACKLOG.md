@@ -29,19 +29,15 @@ REJECTED. Every unfinished task must appear here with its exact next action.
   is not a bottleneck. Methodology lesson recorded in OPTIMIZATION_KNOWLEDGE.
 - Next action: none for T2; experiment selection below.
 
-## T7 — Decode/verify head GEMV (steady 2.6-3.0 ms = 10-12% AR body) — IN PROGRESS
+## T7 — Decode/verify head GEMV — CLOSED: NO MEANINGFUL IMPROVEMENT (2026-12-21)
 
-- Q4_1 GEMV M=248320, K=2560, N=1 (`mul_mat_vec_q8<1,false,1,false,false,true>
-  <<<248320, 32>>>`, mmvq.hip.cpp:758-813) at ~130-160 GB/s vs 240 ceiling.
-  MTP verify head same cost per cycle (6-7%), any w ≤ 8.
-- Next action: standalone microbench via tools/bench/build.sh — time the
-  current launch at this shape, then try rows-per-CTA / wider-wave variants
-  preserving each row's exact dot-product order (scatter variant re-associates
-  the Q4_1 fma chain — forbidden without qualification). Winner → port to
-  mmvq.hip.cpp, rebuild affected target, sha-oracle greedy check, bench
-  pp256/2048 + tg1024 AR + MTP tg128 d0. Prize: AR tg +3-5%, MTP +2%.
+- Microbench (tools/bench/head_gemv_bench.hip, EXP-1): retained GEMV at
+  233.6 GB/s = 1.01× its read ceiling; rows-per-CTA variants bit-identical,
+  no gain. Head is honest bandwidth work; screening is correctness-blocked.
+- No production change. Bench kept in tools/bench (not wired into engine).
+- Next action: none for T7.
 
-## T8 — gdnproj prefill efficiency (21.7 TF/s vs sibling 32) — PROMISING-UNINVESTIGATED
+## T8 — gdnproj prefill efficiency (21.7 TF/s vs sibling 32) — NEXT (investigation ready, in-engine runs BLOCKED by external qwen4 serve, see CURRENT_STATE)
 
 - gdnproj 4.96 ms × 36 layers = 178.6 ms = 14.5% of pp2048 at ~21.7 TF/s;
   qwen4 sibling hits 32 TF/s on its gdnproj (near WMMA ceiling). If matched:
