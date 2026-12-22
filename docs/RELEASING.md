@@ -11,6 +11,22 @@ Exactly one zip per release, named `gufo-windows-v<version>.zip`
 (`gufo-windows-v0.5.0.zip`, `gufo-windows-v0.6.0.zip`). No date-stamped
 names for tagged releases.
 
+## Release body conventions
+
+Every delta in the body is **positive when it is an improvement**, so a
+reader never has to decode a sign. Two shapes, never a bare negative:
+
+- Higher-is-better (tok/s, prefill throughput): `+33%`, `+13.7%`.
+- Lower-is-better (latency, TTFT, load time, token count): the gain carries
+  a direction word — `+40% faster`, `+89% less`. A bare `+89%` beside the
+  word "prefill" reads as *more* prefill, and `−40%` reads as a regression.
+
+Tables keep `Baseline | Final` (plus a `Δ` column where the table already has
+one); the sign carries improvement and the direction word carries the metric
+direction. The model docs under `docs/models/<model>/` keep the raw arithmetic
+sign (`−39.8%`) because they record measurement, not presentation — only the
+release body is normalised.
+
 ## Steps
 
 1. Finish and **commit everything the release claims**: the release binary
@@ -32,6 +48,37 @@ names for tagged releases.
    `gh release create v0.6.0 -R jaacMusic/gufo-win --title "Gufo-win v0.6.0" --notes-file release-0.6.0-notes.md --verify-tag`
 7. Attach the zip: `gh release upload v0.6.0 -R jaacMusic/gufo-win dist\gufo-windows-v0.6.0.zip --clobber`.
 8. Verify asset name and release body at the release URL.
+
+## Correcting an already-published body
+
+`gh release edit <tag> -R jaacMusic/gufo-win --notes-file release-<version>-notes.md`
+replaces **only** the body: title, draft flag and attached assets survive
+(confirmed on v0.10.0 — title `Gufo-win v0.10.0`, asset
+`gufo-windows-v0.10.0.zip`, `isDraft=false` all intact). Commit and push the
+notes file in the same change so the tracked file and the published body stay
+byte-identical.
+
+## Verifying a published body on Windows
+
+PowerShell decodes `gh` stdout with the console code page, not UTF-8, so `→`,
+`—` and `−` come back mangled and any regex over them fails silently — a
+"0 minus signs" result can be a decoding artefact rather than a clean body.
+Set the code page first, and read the file as UTF-8 without a BOM:
+
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$b = (gh release view v0.10.0 -R jaacMusic/gufo-win --json body -q .body) -join "`n"
+$a = [System.IO.File]::ReadAllText((Resolve-Path release-0.10.0-notes.md),
+      (New-Object System.Text.UTF8Encoding($false))) -replace "`r`n", "`n"
+$a.TrimEnd() -eq ($b -replace "`r`n", "`n")   # must be True
+($b.ToCharArray() | ? { $_ -eq [char]0x2212 }).Count   # must be 0
+```
+
+`--json body -q .body` yields an **array of lines** here, so `-join` it before
+comparing lengths. `gh release view` has no `title` field — the release title
+is `name`. And never trust a bare `gh release view`/`list` in this tree: it
+resolves to the upstream `gufo-org/gufo` (v0.44.0) while the fork's latest is
+v0.10.0, so the two "latest releases" are different projects.
 
 Benchmarks quoted in the notes follow [BENCHMARKS.md](BENCHMARKS.md):
 one engine process at a time, same snapshot and bench command on both
