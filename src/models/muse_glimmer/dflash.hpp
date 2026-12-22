@@ -23,7 +23,7 @@ class GgufReader;
 namespace gufo::models::muse_glimmer {
 
 class DFlash {
-  public:
+public:
   ~DFlash();
   DFlash(const DFlash&) = delete;
   DFlash& operator=(const DFlash&) = delete;
@@ -61,7 +61,7 @@ class DFlash {
   bool SaveRing(std::vector<std::uint8_t>* out, std::string* error) const;
   bool LoadRing(std::span<const std::uint8_t> in, std::string* error);
 
-  private:
+private:
   DFlash(Runtime* runtime, hipStream_t stream) : rt_(runtime), s_(stream) {}
   struct Layer {
     Mat q, k, v, o, gate, up, down, attn_conv_proj, ffn_conv_proj;
@@ -85,7 +85,7 @@ class DFlash {
   const float *enc_norm_{nullptr}, *out_norm_{nullptr}, *rope_inv_{nullptr};
   void *pred_{nullptr}, *succ_{nullptr};  // [vocab][sel_rank] BF16
   std::vector<void*> ring_k_, ring_v_;
-  std::vector<void*> owned_;  // every hipMalloc this object made
+  std::vector<void*> owned_;   // every hipMalloc this object made
   void* scratch_{nullptr};     // Scratch (dflash.cpp)
   void* aq_scratch_{nullptr};  // Scratch::aq, the shared Q8_1 activation buffer
   std::uint32_t feat_{0};      // tap feature width = ntaps * hidden

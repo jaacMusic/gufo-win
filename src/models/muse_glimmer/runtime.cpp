@@ -33,11 +33,13 @@ constexpr std::size_t kQ4KBlockElems = 256;
 constexpr std::size_t kStageBudget = 32u << 20;
 
 void Fail(std::string* error, std::string message) {
-  if (error != nullptr && error->empty()) *error = std::move(message);
+  if (error != nullptr && error->empty())
+    *error = std::move(message);
 }
 
 bool Ok(hipError_t err, const char* what, std::string* error) {
-  if (err == hipSuccess) return true;
+  if (err == hipSuccess)
+    return true;
   Fail(error, std::string(what) + ": " + hipGetErrorString(err));
   return false;
 }
@@ -46,18 +48,20 @@ const core::GgufTensorInfo* RequireTensor(const core::GgufReader& reader,
                                           const std::string& name,
                                           std::string* error) {
   const auto* tensor = reader.FindTensor(name);
-  if (tensor == nullptr) Fail(error, "missing tensor " + name);
+  if (tensor == nullptr)
+    Fail(error, "missing tensor " + name);
   return tensor;
 }
 
 /// GGUF 2-D dims are [contiguous, slow]; a projection matrix is
 /// [in, out] with `in` the GEMM's k and `out` its m.
 bool CheckDims(const core::GgufTensorInfo& tensor, std::uint64_t cols,
-               std::uint64_t rows, const std::string& name, std::string* error) {
+               std::uint64_t rows, const std::string& name,
+               std::string* error) {
   if (tensor.dimensions.size() != 2 || tensor.dimensions[0] != cols ||
       tensor.dimensions[1] != rows) {
     Fail(error, name + " has unexpected dims (expected [" +
-                   std::to_string(cols) + ", " + std::to_string(rows) + "])");
+                    std::to_string(cols) + ", " + std::to_string(rows) + "])");
     return false;
   }
   return true;
@@ -87,9 +91,10 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
     return false;
   }
 
-  if (!Ok(hipSetDevice(0), "hipSetDevice", error)) return false;
+  if (!Ok(hipSetDevice(0), "hipSetDevice", error))
+    return false;
   if (!Ok(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream",
-           error))
+          error))
     return false;
 
   kv_dim_ = geo_.kv_heads * geo_.head_dim;
@@ -100,32 +105,35 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
   // invfreq[j] = theta^(-2j/head_dim), theta from the metadata (SWA layers).
   std::vector<float> invfreq(geo_.head_dim / 2);
   for (std::size_t j = 0; j < invfreq.size(); ++j)
-    invfreq[j] = std::pow(geo_.rope_freq_base,
-                          -(2.0F * static_cast<float>(j)) /
-                              static_cast<float>(geo_.head_dim));
+    invfreq[j] =
+        std::pow(geo_.rope_freq_base, -(2.0F * static_cast<float>(j)) /
+                                          static_cast<float>(geo_.head_dim));
   if (!Ok(hipMalloc(&rope_inv_, invfreq.size() * sizeof(float)), "rope table",
-           error))
+          error))
     return false;
   if (!Ok(hipMemcpy(rope_inv_, invfreq.data(), invfreq.size() * sizeof(float),
                     hipMemcpyHostToDevice),
-           "rope table upload", error))
+          "rope table upload", error))
     return false;
 
   // Embedding + head: [hidden, vocab], each vocabulary row contiguous.
-  const auto* embd =
-      RequireTensor(reader, "token_embd.weight", error);
+  const auto* embd = RequireTensor(reader, "token_embd.weight", error);
   if (embd == nullptr ||
       !CheckDims(*embd, geo_.hidden, geo_.vocab, "token_embd.weight", error))
     return false;
-  if (!BindMatrix(*embd, &embd_, /*as_f16=*/true, error)) return false;
+  if (!BindMatrix(*embd, &embd_, /*as_f16=*/true, error))
+    return false;
   const auto* head = RequireTensor(reader, "output.weight", error);
   if (head == nullptr ||
       !CheckDims(*head, geo_.hidden, geo_.vocab, "output.weight", error))
     return false;
-  if (!BindMatrix(*head, &output_, /*as_f16=*/false, error)) return false;
+  if (!BindMatrix(*head, &output_, /*as_f16=*/false, error))
+    return false;
   const auto* out_norm = RequireTensor(reader, "output_norm.weight", error);
-  if (out_norm == nullptr) return false;
-  if (!BindVector(*out_norm, &output_norm_, error)) return false;
+  if (out_norm == nullptr)
+    return false;
+  if (!BindVector(*out_norm, &output_norm_, error))
+    return false;
 
   // FQ4 uniformity flag: one reusable device int32, allocated before the
   // per-layer loop because RepackFq4 (below) drives fq4_check_q4k through it.
@@ -167,7 +175,8 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
       // Uniform Q4_K -> FQ4 (W4A8) copy for the prefill GEMM. Graceful: a
       // non-uniform matrix, a misaligned shape or an OOM leaves fq4 null and
       // the Q8_1 path on `p` as the fallback (decode/verify always use it).
-      if (!RepackFq4(*slot.target, slot.rows, slot.cols, error)) return false;
+      if (!RepackFq4(*slot.target, slot.rows, slot.cols, error))
+        return false;
     }
     struct VSlot {
       std::string_view suffix;
@@ -184,8 +193,10 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
     for (const auto& slot : vectors) {
       const auto* tensor =
           RequireTensor(reader, prefix + std::string(slot.suffix), error);
-      if (tensor == nullptr) return false;
-      if (!BindVector(*tensor, slot.target, error)) return false;
+      if (tensor == nullptr)
+        return false;
+      if (!BindVector(*tensor, slot.target, error))
+        return false;
     }
   }
   // Drain the repack stream so a kernel failure is attributed here (not deep
@@ -215,7 +226,8 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
   // Scratch, sized for one full chunk.
   const std::size_t n = kPrefillChunk;
   auto Scratch = [&](void** ptr, std::size_t bytes, const char* what) {
-    if (!Ok(hipMalloc(ptr, bytes), what, error)) return false;
+    if (!Ok(hipMalloc(ptr, bytes), what, error))
+      return false;
     scratch_bytes_ += bytes;
     return true;
   };
@@ -269,10 +281,13 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
 
 Runtime::~Runtime() {
   const auto free_all = [](void* ptr) {
-    if (ptr != nullptr) (void)hipFree(ptr);
+    if (ptr != nullptr)
+      (void)hipFree(ptr);
   };
-  for (auto* k : kv_all_k_) free_all(k);
-  for (auto* v : kv_all_v_) free_all(v);
+  for (auto* k : kv_all_k_)
+    free_all(k);
+  for (auto* v : kv_all_v_)
+    free_all(v);
   free_all(embd_.p);
   free_all(output_.p);
   free_all(const_cast<float*>(output_norm_));
@@ -331,7 +346,8 @@ Runtime::~Runtime() {
   free_all(fq4_uniform_);
   free_all(logits_dev_);
   free_all(tap_feat_);
-  if (stream_ != nullptr) (void)hipStreamDestroy(stream_);
+  if (stream_ != nullptr)
+    (void)hipStreamDestroy(stream_);
 }
 
 bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
@@ -358,7 +374,7 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
       return false;
     if (!Ok(hipMemcpy(out->p, tensor.data, tensor.size_bytes,
                       hipMemcpyHostToDevice),
-             "weight upload", error))
+            "weight upload", error))
       return false;
     out->t = tensor.type;
     weights_bytes_ += tensor.size_bytes;
@@ -371,12 +387,13 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
   }
   const std::size_t bytes =
       static_cast<std::size_t>(rows) * cols * sizeof(std::uint16_t);
-  if (!Ok(hipMalloc(&out->p, bytes), "weight alloc", error)) return false;
+  if (!Ok(hipMalloc(&out->p, bytes), "weight alloc", error))
+    return false;
   out->t = core::GgmlType::kF16;
 
   if (tensor.type == core::GgmlType::kF16) {
     if (!Ok(hipMemcpy(out->p, tensor.data, bytes, hipMemcpyHostToDevice),
-             "F16 weight upload", error))
+            "F16 weight upload", error))
       return false;
     weights_bytes_ += bytes;
     return true;
@@ -389,8 +406,7 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
     return false;
   }
 
-  const std::size_t row_bytes =
-      cols / kQ4KBlockElems * kQ4KBlockBytes;
+  const std::size_t row_bytes = cols / kQ4KBlockElems * kQ4KBlockBytes;
   const std::size_t chunk = std::max<std::size_t>(
       1, std::min<std::size_t>(rows, kStageBudget / (cols * 6)));
   std::vector<float> f32(chunk * cols);
@@ -399,14 +415,14 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
   for (std::size_t r0 = 0; r0 < rows; r0 += chunk) {
     const std::size_t nr = std::min(chunk, rows - r0);
     for (std::size_t r = 0; r < nr; ++r)
-      quant::DequantizeQ4_K(src + (r0 + r) * row_bytes,
-                            f32.data() + r * cols, cols);
+      quant::DequantizeQ4_K(src + (r0 + r) * row_bytes, f32.data() + r * cols,
+                            cols);
     for (std::size_t i = 0; i < nr * cols; ++i)
       f16[i] = std::bit_cast<std::uint16_t>(static_cast<_Float16>(f32[i]));
     if (!Ok(hipMemcpy(static_cast<std::uint8_t*>(out->p) + r0 * cols * 2,
                       f16.data(), nr * cols * sizeof(std::uint16_t),
                       hipMemcpyHostToDevice),
-             "weight upload", error))
+            "weight upload", error))
       return false;
   }
   weights_bytes_ += bytes;
@@ -421,18 +437,17 @@ bool Runtime::RepackFq4(Mat& m, std::uint64_t rows, std::uint64_t cols,
       cols % 256 != 0)
     return true;
   if (!Ok(hipMemsetAsync(fq4_uniform_, 0, sizeof(std::int32_t), stream_),
-            "fq4 flag init", error))
+          "fq4 flag init", error))
     return false;
   if (!fq4_check_q4k(m.p, static_cast<std::uint32_t>(rows),
-                     static_cast<std::uint32_t>(cols), fq4_uniform_,
-                     stream_)) {
+                     static_cast<std::uint32_t>(cols), fq4_uniform_, stream_)) {
     Fail(error, "fq4 uniformity check");
     return false;
   }
   std::int32_t flag = 0;
   if (!Ok(hipMemcpyAsync(&flag, fq4_uniform_, sizeof(flag),
-                        hipMemcpyDeviceToHost, stream_),
-            "fq4 flag readback", error) ||
+                         hipMemcpyDeviceToHost, stream_),
+          "fq4 flag readback", error) ||
       !Ok(hipStreamSynchronize(stream_), "fq4 check sync", error))
     return false;
   if (flag != 1) {
@@ -472,9 +487,10 @@ bool Runtime::BindVector(const core::GgufTensorInfo& tensor,
   }
   const std::size_t bytes = tensor.ElementCount() * sizeof(float);
   void* raw = nullptr;
-  if (!Ok(hipMalloc(&raw, bytes), "norm alloc", error)) return false;
+  if (!Ok(hipMalloc(&raw, bytes), "norm alloc", error))
+    return false;
   if (!Ok(hipMemcpy(raw, tensor.data, bytes, hipMemcpyHostToDevice),
-           "norm upload", error))
+          "norm upload", error))
     return false;
   *device = static_cast<const float*>(raw);
   weights_bytes_ += bytes;
@@ -493,8 +509,7 @@ bool Runtime::Gemm(const Mat& w, const float* x, float* y, std::uint32_t m,
   } else {
     // Prefill: quantize the activations once, then a WMMA tile over (m, n).
     hip::LaunchQuantizeActivationQ8_1FromFp32(x, q8_, n, k, stream_);
-    hip::LaunchBatchedQuantGEMMPreQuantized(w.t, w.p, q8_, y, n, m, k,
-                                            stream_);
+    hip::LaunchBatchedQuantGEMMPreQuantized(w.t, w.p, q8_, y, n, m, k, stream_);
   }
   return Ok(hipGetLastError(), "GEMM launch", error);
 }
@@ -516,7 +531,7 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
   }
   if (!Ok(hipMemcpyAsync(tokens_dev_, tokens, n * sizeof(std::int32_t),
                          hipMemcpyHostToDevice, stream_),
-           "tokens upload", error))
+          "tokens upload", error))
     return false;
 
   const auto H = geo_.hidden;
@@ -530,8 +545,8 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
   const std::size_t tap_width =
       tap_slots_.empty()
           ? 0
-          : geo_.hidden * (1 + *std::max_element(tap_slots_.begin(),
-                            tap_slots_.end()));
+          : geo_.hidden *
+                (1 + *std::max_element(tap_slots_.begin(), tap_slots_.end()));
   const bool fused_norm_quant = hip::IsFusedRMSNormQuantizeQ8_1Supported(H);
   // Prefill only: norm a row and quantize it for the Q8_1 GEMM path in one
   // pass per projection group (decode uses the FP32 GEMV path).
@@ -541,8 +556,8 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
       hip::LaunchBatchedFusedRMSNormQuantizeQ8_1(
           src, nullptr, w, nullptr, q8_out, n, H, geo_.norm_epsilon, stream_);
     } else {
-      KRmsNorm32(src, w, xn_, geo_.norm_epsilon,
-                 static_cast<std::uint32_t>(n), H, stream_);
+      KRmsNorm32(src, w, xn_, geo_.norm_epsilon, static_cast<std::uint32_t>(n),
+                 H, stream_);
       hip::LaunchQuantizeActivationQ8_1FromFp32(xn_, q8_out, n, H, stream_);
     }
   };
@@ -562,8 +577,12 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
     if (fq4_pre && w.q.fq4 && w.k.fq4 && w.v.fq4 && w.gate.fq4) {
       // W4A8: one int8 quantization of the normed rows feeds all four
       // projections through a single multi-slice GEMM (no FP32 activation).
-      const Fq4Act a = {fq4_h_.q,    fq4_h_.sx, fq4_h_.xsum, H,
-                        static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      const Fq4Act a = {fq4_h_.q,
+                        fq4_h_.sx,
+                        fq4_h_.xsum,
+                        H,
+                        static_cast<std::uint32_t>(kPrefillChunk),
+                        nullptr};
       if (!fq4_rms_quant(hc, H, w.attn_norm, geo_.norm_epsilon,
                          static_cast<std::uint32_t>(n), H, nullptr, 0, &a,
                          stream_)) {
@@ -571,8 +590,10 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
         return false;
       }
       const Fq4Out outs[4] = {
-          {w.q.fq4, qdim, q_, qdim},      {w.k.fq4, kv_dim_, k_, kv_dim_},
-          {w.v.fq4, kv_dim_, v_, kv_dim_}, {w.gate.fq4, qdim, gate_, qdim},
+          {w.q.fq4, qdim, q_, qdim},
+          {w.k.fq4, kv_dim_, k_, kv_dim_},
+          {w.v.fq4, kv_dim_, v_, kv_dim_},
+          {w.gate.fq4, qdim, gate_, qdim},
       };
       if (!fq4_mat_multi(outs, 4, H, &a, static_cast<std::uint32_t>(n),
                          stream_)) {
@@ -592,11 +613,9 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
                  static_cast<std::uint32_t>(n), H, stream_);
       if (!Gemm(w.q, xn_, q_, qdim, static_cast<std::uint32_t>(n), H, error))
         return false;
-      if (!Gemm(w.k, xn_, k_, kv_dim_, static_cast<std::uint32_t>(n), H,
-                error))
+      if (!Gemm(w.k, xn_, k_, kv_dim_, static_cast<std::uint32_t>(n), H, error))
         return false;
-      if (!Gemm(w.v, xn_, v_, kv_dim_, static_cast<std::uint32_t>(n), H,
-                error))
+      if (!Gemm(w.v, xn_, v_, kv_dim_, static_cast<std::uint32_t>(n), H, error))
         return false;
       if (!Gemm(w.gate, xn_, gate_, qdim, static_cast<std::uint32_t>(n), H,
                 error))
@@ -609,11 +628,15 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
              position, static_cast<std::uint32_t>(n), kv_dim_, stream_);
     KAttn(q_, kv_all_k_[l], kv_all_v_[l], gate_, att_, swa ? 1 : 0, ring_rows_,
           geo_.sliding_window, position, static_cast<std::uint32_t>(n),
-          geo_.heads, geo_.kv_heads, geo_.head_dim, attn_scale_,
-          attn_scratch_, attn_scratch_bytes_, stream_);
+          geo_.heads, geo_.kv_heads, geo_.head_dim, attn_scale_, attn_scratch_,
+          attn_scratch_bytes_, stream_);
     if (fq4_pre && w.attn_out.fq4) {
-      const Fq4Act a = {fq4_att_.q, fq4_att_.sx, fq4_att_.xsum, qdim,
-                        static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      const Fq4Act a = {fq4_att_.q,
+                        fq4_att_.sx,
+                        fq4_att_.xsum,
+                        qdim,
+                        static_cast<std::uint32_t>(kPrefillChunk),
+                        nullptr};
       if (!fq4_quant_x(att_, qdim, static_cast<std::uint32_t>(n), qdim, &a,
                        stream_)) {
         Fail(error, "fq4 attn_out quant");
@@ -634,10 +657,18 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
       // W4A8: norm+quantize once, fused gate/up/SwiGLU straight into the
       // ffn_down int8 activation, then the down projection. No FP32 gate/up
       // round trip and no separate SwiGLU launch.
-      const Fq4Act ah = {fq4_h_.q, fq4_h_.sx, fq4_h_.xsum, H,
-                         static_cast<std::uint32_t>(kPrefillChunk), nullptr};
-      const Fq4Act af = {fq4_f_.q, fq4_f_.sx, fq4_f_.xsum, F,
-                         static_cast<std::uint32_t>(kPrefillChunk), nullptr};
+      const Fq4Act ah = {fq4_h_.q,
+                         fq4_h_.sx,
+                         fq4_h_.xsum,
+                         H,
+                         static_cast<std::uint32_t>(kPrefillChunk),
+                         nullptr};
+      const Fq4Act af = {fq4_f_.q,
+                         fq4_f_.sx,
+                         fq4_f_.xsum,
+                         F,
+                         static_cast<std::uint32_t>(kPrefillChunk),
+                         nullptr};
       if (!fq4_rms_quant(hn, H, w.ffn_norm, geo_.norm_epsilon,
                          static_cast<std::uint32_t>(n), H, nullptr, 0, &ah,
                          stream_)) {
@@ -699,8 +730,8 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
            static_cast<std::uint64_t>(rows) * geo_.vocab, stream_);
   logits_.resize(rows * geo_.vocab);
   if (!Ok(hipMemcpyAsync(logits_.data(), logits_dev_,
-                         logits_.size() * sizeof(float),
-                         hipMemcpyDeviceToHost, stream_),
+                         logits_.size() * sizeof(float), hipMemcpyDeviceToHost,
+                         stream_),
           "logits download", error))
     return false;
   return Ok(hipStreamSynchronize(stream_), "forward sync", error);
@@ -713,8 +744,11 @@ bool Runtime::EnableTaps(const std::vector<int>& slots, std::string* error) {
   }
   std::size_t width = 0;  // tap count; slots must be 0..width-1 or -1
   for (const int slot : slots)
-    if (slot >= 0) ++width;
-  std::fprintf(stderr, "muse EnableTaps: slots %zu layers %u width %zu first %d\n", slots.size(), geo_.layers, width, slots.empty() ? -9 : slots[0]);
+    if (slot >= 0)
+      ++width;
+  std::fprintf(stderr,
+               "muse EnableTaps: slots %zu layers %u width %zu first %d\n",
+               slots.size(), geo_.layers, width, slots.empty() ? -9 : slots[0]);
   for (const int slot : slots) {
     if (slot < -1 || slot >= static_cast<int>(width)) {
       Fail(error, "tap slot out of range");
@@ -722,9 +756,9 @@ bool Runtime::EnableTaps(const std::vector<int>& slots, std::string* error) {
     }
   }
   tap_slots_ = slots;
-  const std::size_t bytes = kPrefillChunk * geo_.hidden * width *
-                            sizeof(float);
-  if (!Ok(hipMalloc(&tap_feat_, bytes), "tap scratch", error)) return false;
+  const std::size_t bytes = kPrefillChunk * geo_.hidden * width * sizeof(float);
+  if (!Ok(hipMalloc(&tap_feat_, bytes), "tap scratch", error))
+    return false;
   scratch_bytes_ += bytes;
   return Ok(hipMemset(tap_feat_, 0, bytes), "tap clear", error);
 }
@@ -741,35 +775,35 @@ std::uint64_t Runtime::StatePayloadBytes(
   return bytes;
 }
 
-bool Runtime::SaveState(std::vector<std::uint8_t>& out,
-                        std::uint32_t position, std::string* error) const {
+bool Runtime::SaveState(std::vector<std::uint8_t>& out, std::uint32_t position,
+                        std::string* error) const {
   out.assign(StatePayloadBytes(position), 0);
-  if (out.empty()) return true;
+  if (out.empty())
+    return true;
   const std::size_t row_bytes = kv_dim_ * sizeof(float);
   std::uint8_t* dst = out.data();
   bool ok = true;
   for (int pass = 0; pass < 2 && ok; ++pass) {
-    const std::vector<void*>* const all =
-        pass == 0 ? &kv_all_k_ : &kv_all_v_;
+    const std::vector<void*>* const all = pass == 0 ? &kv_all_k_ : &kv_all_v_;
     for (std::size_t l = 0; l < layers_.size() && ok; ++l) {
       const bool swa = geo_.swa[l] != 0;
-      const std::uint32_t first =
-          swa && position > geo_.sliding_window
-              ? position - geo_.sliding_window
-              : 0;
+      const std::uint32_t first = swa && position > geo_.sliding_window
+                                      ? position - geo_.sliding_window
+                                      : 0;
       const std::uint32_t rows = position - first;
-      if (rows == 0) continue;
+      if (rows == 0)
+        continue;
       const std::uint32_t phys = swa ? first % ring_rows_ : first;
       // Ring rows are contiguous; the valid region wraps at most once
       // (rows <= window < ring_rows), so it is at most two 1-D blocks.
       std::uint32_t seg = rows;
-      if (swa && phys + rows > ring_rows_) seg = ring_rows_ - phys;
-      const std::uint8_t* src =
-          static_cast<const std::uint8_t*>((*all)[l]) +
-          std::size_t{phys} * row_bytes;
+      if (swa && phys + rows > ring_rows_)
+        seg = ring_rows_ - phys;
+      const std::uint8_t* src = static_cast<const std::uint8_t*>((*all)[l]) +
+                                std::size_t{phys} * row_bytes;
       if (!Ok(hipMemcpyAsync(dst, src, std::size_t{seg} * row_bytes,
                              hipMemcpyDeviceToHost, stream_),
-                 "save state", error)) {
+              "save state", error)) {
         ok = false;
         break;
       }
@@ -778,7 +812,7 @@ bool Runtime::SaveState(std::vector<std::uint8_t>& out,
         if (!Ok(hipMemcpyAsync(dst, (*all)[l],
                                std::size_t{rows - seg} * row_bytes,
                                hipMemcpyDeviceToHost, stream_),
-                 "save state", error))
+                "save state", error))
           ok = false;
         dst += std::size_t{rows - seg} * row_bytes;
       }
@@ -795,30 +829,30 @@ bool Runtime::LoadState(std::span<const std::uint8_t> in,
     Fail(error, "snapshot KV payload size mismatch");
     return false;
   }
-  if (in.empty()) return true;
+  if (in.empty())
+    return true;
   const std::size_t row_bytes = kv_dim_ * sizeof(float);
   const std::uint8_t* src = in.data();
   bool ok = true;
   for (int pass = 0; pass < 2 && ok; ++pass) {
-    const std::vector<void*>* const all =
-        pass == 0 ? &kv_all_k_ : &kv_all_v_;
+    const std::vector<void*>* const all = pass == 0 ? &kv_all_k_ : &kv_all_v_;
     for (std::size_t l = 0; l < layers_.size() && ok; ++l) {
       const bool swa = geo_.swa[l] != 0;
-      const std::uint32_t first =
-          swa && position > geo_.sliding_window
-              ? position - geo_.sliding_window
-              : 0;
+      const std::uint32_t first = swa && position > geo_.sliding_window
+                                      ? position - geo_.sliding_window
+                                      : 0;
       const std::uint32_t rows = position - first;
-      if (rows == 0) continue;
+      if (rows == 0)
+        continue;
       const std::uint32_t phys = swa ? first % ring_rows_ : first;
       std::uint32_t seg = rows;
-      if (swa && phys + rows > ring_rows_) seg = ring_rows_ - phys;
-      if (!Ok(hipMemcpyAsync(
-                 static_cast<std::uint8_t*>((*all)[l]) +
-                     std::size_t{phys} * row_bytes,
-                 src, std::size_t{seg} * row_bytes, hipMemcpyHostToDevice,
-                 stream_),
-             "load state", error)) {
+      if (swa && phys + rows > ring_rows_)
+        seg = ring_rows_ - phys;
+      if (!Ok(hipMemcpyAsync(static_cast<std::uint8_t*>((*all)[l]) +
+                                 std::size_t{phys} * row_bytes,
+                             src, std::size_t{seg} * row_bytes,
+                             hipMemcpyHostToDevice, stream_),
+              "load state", error)) {
         ok = false;
         break;
       }
@@ -827,7 +861,7 @@ bool Runtime::LoadState(std::span<const std::uint8_t> in,
         if (!Ok(hipMemcpyAsync((*all)[l], src,
                                std::size_t{rows - seg} * row_bytes,
                                hipMemcpyHostToDevice, stream_),
-                 "load state", error))
+                "load state", error))
           ok = false;
         src += std::size_t{rows - seg} * row_bytes;
       }
@@ -844,10 +878,11 @@ void Runtime::RestoreLogits(std::size_t row, std::span<const float> logits) {
     for (std::size_t i = 0; i < vocab; ++i)
       logits_[row * vocab + i] = logits[i];
   }
-  if (logits_dev_ != nullptr && row < kMaxVerifyRows && logits.size() == vocab) {
+  if (logits_dev_ != nullptr && row < kMaxVerifyRows &&
+      logits.size() == vocab) {
     (void)hipMemcpyAsync(logits_dev_ + row * vocab, logits.data(),
-                         logits.size() * sizeof(float),
-                         hipMemcpyHostToDevice, stream_);
+                         logits.size() * sizeof(float), hipMemcpyHostToDevice,
+                         stream_);
   }
 }
 

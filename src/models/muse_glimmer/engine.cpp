@@ -60,8 +60,8 @@ bool LoadGeometry(const core::GgufReader& reader, Config* config,
                   &config->kv_heads, error) ||
       !MetaUint32(reader, "muse-glimmer.attention.key_length",
                   &config->head_dim, error) ||
-      !MetaUint32(reader, "muse-glimmer.attention.value_length",
-                  &value_length, error) ||
+      !MetaUint32(reader, "muse-glimmer.attention.value_length", &value_length,
+                  error) ||
       !MetaUint32(reader, "muse-glimmer.context_length", &config->context,
                   error) ||
       !MetaUint32(reader, "muse-glimmer.attention.sliding_window",
@@ -98,8 +98,7 @@ bool LoadGeometry(const core::GgufReader& reader, Config* config,
       reader.FindMetadata("muse-glimmer.attention.sliding_window_pattern");
   if (pattern == nullptr || pattern->type != core::GgufValueType::kArray)
     return fail("missing muse-glimmer.attention.sliding_window_pattern");
-  const auto* values =
-      std::get_if<std::vector<std::uint64_t>>(&pattern->value);
+  const auto* values = std::get_if<std::vector<std::uint64_t>>(&pattern->value);
   if (values == nullptr || values->size() != config->layers)
     return fail("sliding_window_pattern length does not match block_count");
   config->swa.assign(values->begin(), values->end());

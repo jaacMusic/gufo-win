@@ -25,7 +25,8 @@ int main(int argc, char** argv) {
   }
   for (int i = 2; i + 1 < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag != "--tokenize" && flag != "--tokenize-file") continue;
+    if (flag != "--tokenize" && flag != "--tokenize-file")
+      continue;
     // Windows argv arrives in the ANSI code page; read UTF-8 test text from a
     // file (--tokenize-file) when it is not ASCII.
     std::string input = argv[i + 1];
@@ -43,7 +44,8 @@ int main(int argc, char** argv) {
       std::cerr << "gufo-muse: " << terr << "\n";
       return 1;
     }
-    auto tok = gufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &terr);
+    auto tok =
+        gufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &terr);
     if (tok == nullptr) {
       std::cerr << "gufo-muse: " << terr << "\n";
       return 1;
@@ -52,13 +54,14 @@ int main(int argc, char** argv) {
     for (std::size_t k = 0; k < ids.size(); ++k)
       std::cout << (k ? " " : "") << ids[k];
     std::cout << "\n";
-    for (auto id : ids) std::cout << "[" << tok->DecodeTokenCopy(id) << "]";
+    for (auto id : ids)
+      std::cout << "[" << tok->DecodeTokenCopy(id) << "]";
     std::cout << "\n";
     return 0;
   }
   std::string error;
-  auto runner = gufo::models::muse_glimmer::CreateTextRunner(
-      argv[1], config, &error);
+  auto runner =
+      gufo::models::muse_glimmer::CreateTextRunner(argv[1], config, &error);
   if (runner == nullptr) {
     std::cerr << "gufo-muse: " << error << "\n";
     return 1;

@@ -1,12 +1,12 @@
 #ifndef GUFO_MODELS_MUSE_GLIMMER_RUNTIME_HPP_
 #define GUFO_MODELS_MUSE_GLIMMER_RUNTIME_HPP_
 
+#include <hip/hip_runtime.h>
+
 #include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
-
-#include <hip/hip_runtime.h>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/models/muse_glimmer/engine.hpp"
@@ -41,7 +41,7 @@ inline constexpr float kPostNormEpsilon = 1e-8F;
 inline constexpr std::size_t kMaxVerifyRows = 17;
 
 class Runtime {
- public:
+public:
   Runtime() = default;
   ~Runtime();
   Runtime(const Runtime&) = delete;
@@ -73,9 +73,7 @@ class Runtime {
   /// (min/max/NaN of row 0) and the top-5 logits. Off in serving.
   bool debug_layers{false};
 
-  [[nodiscard]] const float* Logits() const noexcept {
-    return logits_.data();
-  }
+  [[nodiscard]] const float* Logits() const noexcept { return logits_.data(); }
   [[nodiscard]] std::uint32_t Vocab() const noexcept { return geo_.vocab; }
   [[nodiscard]] std::uint64_t weights_bytes() const noexcept {
     return weights_bytes_;
@@ -100,7 +98,7 @@ class Runtime {
   /// Restores one logits row into the host mirror and the device buffer.
   void RestoreLogits(std::size_t row, std::span<const float> logits);
 
- private:
+private:
   friend class DFlash;
 
   struct Layer {
@@ -148,7 +146,8 @@ class Runtime {
       *gate_{nullptr}, *y_{nullptr}, *y2_{nullptr}, *ga_{nullptr},
       *up_{nullptr}, *xn_{nullptr}, *xn2_{nullptr}, *att_{nullptr},
       *act_{nullptr}, *logits_dev_{nullptr};
-  void *q8_{nullptr}, *q8_ffn_{nullptr};  // Q8_1 activations: hidden and ffn width
+  void *q8_{nullptr},
+      *q8_ffn_{nullptr};  // Q8_1 activations: hidden and ffn width
   // FQ4 W4A8 prefill activation bundles, sized for kPrefillChunk rows. Each
   // is {int8 q[n][cols], f32 sx[n][cols/32], f32 xsum[n][cols/256]}; the
   // Fq4Act view is built in runtime.cpp with cap_rows = kPrefillChunk.
@@ -157,9 +156,9 @@ class Runtime {
     float* sx{nullptr};
     float* xsum{nullptr};
   };
-  Fq4Bufs fq4_h_,    // hidden width (attn/ffn pre-norm quant)
-      fq4_f_,        // ffn width (gate_up_swiglu output)
-      fq4_att_;      // qdim width (attention output quant)
+  Fq4Bufs fq4_h_,                  // hidden width (attn/ffn pre-norm quant)
+      fq4_f_,                      // ffn width (gate_up_swiglu output)
+      fq4_att_;                    // qdim width (attention output quant)
   int32_t* fq4_uniform_{nullptr};  // reusable device flag for fq4_check_q4k
   std::uint64_t fq4_repacked_{0}, fq4_skipped_{0};  // load-time tally
   // Partial pool for the libosmos GQA-16 WMMA prefill attention (split-chunk

@@ -1364,8 +1364,7 @@ struct TextGenerationScheduler::Impl {
 
       const bool due_decoder = HasDueDecoder(decoding);
       const std::size_t resident_count = prefilling.size() + decoding.size();
-      const std::size_t next =
-          prefilling.empty() ? 0 : NextPrefill(prefilling);
+      const std::size_t next = prefilling.empty() ? 0 : NextPrefill(prefilling);
       const bool preparing_multi_token_batch =
           multi_token_decode && resident_count > 1 && !prefilling.empty() &&
           runner_pool->SelectDecodePlan(resident_count).kind ==
@@ -1423,8 +1422,8 @@ struct TextGenerationScheduler::Impl {
       prefilling.erase(prefilling.begin() + next);
       bool short_peer_waiting = false;
       for (std::size_t peer = 0; peer < prefilling.size(); ++peer) {
-        short_peer_waiting |= Remaining(prefilling[peer]) <=
-                              prefill_policy.decode_active_tokens;
+        short_peer_waiting |=
+            Remaining(prefilling[peer]) <= prefill_policy.decode_active_tokens;
       }
       StepPrefill(request, false, !capturing.empty() || short_peer_waiting);
       if (!IsTerminal(request)) {

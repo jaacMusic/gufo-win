@@ -77,7 +77,7 @@ struct Model {
 };
 
 class State final : public server::TextRunnerState {
- public:
+public:
   explicit State(std::shared_ptr<Model> model) : model(std::move(model)) {}
 
   enum class Channel { kHeader, kReasoning, kContent };
@@ -90,7 +90,8 @@ class State final : public server::TextRunnerState {
     logits_row_ = 0;
     tokens.clear();
     model->runtime->Reset();
-    if (model->dflash) model->dflash->injected = 0;
+    if (model->dflash)
+      model->dflash->injected = 0;
   }
 
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
@@ -105,7 +106,7 @@ class State final : public server::TextRunnerState {
   /// Committed token history; size() == position(). Keys snapshot restores.
   std::vector<std::int32_t> tokens;
 
- private:
+private:
   std::shared_ptr<Model> model;
   std::uint32_t position_{0};
 };
@@ -127,7 +128,7 @@ const State& Require(const server::TextRunnerState& state) {
 /// Immutable exact continuation at a prefill checkpoint: trunk KV valid
 /// region + drafter rings + frontier logits + the committed token history.
 class StateSnapshot final : public server::TextRunnerSnapshot {
- public:
+public:
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
     return state.size() + drafter.size() +
            tokens.size() * sizeof(std::int32_t) +
@@ -135,8 +136,8 @@ class StateSnapshot final : public server::TextRunnerSnapshot {
   }
   const Model* owner{nullptr};
   std::vector<std::int32_t> tokens;
-  std::vector<std::uint8_t> state;   ///< Runtime::SaveState KV blob.
-  std::vector<std::uint8_t> drafter; ///< DFlash ring blob (empty: no drafter).
+  std::vector<std::uint8_t> state;    ///< Runtime::SaveState KV blob.
+  std::vector<std::uint8_t> drafter;  ///< DFlash ring blob (empty: no drafter).
   std::uint32_t injected{0};
   std::vector<float> logits;  ///< The frontier logits row.
   std::uint32_t logits_row{0};
@@ -146,7 +147,7 @@ class StateSnapshot final : public server::TextRunnerSnapshot {
 };
 
 class Runner final : public server::TextModelRunner {
- public:
+public:
   explicit Runner(std::shared_ptr<Model> model) : m_(std::move(model)) {}
 
   [[nodiscard]] server::TextRunnerDescriptor Descriptor() const override {
@@ -170,15 +171,13 @@ class Runner final : public server::TextModelRunner {
     };
   }
 
-  [[nodiscard]] server::TextRunnerResourceClaim ResourceClaim() const
-      override {
+  [[nodiscard]] server::TextRunnerResourceClaim ResourceClaim() const override {
     return {
         .resident_weights_bytes = m_->runtime->weights_bytes(),
         .state_capacity_bytes = m_->runtime->kv_bytes(),
         .per_request_state_bytes = 0,
         .temporary_scratch_bytes = m_->runtime->scratch_bytes(),
-        .retained_snapshot_capacity_bytes =
-            server::HostSnapshotBudgetBytes(),
+        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
         .prompt_state_bytes_per_token = std::nullopt,
         .prompt_admission_budget_bytes = std::nullopt,
         .requires_device_runtime_lock = true,
@@ -187,8 +186,8 @@ class Runner final : public server::TextModelRunner {
 
   [[nodiscard]] std::vector<server::TextExecutionPlan> SupportedPlans()
       const override {
-    return {{.kind = server::TextExecutionPlanKind::kSerial,
-             .physical_width = 1}};
+    return {
+        {.kind = server::TextExecutionPlanKind::kSerial, .physical_width = 1}};
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
@@ -196,14 +195,14 @@ class Runner final : public server::TextModelRunner {
     return m_->tokenizer->Encode(text);
   }
 
-  [[nodiscard]] std::optional<std::vector<TextRunnerToken>>
-  RenderAndTokenize(const server::ChatRequest& request) const override {
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const server::ChatRequest& request) const override {
     std::string error;
     auto prompt = RenderHarmony(request, StrengthFor(request), &error);
     if (!prompt.has_value())
-      throw std::invalid_argument("Muse-Glimmer chat render: " +
-                                  (error.empty() ? std::string("rejected")
-                                                 : error));
+      throw std::invalid_argument(
+          "Muse-Glimmer chat render: " +
+          (error.empty() ? std::string("rejected") : error));
     return m_->tokenizer->Encode(*prompt);
   }
 
@@ -225,18 +224,17 @@ class Runner final : public server::TextModelRunner {
       std::size_t offset, std::size_t max_input_tokens) const override {
     auto& s = Require(state);
     if (offset != s.position())
-      throw std::logic_error("Muse-Glimmer prefill offset does not match its state");
+      throw std::logic_error(
+          "Muse-Glimmer prefill offset does not match its state");
     if (offset >= prompt.size())
       throw std::logic_error("Muse-Glimmer prefill has no remaining input");
     if (prompt.size() > m_->limit)
       throw std::invalid_argument("prompt exceeds the context");
     if (offset == 0) {
       // Chat prompts end with <|start|>assistant; raw completions do not.
-      s.chat_ = prompt.size() >= 2 &&
-                prompt[prompt.size() - 2] == m_->start &&
+      s.chat_ = prompt.size() >= 2 && prompt[prompt.size() - 2] == m_->start &&
                 prompt[prompt.size() - 1] == m_->assistant;
-      s.channel_ = s.chat_ ? State::Channel::kHeader
-                           : State::Channel::kContent;
+      s.channel_ = s.chat_ ? State::Channel::kHeader : State::Channel::kContent;
       s.header_.clear();
     }
     const std::size_t n = std::min<std::size_t>(
@@ -244,7 +242,8 @@ class Runner final : public server::TextModelRunner {
     std::vector<std::int32_t> chunk(n);
     for (std::size_t i = 0; i < n; ++i) {
       if (prompt[offset + i] >= m_->runtime->Vocab())
-        throw std::invalid_argument("prompt token id is outside the vocabulary");
+        throw std::invalid_argument(
+            "prompt token id is outside the vocabulary");
       chunk[i] = static_cast<std::int32_t>(prompt[offset + i]);
     }
     std::string error;
@@ -263,7 +262,8 @@ class Runner final : public server::TextModelRunner {
       server::TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     auto& s = Require(state);
-    if (max_tokens == 0) throw std::invalid_argument("max_tokens is zero");
+    if (max_tokens == 0)
+      throw std::invalid_argument("max_tokens is zero");
     server::TextDecodeStep step;
     if (s.position() >= m_->limit) {
       step.stop = true;
@@ -274,13 +274,14 @@ class Runner final : public server::TextModelRunner {
       auto sel = SelectNext(s, sampler);
       step.stop = sel.stop;
       step.selections.push_back(std::move(sel));
-      if (!step.stop) Advance(s, step.selections.back().token);
+      if (!step.stop)
+        Advance(s, step.selections.back().token);
       return step;
     }
     auto working = sampler;
-    const std::size_t room =
-        std::min({max_tokens, static_cast<std::size_t>(m_->limit - s.position()),
-                  static_cast<std::size_t>(kMaxVerifyRows)});
+    const std::size_t room = std::min(
+        {max_tokens, static_cast<std::size_t>(m_->limit - s.position()),
+         static_cast<std::size_t>(kMaxVerifyRows)});
     const float* logits = m_->runtime->Logits();
     const auto vocab = m_->runtime->Vocab();
     const auto x = working.Sample(
@@ -299,19 +300,23 @@ class Runner final : public server::TextModelRunner {
     // cannot change the output: emitted tokens are always trunk samples and
     // a rejected draft defers the trunk's own token to the next step.
     if (draft_rounds_ >= 2) {
-      if (draft_ema_ < 0.15F) draft_shrunk_ = true;
-      else if (draft_ema_ > 0.20F) draft_shrunk_ = false;
+      if (draft_ema_ < 0.15F)
+        draft_shrunk_ = true;
+      else if (draft_ema_ > 0.20F)
+        draft_shrunk_ = false;
     }
     const std::size_t want = draft_shrunk_
                                  ? std::max<std::size_t>(4, MaxDrafts() / 4)
                                  : static_cast<std::size_t>(MaxDrafts());
-    if (!m_->dflash->Draft(x, static_cast<std::uint32_t>(
-                                  std::min<std::size_t>(room - 1, want)),
-                           &drafts, &error))
+    if (!m_->dflash->Draft(
+            x,
+            static_cast<std::uint32_t>(std::min<std::size_t>(room - 1, want)),
+            &drafts, &error))
       throw std::runtime_error("Muse-Glimmer draft: " + error);
     // Verify: the trunk scores the anchor plus every draft in one pass.
     std::vector<std::int32_t> tokens{static_cast<std::int32_t>(x)};
-    for (const auto d : drafts) tokens.push_back(static_cast<std::int32_t>(d));
+    for (const auto d : drafts)
+      tokens.push_back(static_cast<std::int32_t>(d));
     if (!m_->runtime->Forward(tokens.data(), tokens.size(), s.position(),
                               &error, tokens.size())) {
       s.Invalidate();
@@ -324,8 +329,8 @@ class Runner final : public server::TextModelRunner {
     std::size_t keep = 1;  // anchor + accepted drafts
     for (std::size_t j = 0; j < drafts.size(); ++j) {
       const auto rng = working.rng_state();
-      const auto t = working.Sample(
-          std::span<const float>(logits + j * vocab, vocab));
+      const auto t =
+          working.Sample(std::span<const float>(logits + j * vocab, vocab));
       if (IsStop(t)) {
         // The stop token ends the turn as soon as it is sampled; the rows
         // after it are not part of the output.
@@ -350,9 +355,7 @@ class Runner final : public server::TextModelRunner {
     if (!drafts.empty()) {
       const float acc = static_cast<float>(step.draft_accepted_tokens) /
                         static_cast<float>(drafts.size());
-      draft_ema_ = draft_rounds_ == 0
-                       ? acc
-                       : 0.7F * draft_ema_ + 0.3F * acc;
+      draft_ema_ = draft_rounds_ == 0 ? acc : 0.7F * draft_ema_ + 0.3F * acc;
       ++draft_rounds_;
     }
     // Rows >= keep were computed over rejected drafts: their KV and taps are
@@ -370,13 +373,15 @@ class Runner final : public server::TextModelRunner {
       server::TextRunnerState& state,
       sampling::SamplerState& sampler) const override {
     auto& s = Require(state);
-    if (s.position() >= m_->limit) return {.stop = true, .piece = {}};
+    if (s.position() >= m_->limit)
+      return {.stop = true, .piece = {}};
     const auto token = SampleRow(s, sampler, s.logits_row_);
-    if (IsStop(token)) return {.stop = true, .token = 0, .piece = {}};
+    if (IsStop(token))
+      return {.stop = true, .token = 0, .piece = {}};
     return SelectionFor(s, token);
   }
 
- private:
+private:
   std::uint32_t MaxDrafts() const { return m_->dflash->MaxDrafts(); }
 
   tokenization::TokenId SampleRow(State& s, sampling::SamplerState& sampler,
@@ -391,7 +396,8 @@ class Runner final : public server::TextModelRunner {
   /// Forward. A ring that lost sync disables drafting for the state (the
   /// plain path still runs); it never fails the request.
   void Inject(State& s, std::size_t n) const {
-    if (m_->dflash == nullptr) return;
+    if (m_->dflash == nullptr)
+      return;
     std::string error;
     (void)m_->dflash->Inject(n, s.position() - static_cast<std::uint32_t>(n),
                              &error);
@@ -410,7 +416,8 @@ class Runner final : public server::TextModelRunner {
           piece = "</think>";
         else if (token == m_->eom && s.channel_ == State::Channel::kReasoning)
           piece = "</think>";
-        else if (token == m_->message && s.channel_ == State::Channel::kHeader &&
+        else if (token == m_->message &&
+                 s.channel_ == State::Channel::kHeader &&
                  ToLower(s.header_).find("to=self") != std::string::npos)
           piece = "<think>";
       }
@@ -426,7 +433,8 @@ class Runner final : public server::TextModelRunner {
 
   /// Harmony channel state after a committed token.
   void Observe(State& s, tokenization::TokenId id) const {
-    if (!s.chat_) return;
+    if (!s.chat_)
+      return;
     if (id == m_->start || id == m_->eom) {
       s.channel_ = State::Channel::kHeader;
       s.header_.clear();
@@ -449,8 +457,8 @@ class Runner final : public server::TextModelRunner {
     return SelectNext(state, sampler);
   }
 
-  void Advance(server::TextRunnerState& state, TextRunnerToken token)
-      const override {
+  void Advance(server::TextRunnerState& state,
+               TextRunnerToken token) const override {
     auto& s = Require(state);
     if (token >= m_->runtime->Vocab())
       throw std::invalid_argument("token id is outside the vocabulary");
@@ -475,7 +483,8 @@ class Runner final : public server::TextModelRunner {
       const server::TextRunnerState& state) const override {
     const auto& s = Require(state);
     std::uint64_t bytes = m_->runtime->StatePayloadBytes(s.position());
-    if (m_->dflash != nullptr) bytes += m_->dflash->RingPayloadBytes();
+    if (m_->dflash != nullptr)
+      bytes += m_->dflash->RingPayloadBytes();
     bytes += s.tokens.size() * sizeof(std::int32_t) +
              std::uint64_t{m_->runtime->Vocab()} * sizeof(float) +
              s.header_.size() + 64;
@@ -545,8 +554,7 @@ class Runner final : public server::TextModelRunner {
     // Forward is deterministic, so KV, taps and the draft ring come back
     // exact and the final chunk leaves the frontier logits in the mirror.
     s.Invalidate();
-    for (std::size_t off = 0; off < snap->tokens.size();
-         off += kPrefillChunk) {
+    for (std::size_t off = 0; off < snap->tokens.size(); off += kPrefillChunk) {
       const std::size_t n =
           std::min<std::size_t>(kPrefillChunk, snap->tokens.size() - off);
       if (!m_->runtime->Forward(snap->tokens.data() + off, n, s.position(),
@@ -565,7 +573,7 @@ class Runner final : public server::TextModelRunner {
     s.header_ = snap->header;
   }
 
- private:
+private:
   bool IsStop(tokenization::TokenId token) const {
     return m_->tokenizer->IsStopToken(token) ||
            (m_->eot != tokenization::kInvalidTokenId && token == m_->eot);
@@ -610,8 +618,8 @@ std::shared_ptr<server::TextModelRunner> CreateTextRunner(
     return nullptr;
   }
 
-  model->tokenizer = tokenization::QwenTokenizer::CreateFromGguf(*reader,
-                                                                 error);
+  model->tokenizer =
+      tokenization::QwenTokenizer::CreateFromGguf(*reader, error);
   if (model->tokenizer == nullptr)
     return nullptr;
   if (model->tokenizer->GetVocabSize() != model->geometry.vocab) {
@@ -625,8 +633,8 @@ std::shared_ptr<server::TextModelRunner> CreateTextRunner(
   model->eot = reader->GetMetadataUint32("tokenizer.ggml.eot_token_id")
                    .value_or(tokenization::kInvalidTokenId);
   const auto special = [&](std::string_view spelling) {
-    return model->tokenizer->FindSpecialToken(spelling)
-        .value_or(tokenization::kInvalidTokenId);
+    return model->tokenizer->FindSpecialToken(spelling).value_or(
+        tokenization::kInvalidTokenId);
   };
   model->start = special("<|start|>");
   model->message = special("<|message|>");
@@ -637,23 +645,26 @@ std::shared_ptr<server::TextModelRunner> CreateTextRunner(
 
   model->runtime = std::make_unique<Runtime>();
   // Verify scores a few rows past the last committed position.
-  if (!model->runtime->Init(*reader, model->geometry,
-                            context + static_cast<std::uint32_t>(kMaxVerifyRows),
-                            error))
+  if (!model->runtime->Init(
+          *reader, model->geometry,
+          context + static_cast<std::uint32_t>(kMaxVerifyRows), error))
     return nullptr;
   if (dflash) {
     std::unique_ptr<core::GgufReader> draft_reader;
     try {
-      draft_reader = core::GgufReader::OpenFile(config.dflash_model_path, error);
+      draft_reader =
+          core::GgufReader::OpenFile(config.dflash_model_path, error);
     } catch (const std::exception& e) {
       if (error != nullptr)
         *error = std::string("DFlash GGUF open failed: ") + e.what();
       return nullptr;
     }
-    if (draft_reader == nullptr) return nullptr;
-    model->dflash = DFlash::Load(*draft_reader, model->runtime.get(), context,
-                                 error);
-    if (model->dflash == nullptr) return nullptr;
+    if (draft_reader == nullptr)
+      return nullptr;
+    model->dflash =
+        DFlash::Load(*draft_reader, model->runtime.get(), context, error);
+    if (model->dflash == nullptr)
+      return nullptr;
   }
 
   model->limit = context;

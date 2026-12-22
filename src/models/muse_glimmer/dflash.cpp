@@ -22,10 +22,13 @@ std::size_t NanCount(const float* p, std::size_t n) {
   static std::vector<float> tmp;
   n = std::min<std::size_t>(n, 4000000);
   tmp.resize(n);
-  if (hipMemcpy(tmp.data(), p, n * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return SIZE_MAX;
+  if (hipMemcpy(tmp.data(), p, n * sizeof(float), hipMemcpyDeviceToHost) !=
+      hipSuccess)
+    return SIZE_MAX;
   std::size_t c = 0;
   for (float v : tmp)
-    if (!std::isfinite(v)) ++c;
+    if (!std::isfinite(v))
+      ++c;
   return c;
 }
 int g_dbg_inject = 0, g_dbg_draft = 0;
@@ -35,12 +38,14 @@ namespace dk = gufo::hip::kernels;
 constexpr std::size_t kDraftRows = kMaxVerifyRows;  // anchor + drafts
 
 bool Fail(std::string* error, std::string message) {
-  if (error != nullptr) *error = std::move(message);
+  if (error != nullptr)
+    *error = std::move(message);
   return false;
 }
 
 bool Ok(hipError_t err, const char* what, std::string* error) {
-  if (err == hipSuccess) return true;
+  if (err == hipSuccess)
+    return true;
   return Fail(error, std::string(what) + ": " + hipGetErrorString(err));
 }
 
@@ -76,7 +81,8 @@ struct Scratch {
 DFlash::~DFlash() {
   delete reinterpret_cast<Scratch*>(scratch_);
   for (void* p : owned_)
-    if (p != nullptr) (void)hipFree(p);
+    if (p != nullptr)
+      (void)hipFree(p);
 }
 
 bool DFlash::Gemm(const Mat& w, const float* x, float* y, std::uint32_t m,
@@ -88,8 +94,8 @@ bool DFlash::Gemm(const Mat& w, const float* x, float* y, std::uint32_t m,
     hip::LaunchExactBf16GEMMFp32SmallBatch(w.p, x, y, rows, m, k, s_);
     return Ok(hipGetLastError(), "DFlash BF16 GEMM", error);
   }
-  if (rows == 1 && (w.t == core::GgmlType::kQ8_0 ||
-                    hip::detail::IsNativeWmmaQuant(w.t))) {
+  if (rows == 1 &&
+      (w.t == core::GgmlType::kQ8_0 || hip::detail::IsNativeWmmaQuant(w.t))) {
     hip::LaunchQ8KBlockGEMV(w.p, w.t, x, y, m, k, s_);
     return Ok(hipGetLastError(), "DFlash GEMV", error);
   }
@@ -100,8 +106,7 @@ bool DFlash::Gemm(const Mat& w, const float* x, float* y, std::uint32_t m,
   // reuses the trunk lm_head (rt_->output_), which BindMatrix keeps at its
   // native (non-Q8_0) type. Mislabeling it Q8_0 made the kernel read the
   // wrong bytes and emit NaN logits for a fixed row subset (0% acceptance).
-  hip::LaunchBatchedQuantGEMMPreQuantized(w.t, w.p, sc->aq, y,
-                                          rows, m, k, s_);
+  hip::LaunchBatchedQuantGEMMPreQuantized(w.t, w.p, sc->aq, y, rows, m, k, s_);
   return Ok(hipGetLastError(), "DFlash GEMM", error);
 }
 
@@ -110,11 +115,13 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
                                      std::uint32_t max_context,
                                      std::string* error) {
   const auto arch = reader.GetMetadataString("general.architecture");
-  if (!arch || *arch != "dflash") return Fail(error, "not a DFlash GGUF"), nullptr;
+  if (!arch || *arch != "dflash")
+    return Fail(error, "not a DFlash GGUF"), nullptr;
   auto d = std::shared_ptr<DFlash>(new DFlash(runtime, runtime->stream_));
   const auto u32 = [&](const char* key, std::uint32_t* out) {
     const auto v = reader.GetMetadataUint32(std::string("dflash.") + key);
-    if (!v) return Fail(error, std::string("DFlash GGUF lacks dflash.") + key);
+    if (!v)
+      return Fail(error, std::string("DFlash GGUF lacks dflash.") + key);
     *out = *v;
     return true;
   };
@@ -133,11 +140,12 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     return nullptr;
   const float theta =
       reader.GetMetadataFloat32("dflash.rope.freq_base").value_or(1e7F);
-  d->eps_ = reader
-                .GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
+  d->eps_ = reader.GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
                 .value_or(1e-6F);
   const auto mask = reader.GetMetadataUint32("tokenizer.ggml.mask_token_id");
-  if (!mask) return Fail(error, "DFlash GGUF lacks tokenizer.ggml.mask_token_id"), nullptr;
+  if (!mask)
+    return Fail(error, "DFlash GGUF lacks tokenizer.ggml.mask_token_id"),
+           nullptr;
   d->mask_token_ = *mask;
   if (reader.GetMetadataBool("dflash.attention.causal").value_or(false))
     return Fail(error, "causal DFlash drafts are not supported"), nullptr;
@@ -151,12 +159,15 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
   std::vector<std::uint32_t> taps;
   if (const auto* m = reader.FindMetadata("dflash.target_layers")) {
     if (const auto* u = std::get_if<std::vector<std::uint64_t>>(&m->value))
-      for (const auto x : *u) taps.push_back(static_cast<std::uint32_t>(x));
+      for (const auto x : *u)
+        taps.push_back(static_cast<std::uint32_t>(x));
     if (const auto* s = std::get_if<std::vector<std::int64_t>>(&m->value))
-      for (const auto x : *s) taps.push_back(static_cast<std::uint32_t>(x));
+      for (const auto x : *s)
+        taps.push_back(static_cast<std::uint32_t>(x));
     std::fprintf(stderr, "muse dflash: meta type %u taps %zu:",
                  static_cast<unsigned>(m->type), taps.size());
-    for (const auto t : taps) std::fprintf(stderr, " %u", t);
+    for (const auto t : taps)
+      std::fprintf(stderr, " %u", t);
     std::fprintf(stderr, " (layers %u)\n", runtime->geo_.layers);
   }
   // Taps are layer-input indices: trunk layer N - 1's output (residual).
@@ -166,14 +177,16 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
       return Fail(error, "DFlash target layer out of range"), nullptr;
     slots[taps[i] - 1] = static_cast<int>(i);
   }
-  if (taps.empty() || !runtime->EnableTaps(slots, error)) return nullptr;
+  if (taps.empty() || !runtime->EnableTaps(slots, error))
+    return nullptr;
   d->capacity_ = std::min(max_context, d->window_);
   d->scale_ = 1.0F / std::sqrt(static_cast<float>(d->head_dim_));
   d->dyn_ = 2 * d->conv_k_ * (H / d->conv_g_);
 
   const auto alloc = [&](std::size_t bytes, void** out, const char* what) {
     void* p = nullptr;
-    if (!Ok(hipMalloc(&p, bytes), what, error)) return false;
+    if (!Ok(hipMalloc(&p, bytes), what, error))
+      return false;
     d->owned_.push_back(p);
     *out = p;
     return true;
@@ -187,7 +200,8 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     if (t == nullptr || t->ElementCount() != rows * cols || cols % 32 != 0)
       return Fail(error, std::string("DFlash tensor ") + name +
                              " is missing or has the wrong shape");
-    if (!alloc(t->size_bytes, &out->p, "DFlash matrix")) return false;
+    if (!alloc(t->size_bytes, &out->p, "DFlash matrix"))
+      return false;
     out->t = t->type;
     return Ok(hipMemcpy(out->p, t->data, t->size_bytes, hipMemcpyHostToDevice),
               "DFlash matrix upload", error);
@@ -200,8 +214,7 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
                              " is missing or not F32 of the expected size");
     void* raw = nullptr;
     return alloc(n * sizeof(float), &raw, "DFlash vector") &&
-           Ok(hipMemcpy(raw, t->data, n * sizeof(float),
-                        hipMemcpyHostToDevice),
+           Ok(hipMemcpy(raw, t->data, n * sizeof(float), hipMemcpyHostToDevice),
               "DFlash vector upload", error) &&
            (*out = static_cast<const float*>(raw), true);
   };
@@ -220,7 +233,8 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     std::vector<float> f(n);
     std::vector<std::uint16_t> bf(f.size());
     quant::DequantizeQ8_0(t->data, f.data(), f.size());
-    for (std::size_t i = 0; i < f.size(); ++i) bf[i] = FloatToBf16(f[i]);
+    for (std::size_t i = 0; i < f.size(); ++i)
+      bf[i] = FloatToBf16(f[i]);
     return alloc(bf.size() * 2, out, "DFlash codebook") &&
            Ok(hipMemcpy(*out, bf.data(), bf.size() * 2, hipMemcpyHostToDevice),
               "DFlash codebook upload", error);
@@ -258,8 +272,8 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
         !matrix((p + "ffn_conv_proj.weight").c_str(), d->dyn_, H,
                 &l->ffn_conv_proj))
       return nullptr;
-    const std::size_t ring = static_cast<std::size_t>(d->capacity_) * kvd *
-                             sizeof(float);
+    const std::size_t ring =
+        static_cast<std::size_t>(d->capacity_) * kvd * sizeof(float);
     if (!alloc(ring, &l->ring_k, "DFlash ring") ||
         !alloc(ring, &l->ring_v, "DFlash ring"))
       return nullptr;
@@ -272,8 +286,8 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     inv[j] = 1.0F / std::pow(theta, 2.0F * j / hd);
   void* rope_raw = nullptr;
   if (!alloc(inv.size() * sizeof(float), &rope_raw, "DFlash rope") ||
-      !Ok(hipMemcpy(rope_raw, inv.data(),
-                    inv.size() * sizeof(float), hipMemcpyHostToDevice),
+      !Ok(hipMemcpy(rope_raw, inv.data(), inv.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
           "DFlash rope upload", error))
     return nullptr;
   d->rope_inv_ = static_cast<const float*>(rope_raw);
@@ -313,7 +327,8 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
 
 bool DFlash::Inject(std::size_t n, std::uint32_t pos0, std::string* error) {
   if (n == 0 || n > kPrefillChunk || pos0 != injected) {
-    if (pos0 != injected) injected = 0;  // ring no longer contiguous
+    if (pos0 != injected)
+      injected = 0;  // ring no longer contiguous
     return Fail(error, "DFlash inject position does not follow the ring");
   }
   auto* sc = reinterpret_cast<Scratch*>(aq_scratch_);
@@ -326,8 +341,11 @@ bool DFlash::Inject(std::size_t n, std::uint32_t pos0, std::string* error) {
   if (rows != 0) {
     const std::uint32_t pos = pos0 + first;
     const float* feat = rt_->Taps() + static_cast<std::size_t>(first) * F;
-    if (g_dbg_inject < 2) std::fprintf(stderr, "muse inj: taps nan %zu / %zu\n", NanCount(feat, rows * F), rows * F);
-    if (!Gemm(fc_, feat, sc->inj_xn, H, rows, F, error)) return false;
+    if (g_dbg_inject < 2)
+      std::fprintf(stderr, "muse inj: taps nan %zu / %zu\n",
+                   NanCount(feat, rows * F), rows * F);
+    if (!Gemm(fc_, feat, sc->inj_xn, H, rows, F, error))
+      return false;
     KDfAddRmsNorm(sc->inj_xn, nullptr, enc_norm_, sc->inj_xn, eps_, rows, H,
                   s_);
     for (auto& l : layers_) {
@@ -343,7 +361,16 @@ bool DFlash::Inject(std::size_t n, std::uint32_t pos0, std::string* error) {
                rows, static_cast<std::uint32_t>(kvd), s_);
     }
   }
-  if (g_dbg_inject < 2) { ++g_dbg_inject; std::fprintf(stderr, "muse inj: xn %zu k %zu v %zu (rows %zu)\n", NanCount(sc->inj_xn, rows * H), NanCount(sc->inj_k, static_cast<std::size_t>(rows) * kv_heads_ * head_dim_), NanCount(sc->inj_v, static_cast<std::size_t>(rows) * kv_heads_ * head_dim_), rows); }
+  if (g_dbg_inject < 2) {
+    ++g_dbg_inject;
+    std::fprintf(stderr, "muse inj: xn %zu k %zu v %zu (rows %zu)\n",
+                 NanCount(sc->inj_xn, rows * H),
+                 NanCount(sc->inj_k, static_cast<std::size_t>(rows) *
+                                         kv_heads_ * head_dim_),
+                 NanCount(sc->inj_v, static_cast<std::size_t>(rows) *
+                                         kv_heads_ * head_dim_),
+                 rows);
+  }
   injected = end;
   return Ok(hipStreamSynchronize(s_), "DFlash inject", error);
 }
@@ -351,9 +378,11 @@ bool DFlash::Inject(std::size_t n, std::uint32_t pos0, std::string* error) {
 bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
                    std::vector<std::uint32_t>* drafts, std::string* error) {
   drafts->clear();
-  if (count == 0) return true;
+  if (count == 0)
+    return true;
   count = std::min(count, MaxDrafts());
-  if (injected == 0) return true;  // nothing in the ring yet
+  if (injected == 0)
+    return true;  // nothing in the ring yet
   auto* sc = reinterpret_cast<Scratch*>(aq_scratch_);
   const auto H = hidden_, F = ff_;
   const std::size_t kvd = kv_heads_ * head_dim_, qd = heads_ * head_dim_;
@@ -362,7 +391,8 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
   tok[0] = static_cast<std::int32_t>(anchor);
   std::fill(tok.begin() + 1, tok.end(), static_cast<std::int32_t>(mask_token_));
   if (!Ok(hipMemcpyAsync(sc->tok, tok.data(), tok.size() * sizeof(std::int32_t),
-                         hipMemcpyHostToDevice, s_), "df tokens", error))
+                         hipMemcpyHostToDevice, s_),
+          "df tokens", error))
     return false;
   KEmbedRmsNorm(sc->tok, rt_->embd_.p, sc->h, rt_->geo_.norm_epsilon, b, H, s_);
   const float* add = nullptr;
@@ -370,7 +400,10 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
   for (auto& l : layers_) {
     const auto R = static_cast<std::size_t>(b);
     KDfAddRmsNorm(sc->h, add, l->attn_norm, sc->xn, eps_, b, H, s_);
-    if (g_dbg_draft < 2) std::fprintf(stderr, "muse L%d: h %zu xn %zu dyn %zu\n", li, NanCount(sc->h, b * H), NanCount(sc->xn, b * H), NanCount(sc->dyn, b * dyn_));
+    if (g_dbg_draft < 2)
+      std::fprintf(stderr, "muse L%d: h %zu xn %zu dyn %zu\n", li,
+                   NanCount(sc->h, b * H), NanCount(sc->xn, b * H),
+                   NanCount(sc->dyn, b * dyn_));
     if (!Gemm(l->attn_conv_proj, sc->xn, sc->dyn, dyn_, R, H, error))
       return false;
     dk::LaunchDFlashGroupedDynamicConv(sc->xn, sc->dyn, l->attn_conv_base,
@@ -380,15 +413,19 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
         !Gemm(l->v, sc->conv, sc->v, kvd, R, H, error))
       return false;
     // A block is one bidirectional position: every row shares the anchor's.
-    KDfQkNormRope(sc->q, sc->k, l->q_norm, l->k_norm, rope_inv_, eps_,
-                  injected, 1, b, heads_, kv_heads_, head_dim_, s_);
+    KDfQkNormRope(sc->q, sc->k, l->q_norm, l->k_norm, rope_inv_, eps_, injected,
+                  1, b, heads_, kv_heads_, head_dim_, s_);
     dk::LaunchDFlashNonCausalAttention(
         sc->q, static_cast<const float*>(l->ring_k),
-        static_cast<const float*>(l->ring_v), sc->k, sc->v, sc->att,
-        injected, injected, b, window_, heads_, kv_heads_, head_dim_,
-        scale_, s_, capacity_);
-    if (g_dbg_draft < 2) std::fprintf(stderr, "muse L%d: conv %zu q %zu k %zu att %zu\n", li, NanCount(sc->conv, b * H), NanCount(sc->q, b * qd), NanCount(sc->k, b * kvd), NanCount(sc->att, b * qd));
-    if (!Gemm(l->o, sc->att, sc->o, H, R, qd, error)) return false;
+        static_cast<const float*>(l->ring_v), sc->k, sc->v, sc->att, injected,
+        injected, b, window_, heads_, kv_heads_, head_dim_, scale_, s_,
+        capacity_);
+    if (g_dbg_draft < 2)
+      std::fprintf(stderr, "muse L%d: conv %zu q %zu k %zu att %zu\n", li,
+                   NanCount(sc->conv, b * H), NanCount(sc->q, b * qd),
+                   NanCount(sc->k, b * kvd), NanCount(sc->att, b * qd));
+    if (!Gemm(l->o, sc->att, sc->o, H, R, qd, error))
+      return false;
     dk::LaunchDFlashGroupedDynamicConv(sc->o, sc->dyn, l->attn_conv_base,
                                        sc->conv, b, H, conv_k_, conv_g_, 1, s_);
     KDfAddRmsNorm(sc->h, sc->conv, l->ffn_norm, sc->xn, eps_, b, H, s_);
@@ -400,8 +437,10 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
         !Gemm(l->up, sc->conv, sc->up, F, R, H, error))
       return false;
     dk::LaunchDFlashSiLUMul(sc->ga, sc->up, b * F, s_);
-    if (g_dbg_draft < 2) std::fprintf(stderr, "muse L%d: ga %zu\n", li, NanCount(sc->ga, b * F));
-    if (!Gemm(l->down, sc->ga, sc->o, H, R, F, error)) return false;
+    if (g_dbg_draft < 2)
+      std::fprintf(stderr, "muse L%d: ga %zu\n", li, NanCount(sc->ga, b * F));
+    if (!Gemm(l->down, sc->ga, sc->o, H, R, F, error))
+      return false;
     dk::LaunchDFlashGroupedDynamicConv(sc->o, sc->dyn, l->ffn_conv_base,
                                        sc->conv, b, H, conv_k_, conv_g_, 1, s_);
     add = sc->conv;
@@ -410,36 +449,52 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
   KDfAddRmsNorm(sc->h, add, out_norm_, sc->xn, eps_, b, H, s_);
   // Proposals only (rows 1..): selector features and the trunk's raw head.
   const bool dbg_draft = g_dbg_draft < 2;
-  if (dbg_draft) { ++g_dbg_draft; std::fprintf(stderr, "muse final: h %zu xn %zu b %d\n", NanCount(sc->h, b * H), NanCount(sc->xn, b * H), b); }
+  if (dbg_draft) {
+    ++g_dbg_draft;
+    std::fprintf(stderr, "muse final: h %zu xn %zu b %d\n",
+                 NanCount(sc->h, b * H), NanCount(sc->xn, b * H), b);
+  }
   const float* prop = sc->xn + H;
   if (!Gemm(sel_hidden_, prop, sc->sel, sel_rank_, count, H, error) ||
       !Gemm(rt_->output_, prop, sc->logits, rt_->Vocab(), count, H, error))
     return false;
   const dk::DFlashSelectorSequence seq{count, 0.0F};
   dk::LaunchDFlashSelectorBatch(
-      sc->logits, sc->sel, pred_, succ_, reinterpret_cast<std::uint32_t*>(sc->tok),
-      sc->conf, sc->ps, sc->pi, nullptr, nullptr, nullptr,
+      sc->logits, sc->sel, pred_, succ_,
+      reinterpret_cast<std::uint32_t*>(sc->tok), sc->conf, sc->ps, sc->pi,
+      nullptr, nullptr, nullptr,
       std::span<const dk::DFlashSelectorSequence>(&seq, 1), rt_->Vocab(),
       sel_rank_, sel_topk_, s_);
-  if (!Ok(hipStreamSynchronize(s_), "DFlash draft", error)) return false;
+  if (!Ok(hipStreamSynchronize(s_), "DFlash draft", error))
+    return false;
   if (dbg_draft) {  // debug: drafter logits sanity (first two rounds; the
                     // full-vocab D2H copy below is otherwise pure overhead)
-    float sc_h0 = 0.0F; hipMemcpy(&sc_h0, prop, 4, hipMemcpyDeviceToHost);
+    float sc_h0 = 0.0F;
+    hipMemcpy(&sc_h0, prop, 4, hipMemcpyDeviceToHost);
     std::vector<float> lg(rt_->Vocab()), cf(count);
     std::vector<std::uint32_t> tk(count + 1);
     hipMemcpy(lg.data(), sc->logits, lg.size() * 4, hipMemcpyDeviceToHost);
     hipMemcpy(cf.data(), sc->conf, count * 4, hipMemcpyDeviceToHost);
     hipMemcpy(tk.data(), sc->tok, (count + 1) * 4, hipMemcpyDeviceToHost);
-    std::uint32_t am = 0; float mx = -1e30F, nan = 0;
+    std::uint32_t am = 0;
+    float mx = -1e30F, nan = 0;
     for (std::uint32_t i = 0; i < lg.size(); ++i) {
-      if (std::isnan(lg[i])) nan += 1;
-      else if (lg[i] > mx) { mx = lg[i]; am = i; } }
-    std::fprintf(stderr, "muse draft: anchor %u n %u argmax0 %u (%.2f) nan %g conf0 %.3f tok %u %u %u h0 %.3f\n",
-                 anchor, count, am, mx, nan, cf[0], tk[1], tk[2 < count ? 2 : 0], tk[0], sc_h0);
+      if (std::isnan(lg[i]))
+        nan += 1;
+      else if (lg[i] > mx) {
+        mx = lg[i];
+        am = i;
+      }
+    }
+    std::fprintf(stderr,
+                 "muse draft: anchor %u n %u argmax0 %u (%.2f) nan %g conf0 "
+                 "%.3f tok %u %u %u h0 %.3f\n",
+                 anchor, count, am, mx, nan, cf[0], tk[1],
+                 tk[2 < count ? 2 : 0], tk[0], sc_h0);
   }
   drafts->resize(count);
-  return Ok(hipMemcpy(drafts->data(), sc->tok + 1, count * sizeof(std::uint32_t),
-                      hipMemcpyDeviceToHost),
+  return Ok(hipMemcpy(drafts->data(), sc->tok + 1,
+                      count * sizeof(std::uint32_t), hipMemcpyDeviceToHost),
             "DFlash drafts download", error);
 }
 
@@ -448,7 +503,8 @@ bool DFlash::SaveRing(std::vector<std::uint8_t>* out,
   const std::size_t bytes =
       std::size_t{capacity_} * kv_heads_ * head_dim_ * sizeof(float);
   out->assign(RingPayloadBytes(), 0);
-  if (out->empty()) return true;
+  if (out->empty())
+    return true;
   std::uint8_t* dst = out->data();
   bool ok = true;
   for (std::size_t i = 0; i < ring_k_.size() && ok; ++i) {
@@ -465,17 +521,18 @@ bool DFlash::SaveRing(std::vector<std::uint8_t>* out,
     }
     dst += bytes;
   }
-  if (ok && !Ok(hipStreamSynchronize(s_), "ring save sync", error)) ok = false;
+  if (ok && !Ok(hipStreamSynchronize(s_), "ring save sync", error))
+    ok = false;
   return ok;
 }
 
-bool DFlash::LoadRing(std::span<const std::uint8_t> in,
-                      std::string* error) {
+bool DFlash::LoadRing(std::span<const std::uint8_t> in, std::string* error) {
   if (in.size() != RingPayloadBytes()) {
     Fail(error, "drafter ring payload size mismatch");
     return false;
   }
-  if (in.empty()) return true;
+  if (in.empty())
+    return true;
   const std::size_t bytes =
       std::size_t{capacity_} * kv_heads_ * head_dim_ * sizeof(float);
   const std::uint8_t* src = in.data();
@@ -494,7 +551,8 @@ bool DFlash::LoadRing(std::span<const std::uint8_t> in,
     }
     src += bytes;
   }
-  if (ok && !Ok(hipStreamSynchronize(s_), "ring load sync", error)) ok = false;
+  if (ok && !Ok(hipStreamSynchronize(s_), "ring load sync", error))
+    ok = false;
   return ok;
 }
 

@@ -28,7 +28,8 @@ using tokenization::ChatRole;
 
 std::string ReplaceAll(std::string s, std::string_view from,
                        std::string_view to) {
-  if (from.empty()) return s;
+  if (from.empty())
+    return s;
   std::size_t pos = 0;
   while ((pos = s.find(from, pos)) != std::string::npos) {
     s.replace(pos, from.size(), to);
@@ -63,9 +64,7 @@ std::string EscAttr(std::string s) {
 }
 
 std::string Trim(std::string s) {
-  const auto is_space = [](unsigned char c) {
-    return std::isspace(c) != 0;
-  };
+  const auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
   std::size_t begin = 0;
   while (begin < s.size() && is_space(static_cast<unsigned char>(s[begin])))
     ++begin;
@@ -83,13 +82,27 @@ std::string PyDumpString(std::string_view s) {
     const unsigned char b = static_cast<unsigned char>(s[i]);
     if (b < 0x80) {
       switch (b) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\b':
+          out += "\\b";
+          break;
+        case '\f':
+          out += "\\f";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
         default:
           if (b < 0x20) {
             static constexpr char kHex[] = "0123456789abcdef";
@@ -161,7 +174,8 @@ std::string PyDump(const json::Value& v) {
     case Value::Type::kArray: {
       std::string out = "[";
       for (std::size_t i = 0; i < v.items().size(); ++i) {
-        if (i != 0) out += ", ";
+        if (i != 0)
+          out += ", ";
         out += PyDump(v.items()[i]);
       }
       return out + "]";
@@ -169,7 +183,8 @@ std::string PyDump(const json::Value& v) {
     default: {
       std::string out = "{";
       for (std::size_t i = 0; i < v.members().size(); ++i) {
-        if (i != 0) out += ", ";
+        if (i != 0)
+          out += ", ";
         out += PyDumpString(v.members()[i].first) + ": " +
                PyDump(v.members()[i].second);
       }
@@ -193,7 +208,8 @@ std::string ParamSchema(const tokenization::ChatTool& tool,
   if (!parsed.is_object() || parsed.empty())
     return "{\"type\": \"object\", \"properties\": {}, "
            "\"additionalProperties\": false}";
-  if (parsed.contains("additionalProperties")) return PyDump(parsed);
+  if (parsed.contains("additionalProperties"))
+    return PyDump(parsed);
   std::string dumped = PyDump(parsed);
   // (p | tojson)[:-1] ~ ', "additionalProperties": false}'
   dumped.pop_back();
@@ -234,51 +250,64 @@ std::string RenderToolDefs(const std::vector<tokenization::ChatTool>& tools,
   for (const auto& tool : tools) {
     // The template's quirk for the first plain function: an empty metadata
     // entry precedes the real ones.
-    if (meta.empty()) meta = "\n{\"name\": \"\", \"description\": \"\"}";
+    if (meta.empty())
+      meta = "\n{\"name\": \"\", \"description\": \"\"}";
     fns += "\n{\"name\": " + Esc(PyDumpString(tool.name));
     fns += ", \"description\": " + Esc(PyDumpString(tool.description));
     fns += ", \"parameters\": " + Esc(ParamSchema(tool, error)) + "}";
   }
   std::string out;
-  out += "In this environment you have access to a set of tools you can use "
-         "to answer the user's question.\n\n";
-  out += "You can invoke a function by writing a \"<atem:function_calls>\" "
-         "block like the following:\n";
-  out += "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
-         "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE"
-         "</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n";
-  out += "String and scalar parameters should be specified as is, while "
-         "lists and objects should use JSON format. Note that spaces for "
-         "string values are not stripped. The output is not expected to be "
-         "valid XML and is parsed with regular expressions.\n";
+  out +=
+      "In this environment you have access to a set of tools you can use "
+      "to answer the user's question.\n\n";
+  out +=
+      "You can invoke a function by writing a \"<atem:function_calls>\" "
+      "block like the following:\n";
+  out +=
+      "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+      "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE"
+      "</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n";
+  out +=
+      "String and scalar parameters should be specified as is, while "
+      "lists and objects should use JSON format. Note that spaces for "
+      "string values are not stripped. The output is not expected to be "
+      "valid XML and is parsed with regular expressions.\n";
   out += "Here are the functions available in JSONSchema format:\n";
   out += "// Tool metadata" + meta + "\n// Function schemas" + fns;
   out += "\n\n";
-  out += "Here are examples of how to call functions in the tool set. To "
-         "make parallel tool calls, emit each call as its own message (one "
-         "tool call per message) in consecutive messages, as shown below:\n";
-  out += "(If the tool namespace is not specified, invoke the function "
-         "directly as `example_function_name_1` rather than "
-         "`example_tool_name_1.example_function_name_1`)\n\n";
+  out +=
+      "Here are examples of how to call functions in the tool set. To "
+      "make parallel tool calls, emit each call as its own message (one "
+      "tool call per message) in consecutive messages, as shown below:\n";
+  out +=
+      "(If the tool namespace is not specified, invoke the function "
+      "directly as `example_function_name_1` rather than "
+      "`example_tool_name_1.example_function_name_1`)\n\n";
   out += "to=example_tool_name_1.example_function_name_1\n\n";
-  out += "<atem:function_calls>\n<atem:invoke name="
-         "\"example_tool_name_1.example_function_name_1\">\n";
-  out += "<atem:parameter name=\"example_parameter_1\">value_1"
-         "</atem:parameter>\n";
+  out +=
+      "<atem:function_calls>\n<atem:invoke name="
+      "\"example_tool_name_1.example_function_name_1\">\n";
+  out +=
+      "<atem:parameter name=\"example_parameter_1\">value_1"
+      "</atem:parameter>\n";
   out += "</atem:invoke>\n</atem:function_calls>\n\n";
   out += "to=example_tool_name_2.example_function_name_2\n\n";
-  out += "<atem:function_calls>\n<atem:invoke name="
-         "\"example_tool_name_2.example_function_name_2\">\n";
-  out += "<atem:parameter name=\"example_parameter_2\">This is the value "
-         "for the second parameter\nthat can span\n\"multiple\" lines"
-         "</atem:parameter>\n";
-  out += "<atem:parameter name=\"example_parameter_3\">value_3"
-         "</atem:parameter>\n";
+  out +=
+      "<atem:function_calls>\n<atem:invoke name="
+      "\"example_tool_name_2.example_function_name_2\">\n";
+  out +=
+      "<atem:parameter name=\"example_parameter_2\">This is the value "
+      "for the second parameter\nthat can span\n\"multiple\" lines"
+      "</atem:parameter>\n";
+  out +=
+      "<atem:parameter name=\"example_parameter_3\">value_3"
+      "</atem:parameter>\n";
   out += "</atem:invoke>\n</atem:function_calls>\n\n";
   out += "Tool Use Constraints:\n";
-  out += "You can only invoke one tool call in a single message. To invoke "
-         "multiple tools in parallel, emit them across separate messages in "
-         "the same assistant turn, one per message.";
+  out +=
+      "You can only invoke one tool call in a single message. To invoke "
+      "multiple tools in parallel, emit them across separate messages in "
+      "the same assistant turn, one per message.";
   return out;
 }
 
@@ -287,9 +316,10 @@ std::string RenderRecipients(const std::vector<tokenization::ChatTool>& tools,
   std::string out;
   out += "Use the appropriate recipient for each message:\n\n";
   out += "- \"self\": private reasoning and tool planning.\n";
-  out += "- \"commentary\": user-visible intermediate updates while the "
-         "assistant will continue working, including messages sent to the "
-         "user before or between tool calls.\n";
+  out +=
+      "- \"commentary\": user-visible intermediate updates while the "
+      "assistant will continue working, including messages sent to the "
+      "user before or between tool calls.\n";
   std::vector<std::string> names = {"\"self\"", "\"commentary\""};
   if (!tools.empty()) {
     out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
@@ -299,13 +329,15 @@ std::string RenderRecipients(const std::vector<tokenization::ChatTool>& tools,
         "\"");
   }
   names.push_back("\"user\"");
-  out += "- \"user\": messages that end the assistant turn, such as a "
-         "completed response or clarification question that waits for the "
-         "user's reply; do not use for pre-tool updates or partial "
-         "responses.\n";
+  out +=
+      "- \"user\": messages that end the assistant turn, such as a "
+      "completed response or clarification question that waits for the "
+      "user's reply; do not use for pre-tool updates or partial "
+      "responses.\n";
   out += "\n# Valid recipients: ";
   for (std::size_t i = 0; i < names.size(); ++i) {
-    if (i != 0) out += ", ";
+    if (i != 0)
+      out += ", ";
     out += names[i];
   }
   out += ".";
@@ -314,8 +346,8 @@ std::string RenderRecipients(const std::vector<tokenization::ChatTool>& tools,
 }
 
 std::string LowerAscii(std::string s) {
-  for (char& c : s) c = static_cast<char>(std::tolower(
-      static_cast<unsigned char>(c)));
+  for (char& c : s)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return s;
 }
 
@@ -324,11 +356,14 @@ std::string LowerAscii(std::string s) {
 /// the full message list).
 std::string ResolveToolName(const server::ChatRequest& request,
                             const ChatMessage& message) {
-  if (!message.name.empty()) return message.name;
-  if (message.tool_call_id.empty()) return {};
+  if (!message.name.empty())
+    return message.name;
+  if (message.tool_call_id.empty())
+    return {};
   for (const auto& m : request.messages) {
     for (const auto& call : m.tool_calls) {
-      if (call.id == message.tool_call_id) return call.name;
+      if (call.id == message.tool_call_id)
+        return call.name;
     }
   }
   return {};
@@ -360,8 +395,9 @@ std::optional<std::string> RenderHarmony(const server::ChatRequest& request,
   // (first system/developer message, "reasoning effort" renamed), tool
   // definitions, the reasoning-strength line, and the recipient guide.
   std::vector<std::string> parts;
-  parts.push_back("You are an open source large language model trained by "
-                  "Meta Superintelligence Labs");
+  parts.push_back(
+      "You are an open source large language model trained by "
+      "Meta Superintelligence Labs");
   parts.push_back("Knowledge cutoff: 2026-02-28.");
   {
     // The template's current_date default is strftime_now('%Y-%m-%d').
@@ -373,8 +409,8 @@ std::optional<std::string> RenderHarmony(const server::ChatRequest& request,
     localtime_r(&now, &tm);
 #endif
     char date[16];
-    std::snprintf(date, sizeof(date), "%04d-%02d-%02d",
-                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    std::snprintf(date, sizeof(date), "%04d-%02d-%02d", tm.tm_year + 1900,
+                  tm.tm_mon + 1, tm.tm_mday);
     parts.push_back(std::string("Current date: ") + date + ".");
   }
   std::span<const ChatMessage> rest = request.messages;
@@ -393,19 +429,21 @@ std::optional<std::string> RenderHarmony(const server::ChatRequest& request,
                               "REASONING STRENGTH");
     rest = std::span(request.messages).subspan(1);
   }
-  if (!instructions.empty()) parts.push_back(instructions);
+  if (!instructions.empty())
+    parts.push_back(instructions);
   if (!request.tools.empty())
     parts.push_back(Trim(RenderToolDefs(request.tools, error)));
-  if (error != nullptr && !error->empty()) return std::nullopt;
-  if (LowerAscii(instructions).find("reasoning strength:") ==
-      std::string::npos)
-    parts.push_back("Reasoning strength: " +
-                    std::to_string(reasoning_strength) + ".");
+  if (error != nullptr && !error->empty())
+    return std::nullopt;
+  if (LowerAscii(instructions).find("reasoning strength:") == std::string::npos)
+    parts.push_back(
+        "Reasoning strength: " + std::to_string(reasoning_strength) + ".");
   parts.push_back(Trim(RenderRecipients(request.tools, error)));
 
   out += "<|start|>system<|message|>";
   for (std::size_t i = 0; i < parts.size(); ++i) {
-    if (i != 0) out += "\n\n";
+    if (i != 0)
+      out += "\n\n";
     out += parts[i];
   }
   out += "<|eot|>";
@@ -422,8 +460,7 @@ std::optional<std::string> RenderHarmony(const server::ChatRequest& request,
       case ChatRole::kDeveloper: {
         // The template prints the original role word; gufo's ChatRole does
         // not keep developer distinct, so both render as "system".
-        out += "<|start|>system<|message|>" + Esc(message.content) +
-               "<|eot|>";
+        out += "<|start|>system<|message|>" + Esc(message.content) + "<|eot|>";
         break;
       }
       case ChatRole::kUser:
@@ -455,8 +492,7 @@ std::optional<std::string> RenderHarmony(const server::ChatRequest& request,
             out += "<|start|>assistant to=" +
                    EscHeader(message.tool_calls[j].name) + "<|message|>" +
                    RenderAtem(message.tool_calls[j]);
-            out += (j + 1 == message.tool_calls.size()) ? end_token
-                                                        : "<|eom|>";
+            out += (j + 1 == message.tool_calls.size()) ? end_token : "<|eom|>";
           }
         } else if (!body.empty() || reasoning.empty()) {
           // gufo carries no per-message recipient: plain replies go to the

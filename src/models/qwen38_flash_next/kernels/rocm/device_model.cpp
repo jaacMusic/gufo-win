@@ -986,14 +986,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       // bisect 2026-12-21 (bench 2048/128 d0, MTP) measured acceptance
       // 62% -> 79% with attn_out Q4_1 (+13% tg), but 57% with ssm_out and
       // 67% with attn_out+hc combined, so Qwen4 defaults to attn_out only.
-      const bool qwen4 = w.config.hidden_size == 2048 &&
-                         w.config.hc_low_rank == 256;
-      std::string classes = getenv("GUFO_DECODE_COPY_CLASSES") != nullptr
-                                ? getenv("GUFO_DECODE_COPY_CLASSES")
-                                : (qwen4
-                                       ? "ssm_in,attn_qkv,shexp,lm_head,attn_out"
-                                       : "ssm_in,ssm_out,attn_qkv,shexp,lm_head,"
-                                         "attn_out,hc");
+      const bool qwen4 =
+          w.config.hidden_size == 2048 && w.config.hc_low_rank == 256;
+      std::string classes =
+          getenv("GUFO_DECODE_COPY_CLASSES") != nullptr
+              ? getenv("GUFO_DECODE_COPY_CLASSES")
+              : (qwen4 ? "ssm_in,attn_qkv,shexp,lm_head,attn_out"
+                       : "ssm_in,ssm_out,attn_qkv,shexp,lm_head,"
+                         "attn_out,hc");
       // shortcut: q2 covers only plain dense projections; gated/HC decode
       // paths have no Q2_K route, so they stay on their original weights
       const bool q2_on = mode == "q2";
