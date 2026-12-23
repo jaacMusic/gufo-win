@@ -19,9 +19,9 @@ validation). Implementation review and the original benchmark table:
   plus 3/3 sampled sanity runs coherent
   (`tools/models/qwen4_35b_a3b/dflash2_check.py`, exit 0). This matches the
   upstream losslessness claim (greedy == target) on this host.
-- Unit tests `qwen38_flash_next.dflash2_metadata` and
-  `qwen38_flash_next.dflash2_ops` pass; `tools/ci/check-format.py` passes
-  (656 files).
+- Unit tests `qwen38_flash_next.dflash2_metadata`,
+  `qwen38_flash_next.dflash2_policy` and `qwen38_flash_next.dflash2_ops`
+  pass; `tools/ci/check-format.py` passes (657 files).
 - CLI surface: `prompt`, `bench`, `serve` accept
   `--speculative dflash2 --dflash-model PATH` with `--draft-policy
   fixed|adaptive` (default adaptive), `--draft-tokens N` (default 7, block is
@@ -35,13 +35,17 @@ validation). Implementation review and the original benchmark table:
   107.1 vs 63.7 tok/s AR on a 64-token request). A 512-token greedy request
   then produced byte-identical reasoning/content on the DFlash2 and AR arms
   (serve-path greedy equivalence confirmed).
-- Throughput (greedy, single session, reps=1, 2026-12-23): DFlash2 81.8 tok/s
-  at d0 (+29% vs AR), 163.5 at d4096 (+181%), 174.1 at d16384 (+209%, 3.1x
-  AR); sampled (T=1.0/top-p 0.95/top-k 20) 97.8 at d4096 (+64% vs AR). MTP
-  re-run (corrected sidecar path): 90.3 @ d0, 150.9 @ d4096 — MTP still
-  leads at d0, DFlash2 at d4096. Under serve: DFlash2 +70% output tok/s vs
-  AR at sessions=1/concurrency=1 (89.4 vs 52.5) and +21% at
-  sessions=4/concurrency=4 (106.4 vs 87.8). Full tables below.
+- Throughput (single session, reps=1, 2026-12-23; final binary = joint-planning
+  port + refreshed policy table): DFlash2 83.2 tok/s greedy at d0 (+32% vs AR),
+  164.0 at d4096 (+182%); **sampled** (T=1.0/top-p 0.95/top-k 20) 85.5 at d0
+  and 161.7 at d4096 — the table refresh lifted sampled d4096 from 97.8 to
+  161.7 (+65%), nearly matching greedy (the stale priors had over-trimmed
+  sampled widths). MTP re-run (corrected sidecar path): 90.3 @ d0, 150.9 @
+  d4096 — MTP still leads greedy at d0, DFlash2 at d4096. Under serve:
+  DFlash2 +70% output tok/s vs AR at sessions=1/concurrency=1 (89.4 vs 52.5)
+  and +14–19% at sessions=4/concurrency=4 (104.3/100.4 vs 87.8, within the
+  arm's ~4% run variance) with ITL p95 down 19% (32 ms vs 40). Full tables
+  below.
 
 **Does not work / not done:**
 
@@ -56,11 +60,17 @@ validation). Implementation review and the original benchmark table:
 - Subset/constrained table proposal paths exist in `dflash2` but are dormant
   in the engine: `Target::prefix` is 0 and `rq.subset`/`rq.constrained` are
   never set.
-- Joint batch row planning (`ChooseDflash2BatchWidths`) is not ported; greedy
-  batched proposal width uses the per-session choice (comment at
-  `src/models/qwen38_flash_next/engine.cpp:1544`).
-- Policy priors in `dflash2_policy.hpp` come from the upstream Qwen4 table and
-  are not calibrated on this host.
+- ~~Joint batch row planning (`ChooseDflash2BatchWidths`)~~ resolved this
+  iteration: ported from upstream main (see Implementation changes); batched
+  cohorts plan their verification rows jointly, identical requests stay in
+  lockstep, and seeded sampled sessions keep their solo width. Performance
+  re-measurement: see the concurrency section.
+- Policy priors in `dflash2_policy.hpp` were the stale upstream copy until
+  this iteration refreshed them to upstream's 2026-12-22/23 re-measurement
+  (gfx1151, UD-Q4_K_XL target, RadixArk Q4_K_M drafter — this host class,
+  target and drafter); the post-refresh spot check validated them on this
+  fork (greedy neutral, sampled +15–65%). Remaining: host-specific
+  fine-tuning only if a future A/B shows weak widths.
 - No dedicated regression test exercises the executor wide/narrow
   feature-slot selection (validated by build + real-model runs only).
 
@@ -161,6 +171,28 @@ claim.
   single-session bench runs (greedy/sampled, d0/d4096/d16384, AR/MTP/DFlash2,
   policy and draft-depth tuning); run from the repo root, one engine at a
   time.
+- Ported: `ChooseDflash2BatchWidths` joint batch width planning from upstream
+  `gufo-org/gufo` main into `dflash2_policy.hpp` (+ `GroupDflash2Copies`,
+  `SameDflash2Drafts`) and wired into `Session::D2ProposeBatch`
+  (`engine.cpp`): the batched cycle now assigns rows one at a time to the
+  session whose next draft is most likely to survive, instead of every
+  session taking the width it takes alone. Fork adaptations: one shared
+  drafter pass kept (the subset path is dormant here — `Target::prefix = 0`),
+  seeded-sampled sessions keep their solo width (distribution-exactness
+  rule), identical greedy requests draft in lockstep (copy classes), no
+  grammar-constrained appends (absent in this fork). New
+  `tests/models/qwen38_flash_next/dflash2_policy_test.cpp` (upstream port
+  minus the grammar sections) covers costs, calibration, chain priors,
+  width rules, batch widths, copy classes and the sampled stopping rule.
+- Refreshed: `kDflash2Policy` cost/prior table replaced with upstream's
+  2026-12-22/23 re-measurement (gfx1151, UD-Q4_K_XL target, RadixArk Q4_K_M
+  drafter; 2,500 one-session + 5,400 multi-session served cycles, 20-prompt
+  prior fit). Key deltas vs the stale local table: 4-session batch slope
+  2.495 → 1.6 ms/row, new `step` term (2.5 ms at 8-row launch boundaries),
+  draft pass 1.80 → 1.6 ms, sampled top-bin prior 0.91 → 0.995. The stale
+  table overpriced batch marginal rows and under-priced sampled survival,
+  which made the joint planner over-trim drafts (−7% on the batched arm
+  until the refresh; see the concurrency table).
 
 ## Benchmark results
 
@@ -169,8 +201,12 @@ claim.
 `dflash2_check.py` against the real target + Q4_K_M drafter: **ALL 9 GREEDY
 PAIRS MATCHED** (chat-short, code, math, list, technical, translate,
 code-complete, long-ctx, reasoning-think-on); 3/3 sampled sanity runs
-coherent. Unit tests 2/2 pass. This is the gate that makes the throughput
-numbers below meaningful.
+coherent. Unit tests 3/3 pass (metadata, policy, ops). This is the gate that
+makes the throughput numbers below meaningful. After the joint-planning port
+the greedy-exactness claim was re-verified by the serve batch smoke (serial
+greedy == batched greedy text exactly; identical concurrent requests agree),
+and the full gate was re-run on the final committed binary (port + refreshed
+table included): 9/9 matched again, sampled runs coherent.
 
 ### Throughput, single session (greedy, reps=1, pp/tg tok/s)
 
@@ -205,6 +241,26 @@ gen; sampled = T 1.0 / top-p 0.95 / top-k 20 / seed 42; tg = decode tok/s):
 | B14 | DFlash2 adaptive, draft-tokens=3 @ d4096 | 132.8 | +128% |
 | B15 | DFlash2 adaptive, draft-tokens=5 @ d4096 | 150.0 | +158% |
 
+Post-port spot check (final binary: joint-planning port + refreshed policy
+table; seeded text identical to the battery rows, so the deltas are
+code-only; 2026-12-23):
+
+| Run | Config | tg tok/s | Battery | Δ |
+| --- | --- | ---: | ---: | ---: |
+| S1 | DFlash2 greedy @ d0 (= B02) | 83.2 | 81.8 | +1.7% |
+| S2 | DFlash2 greedy @ d4096 (= B04) | 164.0 | 163.5 | +0.3% |
+| S3 | DFlash2 sampled @ d0 (= B08) | 85.5 | 74.2 | **+15.2%** |
+| S4 | DFlash2 sampled @ d4096 (= B10) | 161.7 | 97.8 | **+65.3%** |
+
+The refreshed sampled priors are the single biggest lever on the
+serving-realistic (sampled) arms: the stale table under-priced sampled
+survival (top bin 0.91 vs 0.995), so the width rule over-trimmed sampled
+drafts. With it corrected, sampled d4096 nearly matches greedy (161.7 vs
+164.0; previously −40%), and the serve sweep's 4/1 arm gains +12–15%,
+matching S3. Greedy widths were already near-optimal, hence the neutral
+greedy deltas. The joint-planning port itself does not touch the
+single-session path (size-1 decode never enters `D2ProposeBatch`).
+
 Observations:
 
 - DFlash2 wins everywhere single-session: +19-29% at d0, +64-181% at d4096,
@@ -212,7 +268,8 @@ Observations:
   the previous iteration (177.2 @ d4096 then, 163.5 now — reps=1 variance).
 - Sampled decode gains are smaller than greedy (97.8 vs 163.5 @ d4096):
   sampling flattens the target distribution, so fewer draft tokens are
-  accepted — expected, and still a large win over AR sampled.
+  accepted — expected on the stale table, and largely superseded by the
+  refresh (S4 below closes the gap: 161.7 vs 164.0).
 - Draft depth is monotonically better at d4096: 3 → 132.8, 5 → 150.0,
   7 → 163.5. Keep the default 7 (block max).
 - Fixed vs adaptive policy is a wash at d4096 (160.0 vs 163.5, within
@@ -243,7 +300,7 @@ AR batching only materializes at sessions=4 + concurrency=4 (1.67x the
 single-session out/s); at sessions=1 extra concurrency just queues (TTFT
 4010 ms at C=4).
 
-DFlash2 arm (same sweep, fixed binary, 2026-12-23; artifacts
+DFlash2 arm, pre-port (same sweep, 2026-12-23; artifacts
 `sessions-sweep/20261223-090847`):
 
 | sess | C | out/s | dec/s | ITL p50/p95 (ms) | TTFT p50 (ms) | req p50/p95 (ms) | plan |
@@ -253,17 +310,37 @@ DFlash2 arm (same sweep, fixed binary, 2026-12-23; artifacts
 | 4 | 1 | 75.3 | 96.9 | 10.6/10.6 | 335 | 1699/1710 | serial-fallback |
 | 4 | 4 | 106.4 | 39.8 | 27.3/32.7 | 1000 | 4609/4870 | batched-w4 |
 
-DFlash2 vs AR per configuration: out/s **+70%** (1/1), **+55%** (1/4),
-**+42%** (4/1), **+21%** (4/4); ITL p50 8.5 vs 16.3 ms at 1/1; TTFT at 1/4
+After the joint-planning port and the policy-table refresh (4-session arm,
+two independent sweep runs; artifacts `sessions-sweep/20261223-094106` and
+`-094612`; the two samples per cell are separated by " / "):
+
+| sess | C | out/s | dec/s | ITL p50/p95 (ms) | TTFT p50 (ms) | plan |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4 | 1 | 84.2 / 86.5 | 111.5 / 115.2 | 9.2/9.3, 9.0/9.0 | 328 / 325 | serial-fallback |
+| 4 | 4 | 104.3 / 100.4 | 38.7 / 37.9 | 28.0/32.1, 30.2/32.5 | 1025 / 1020 | batched-w4 |
+
+An intermediate build (joint planning ported, stale cost table) measured
+99.3/99.4 at 4/4: the stale table overpriced batch marginal rows (slope
+2.495 vs 1.6 ms/row at 4 sessions) and under-priced sampled survival (top
+bin 0.91 vs 0.995), so the joint planner over-trimmed drafts (−7%). The
+table refresh recovered the regression: 4/4 now sits within run-to-run
+variance of the pre-port 106.4 (this arm's own spread across samples is
+~4%), with ITL p95 down 39.8 → ~32 ms (−19%). The 4/1 arm never enters the
+batched path (size-1 cohorts delegate to single-session decode), so its
+75.3 → 84–87 movement is text-difficulty variance (the sweep runs
+unseeded), not the port.
+
+DFlash2 vs AR per configuration (pre-port table): out/s **+70%** (1/1),
+**+55%** (1/4), **+42%** (4/1), **+21%** (4/4); post-port, 4/4 measures
++14–19% (104.3/100.4 vs 87.8). ITL p50 8.5 vs 16.3 ms at 1/1; TTFT at 1/4
 drops 4010 → 2721 ms (the queue drains faster). The serving gain at 1/1 is
 larger than the 64-token greedy bench gain (+29% at d0) because end-to-end
 out/s over 128-token think-on generations compounds the per-token advantage
 and amortizes the fixed prefill. The concurrent gain is smaller because AR's
-batched plan (w2–w4) already amortizes the target, and DFlash2's batched
-plan here is w4-only with joint batch row planning (`ChooseDflash2BatchWidths`,
-outstanding item 4) not ported. Note sess4/C1 (75.3) is below sess1/C1
-(89.4): four speculative sessions carry draft state even when idle — a
-serving-side analogue of the joint-planning gap; worth profiling.
+batched plan (w2–w4) already amortizes the target. Note sess4/C1 (75.3
+pre-port; 84–87 post-port) sits below sess1/C1 (89.4): four speculative
+sessions carry draft state even when idle — an allocation-level overhead
+(not width planning), worth profiling.
 
 History: both morning attempts failed with `Flash-Next MTP requires a model
 loaded with its draft sidecar` — root cause was NOT memory: serve's
@@ -289,20 +366,38 @@ fingerprint + `qfn-dflash2-v1` compatibility identity).
    rounding rules (`kInjectRows`, Q4_K >16 rows, Q2_K >8). *Test:*
    `dflash2_check.py` with the Q8_0 file must stay 9/9; compare tg tok/s and
    acceptance vs Q4_K_M. *Measure:* tg tok/s delta, AL delta.
-3. **Calibrate `dflash2_policy.hpp` priors on this host.** *Why:* adaptive
-   policy quality depends on priors from the upstream table; this host's
-   acceptance behavior may differ (Q4_K_M drafter, different KV path).
-   *How:* instrument acceptance per position from bench/serving logs, fit
-   the policy's expected-acceptance model, update the table. *Test:*
-   `dflash2_check.py` (correctness must not change) + battery B04/B13/B14
-   comparison. *Measure:* tg tok/s at d0/d4096, adaptive-vs-fixed delta.
-4. **Port `ChooseDflash2BatchWidths` joint row planning** (upstream gufo
-   #1660; comment at `engine.cpp:1544`). *Why:* batched multi-session
-   proposals currently use per-session widths; joint planning can shrink the
-   verification batch width and cut verify overhead under concurrency.
-   *Files:* `engine.cpp`, `dflash2.hpp`, executor. *Test:* concurrency
-   sweep + `dflash2_check.py`. *Measure:* concurrent throughput (tok/s at
-   concurrency 4), TTFT under load.
+3. ~~Calibrate `dflash2_policy.hpp` priors on this host~~ **DONE (2026-12-23,
+   table refresh):** the stale local copy was replaced with upstream's
+   2026-12-22/23 re-measurement (gfx1151, UD-Q4_K_XL target, RadixArk Q4_K_M
+   drafter — same host class, target and drafter; 2,500 one-session + 5,400
+   multi-session served cycles; 20-prompt prior fit). Validated on this fork
+   by the S1–S4 spot check: greedy neutral (+0.3–1.7%), sampled +15.2% /
+   +65.3% at d0/d4096 — the stale sampled priors had been over-trimming
+   widths. Remaining (optional): host-specific fine-tuning from serving logs
+   if a future A/B shows weak widths.
+4. ~~Port `ChooseDflash2BatchWidths` joint row planning~~ **DONE (2026-12-23,
+   this iteration):** ported from upstream gufo-org/gufo main
+   (`src/families/qwen/qwen4exp_engine/`): `ChooseDflash2BatchWidths` (with
+   the #2170/#2229 identical-request `copies` lockstep),
+   `GroupDflash2Copies`, `SameDflash2Drafts`, the cost table's `step` field
+   and `Verify`'s `stepped` parameter in `dflash2_policy.hpp`;
+   `Session::D2ProposeBatch` now splits seeded-sampled sessions (solo width,
+   fixed rows) from the jointly planned rest, groups identical greedy
+   requests into copy classes, and plans rows one at a time by survival.
+   Fork adaptations: no LoRA (copies predicate drops `LoraIdentity`), no
+   grammar path (`ConstrainDflash2Drafts` absent; subset requests dormant,
+   `Target::prefix` = 0, so one whole-head drafter pass serves all), no
+   `D2Calibration()` accessor (direct members). New test
+   `tests/models/qwen38_flash_next/dflash2_policy_test.cpp` (upstream's,
+   minus the `FitDflash2Block` sections) passes; `ctest -R dflash2` 3/3.
+   Correctness under batching verified by the serve batch smoke: identical
+   concurrent greedy requests agree (lockstep) and serial == batched greedy
+   text exactly. Performance re-measurement done (sweep re-runs + S1–S4
+   spot check): the first batched-sampled arm regressed −7% on the stale
+   table (over-trimmed drafts); the table refresh recovered it (4/4:
+   104.3/100.4 vs pre-port 106.4, within the arm's ~4% variance; ITL p95
+   −19%) and the single-session sampled arms gained +15%/+65%. Decision:
+   keep.
 5. **Activate or delete the dormant subset/constrained table paths**
    (`Target::prefix`, `rq.subset`/`rq.constrained`). *Why:* dead code paths
    are a maintenance liability; if constrained decoding is a product need,
@@ -330,7 +425,8 @@ fingerprint + `qfn-dflash2-v1` compatibility identity).
   `tests/models/qwen/hip/ssm_ops_test.cpp` — 13 errors, stale vs
   `QwenRecurrentStateIo`). Workaround: targeted builds
   (`--target gufo qwen38_flash_next_dflash2_metadata_test
-  qwen38_flash_next_dflash2_ops_test`). Do not attribute these to DFlash2.
+  qwen38_flash_next_dflash2_policy_test qwen38_flash_next_dflash2_ops_test`).
+  Do not attribute these to DFlash2.
 - `bench` refuses concurrency > 1 for this model family by design; concurrency
   must go through `serve` + `tools/serving/gufo-serving-bench.py` or
   `sessions-sweep.py`.
@@ -362,8 +458,9 @@ fingerprint + `qfn-dflash2-v1` compatibility identity).
    --repetitions 2 --warmup 1 --max-tokens 128 --gufo build/gpu-test/gufo.exe`,
    once with `--no-mtp` (AR arm) and once with
    `--dflash-model %USERPROFILE%\models\qwen4-35b-a3b-dflash2\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`.
-2. Then work the outstanding list top-down (items 2–4 are the performance
-   ones).
+2. Then work the outstanding list: item 2 (Q8_0 drafter loader) is the main
+   remaining performance/compatibility item; items 5–7 are cleanup and deeper
+   verification. Items 1, 3 and 4 are done this iteration.
 3. Re-run `dflash2_check.py` after **any** kernel or executor change — it is
    the correctness gate and takes ~7 minutes.
 4. Keep one engine process at a time; check `tasklist /fi "imagename eq

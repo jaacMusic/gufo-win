@@ -112,13 +112,19 @@ acceptance on repeated prompts, so treat these as directional, not gate-grade.
 - Distinct-session subset/constrained table proposal paths exist in `dflash2`
   but are dormant in the engine: `Target::prefix` is 0 and `rq.subset` /
   `rq.constrained` are not set.
-- Greedy batched proposal width uses the per-session choice; the joint row
-  planner (`ChooseDflash2BatchWidths`) is not ported.
-- The policy priors in `dflash2_policy.hpp` come from the upstream Qwen4 table
-  and are not calibrated on this host.
+- Joint batch row planning (`ChooseDflash2BatchWidths`) was ported from
+  upstream main on 2026-12-23 (with the identical-request copies lockstep):
+  batched greedy cohorts now plan their verification rows jointly instead of
+  taking per-session widths. Details and measurements:
+  `DFLASH2_QWEN4_35B_A3B_PROGRESS.md`.
+- The policy table in `dflash2_policy.hpp` was refreshed on 2026-12-23 to
+  upstream's re-measurement (gfx1151, UD-Q4_K_XL target, RadixArk Q4_K_M
+  drafter); the stale sampled priors had been over-trimming sampled widths
+  (fix worth +15%/+65% tg tok/s on the sampled d0/d4096 spot check). Details:
+  `DFLASH2_QWEN4_35B_A3B_PROGRESS.md`.
 - No dedicated regression test currently exercises the executor wide/narrow
   feature-slot selection; validation was by build plus real-model smoke runs.
-- Sampled, concurrent/multi-session, and long-context DFlash2 benchmarks were
-  not run at the time of writing; the 2026-12-23 continuation iteration is
-  collecting them (battery B01–B15 + sessions sweep) — results land in
+- The 2026-12-23 continuation iteration completed the sampled, concurrent and
+  long-context measurements (battery B01–B15 + MTP re-run + sessions sweeps,
+  both arms) — results live in
   [DFLASH2_QWEN4_35B_A3B_PROGRESS.md](DFLASH2_QWEN4_35B_A3B_PROGRESS.md).

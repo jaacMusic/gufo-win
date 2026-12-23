@@ -2,6 +2,38 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## DFlash2 joint batch width planning
+
+2026-12-23. Ported upstream's joint verification-row planning for batched
+DFlash2 cohorts (`ChooseDflash2BatchWidths`, `GroupDflash2Copies`,
+`SameDflash2Drafts`, the cost table's `step` field and `Verify`'s `stepped`
+parameter) and rewired `Session::D2ProposeBatch`: seeded sampled sessions
+keep their solo width (replay guarantee) and count as fixed rows; the rest
+are planned jointly, rows going one at a time to the session whose next
+draft is most likely to survive; identical greedy requests are grouped into
+copy classes and stay in lockstep (upstream #2170/#2229). Fork adaptations:
+no LoRA in the copies predicate, no grammar path (dormant here; subset
+requests never taken since `Target::prefix` is 0), direct calibration
+members. New `tests/models/qwen38_flash_next/dflash2_policy_test.cpp`
+(upstream's minus the `FitDflash2Block` sections) passes; `ctest -R
+dflash2` 3/3; serve batch smoke confirms identical concurrent greedy
+requests agree and serial == batched greedy text exactly (joint widths
+change speed, never greedy tokens).
+
+**Verdict: ACCEPTED.** The first batched-sampled sweep arm regressed −7%
+(99.3/99.4 vs pre-port 106.4 out/s at 4/4): the stale cost table over-priced
+batch marginal rows (4-session slope 2.495 vs measured 1.6 ms/row) and
+under-priced sampled survival (top-bin prior 0.91 vs 0.995), so the joint
+planner over-trimmed drafts. Refreshed `kDflash2Policy` to upstream's
+2026-12-22/23 re-measurement (gfx1151, UD-Q4_K_XL target, RadixArk Q4_K_M
+drafter; 2,500 one-session + 5,400 multi-session served cycles, 20-prompt
+prior fit). After the refresh: batched 4/4 recovers to 104.3/100.4 — within
+the arm's ~4% run variance of the pre-port 106.4 — with ITL p95 down 19%
+(≈32 vs 40 ms); single-session spot check (seeded text, code-only deltas):
+greedy +0.3–1.7%, sampled +15.2% (d0) and +65.3% (d4096: 97.8 → 161.7 tok/s,
+nearly matching greedy). The sampled-prior fix is the biggest
+serving-realistic lever of the iteration. Decision: keep port + table.
+
 ## Serve wiring for DFlash2
 
 2026-12-23. `gufo serve --speculative dflash2` was rejected by the
