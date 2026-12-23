@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -28,7 +29,8 @@ void Require(bool ok, const std::string& message) {
     throw std::runtime_error(message);
 }
 void Hip(hipError_t status) {
-  Require(status == hipSuccess, hipGetErrorString(status));
+  const char* text = hipGetErrorString(status);
+  Require(status == hipSuccess, text != nullptr ? text : "unknown hip error");
 }
 struct Arena {
   std::vector<void*> allocations;
@@ -559,4 +561,455 @@ void AuditMtpCosts(q::rocm::Executor& exec,
       }
     }
   }
+}
+
+// Executor-level row-invariance audit (Increment 0, part b): the full logit
+// rows of solo Forward(kVerify) and of ForwardBatch waves, compared bitwise
+// against the R=1 serial baseline at R = 1..16, plus Rollback(keep) state
+// equality for keep in {1, R} (a probe row after rollback must match the
+// probe after the kept serial prefix). Manual tool: not ctest-registered.
+//
+// Solo R = 9..16 cannot run as kVerify on the current engine: max_speculative
+// caps a chain at 8 rows, and a wider single pass would write
+// RollbackRows::rows[7..14] out of bounds (kernels.hpp:21-23; the audit's
+// §3.1 blocker that Increment 1's wide segments remove). The audit reports
+// those widths BLOCKED and runs a kDecode diagnostic instead: kDecode takes
+// no snapshots (executor.cpp:2972-2973), so it is memory-safe, and it shows
+// how far the solo tiled route's reassociation carries into the logits.
+// The diagnostic never fails the audit - the tiled route is bypassed by
+// design, not fixed.
+struct RowDiff {
+  std::size_t rows = 0;
+  std::size_t floats = 0;
+  double max_abs = 0.0;
+  std::uint64_t max_ulp = 0;
+};
+
+std::uint64_t LogitUlps(float a, float b) {
+  const auto key = [](float f) -> std::uint64_t {
+    const std::uint32_t x = std::bit_cast<std::uint32_t>(f);
+    const std::uint64_t mag = x & 0x7FFFFFFFU;
+    return (x & 0x80000000U) ? (std::uint64_t{1} << 31) - mag
+                             : (std::uint64_t{1} << 31) + mag;
+  };
+  const std::uint64_t ka = key(a), kb = key(b);
+  return ka > kb ? ka - kb : kb - ka;
+}
+
+RowDiff CompareLogitRows(const float* ref, const float* cand, std::size_t rows,
+                         std::size_t vocab) {
+  RowDiff diff;
+  for (std::size_t r = 0; r < rows; ++r) {
+    const float* a = ref + r * vocab;
+    const float* b = cand + r * vocab;
+    if (std::memcmp(a, b, vocab * sizeof(float)) != 0) {
+      ++diff.rows;
+      for (std::size_t i = 0; i < vocab; ++i) {
+        if (a[i] == b[i])
+          continue;
+        ++diff.floats;
+        diff.max_abs = std::max(diff.max_abs, std::fabs(double(a[i]) - b[i]));
+        diff.max_ulp = std::isfinite(a[i]) && std::isfinite(b[i])
+                           ? std::max(diff.max_ulp, LogitUlps(a[i], b[i]))
+                           : ~std::uint64_t{0};
+      }
+    }
+  }
+  return diff;
+}
+
+void ReportRows(const char* label, const RowDiff& diff, std::size_t rows,
+                bool& failures) {
+  if (diff.rows == 0) {
+    std::printf("VERIFY_ROWS %s: exact (%zu/%zu rows)\n", label, rows, rows);
+  } else {
+    failures = true;
+    std::printf(
+        "VERIFY_ROWS %s: DIFFERS %zu/%zu rows (%zu floats, max_abs %.7g, "
+        "max_ulp %llu)\n",
+        label, diff.rows, rows, diff.floats, diff.max_abs,
+        static_cast<unsigned long long>(diff.max_ulp));
+  }
+  std::fflush(stdout);
+}
+
+void AuditVerifyRows(q::rocm::Executor& exec,
+                     const gufo::tokenization::QwenTokenizer& tokenizer) {
+  const auto& c = exec.config();
+  const std::size_t vocab = c.vocab_size;
+  std::string error;
+  const auto pattern = tokenizer.Encode(
+      "Virtual memory maps pages to storage. Red, green, blue. ");
+  Require(!pattern.empty(), "empty rows-audit prompt pattern");
+  std::printf(
+      "VERIFY_ROWS config: vocab=%llu layers=%llu ssm_head_dim=%u "
+      "ssm_conv_kernel=%u ple_layer=%d\n",
+      static_cast<unsigned long long>(c.vocab_size),
+      static_cast<unsigned long long>(c.num_layers),
+      static_cast<unsigned>(c.ssm_head_dim),
+      static_cast<unsigned>(c.ssm_conv_kernel), static_cast<int>(c.ple_layer));
+  std::fflush(stdout);
+  // A chain's tokens: deterministic, distinct per item and width.
+  const auto chain_tokens = [&](std::uint32_t item, std::uint32_t count) {
+    std::vector<std::int32_t> chain(count);
+    for (std::uint32_t r = 0; r < count; ++r)
+      chain[r] = pattern[(101U * item + 37U * r + 11U) % pattern.size()];
+    return chain;
+  };
+
+  // The common state every trial restores: a short prefill, snapshotted.
+  constexpr std::uint32_t kPrefix = 64;
+  constexpr std::uint32_t kContext = 256;
+  auto base = exec.CreateSession(gufo::core::SessionMode::kSpeculative,
+                                 kContext, &error);
+  Require(base != nullptr, error);
+  {
+    std::vector<std::int32_t> prefix(kPrefix);
+    for (std::size_t i = 0; i < prefix.size(); ++i)
+      prefix[i] = pattern[i % pattern.size()];
+    for (std::size_t offset = 0; offset < prefix.size();) {
+      const auto n =
+          std::min<std::size_t>(exec.max_batch(), prefix.size() - offset);
+      Require(
+          exec.Forward(*base, std::span(prefix).subspan(offset, n), 0, nullptr,
+                       q::rocm::Executor::ForwardMode::kPrefill, &error),
+          error);
+      offset += n;
+    }
+  }
+  std::vector<std::uint8_t> common(exec.SnapshotBytes(*base, 0));
+  Require(exec.SaveSnapshot(*base, 0, common, &error), error);
+  base.reset();
+
+  // Serial 1-row decode passes collecting each row's full logits.
+  const auto serial_rows = [&](q::rocm::Session& session,
+                               std::span<const std::int32_t> chain,
+                               float* logits) {
+    for (const auto token : chain) {
+      Require(exec.Forward(session, std::span(&token, 1), 1, logits,
+                           q::rocm::Executor::ForwardMode::kDecode, &error),
+              error);
+      logits += vocab;
+    }
+  };
+  const auto restore = [&](q::rocm::Session& session) {
+    q::rocm::Executor::SnapshotInfo info;
+    Require(exec.RestoreSnapshot(session, common, &info, &error), error);
+  };
+
+  bool failures = false;
+  // At most 16 wave rows plus probes; 32 rows of headroom.
+  std::vector<float> baseline(32 * vocab), candidate(32 * vocab);
+
+  // Every session this audit creates runs one trial only: session reuse
+  // across rollback sequences faults on the current engine (engine finding
+  // in the results file). Every trial restores the same common snapshot, so
+  // the isolation changes no comparison.
+  const auto fresh = [&] {
+    auto session = exec.CreateSession(gufo::core::SessionMode::kSpeculative,
+                                      kContext, &error);
+    Require(session != nullptr, error);
+    return session;
+  };
+
+  // Solo sweep: kVerify within max_speculative, BLOCKED beyond it, kDecode
+  // diagnostic past the cap.
+  const auto max_spec = exec.max_speculative();
+  Require(max_spec >= 1, "rows audit needs a speculative width");
+  for (std::uint32_t rows = 1; rows <= 16; ++rows) {
+    std::fprintf(stderr, "PROBE solo R=%u\n", rows);
+    const auto chain = chain_tokens(0, rows);
+    auto session = fresh();
+    restore(*session);
+    serial_rows(*session, chain, baseline.data());
+    const std::uint32_t n_logits = std::min(rows, max_spec);
+    if (rows <= max_spec) {
+      restore(*session);
+      Require(exec.Forward(*session, chain, rows, candidate.data(),
+                           q::rocm::Executor::ForwardMode::kVerify, &error),
+              error);
+      char label[64];
+      std::snprintf(label, sizeof(label), "solo R=%u", rows);
+      ReportRows(
+          label,
+          CompareLogitRows(baseline.data(), candidate.data(), rows, vocab),
+          rows, failures);
+    } else {
+      // Beyond the cap the pass is rejected before any launch; the wide
+      // segmented path that would run these rows is Increment 1's wiring.
+      const bool accepted =
+          exec.Forward(*session, chain, n_logits, candidate.data(),
+                       q::rocm::Executor::ForwardMode::kVerify, &error);
+      Require(!accepted, "verify past max_speculative unexpectedly accepted");
+      std::printf(
+          "VERIFY_ROWS solo R=%u: BLOCKED (max_speculative=%u; a wider "
+          "single pass overflows RollbackRows::rows[7]; kVerify rejects it: "
+          "%s)\n",
+          rows, max_spec, error.c_str());
+      std::fflush(stdout);
+      // The kDecode diagnostic: the solo tiled route, report-only. A
+      // rejection is not an audit failure (the wide decode path is
+      // Increment 1's wiring), so it reports and moves on.
+      restore(*session);
+      char label[80];
+      std::snprintf(label, sizeof(label), "solo-tiled R=%u (kDecode)", rows);
+      if (!exec.Forward(*session, chain, rows, candidate.data(),
+                        q::rocm::Executor::ForwardMode::kDecode, &error)) {
+        std::printf("VERIFY_ROWS %s: REJECTED (%s)\n", label, error.c_str());
+        std::fflush(stdout);
+      } else {
+        const RowDiff diff =
+            CompareLogitRows(baseline.data(), candidate.data(), rows, vocab);
+        std::printf(
+            "VERIFY_ROWS %s: %s (%zu/%zu rows, max_abs %.7g, max_ulp %llu)%s\n",
+            label, diff.rows == 0 ? "exact" : "DIFFERS", diff.rows,
+            static_cast<std::size_t>(rows), diff.max_abs,
+            static_cast<unsigned long long>(diff.max_ulp),
+            diff.rows == 0 ? ""
+                           : " [report-only: the tiled route reassociates "
+                             "by design]");
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  // Batch sweep, each case against its serial 1-row runs: greedy <=8-row
+  // items for total rows 1..16 (the shape Increment 3's raised wave cap
+  // would use), plus packed two-item waves at total rows 2..8 (the shape
+  // production runs for concurrent sessions; engine.cpp chunks waves to
+  // kDecodeRows total rows).
+  std::vector<std::pair<std::uint32_t, bool>> batch_cases;
+  for (std::uint32_t t = 1; t <= 16; ++t)
+    batch_cases.push_back({t, false});
+  for (std::uint32_t t = 2; t <= 8; ++t)
+    batch_cases.push_back({t, true});
+  for (const auto& [total, packed] : batch_cases) {
+    std::fprintf(stderr, "PROBE batch%s T=%u\n", packed ? " packed" : "",
+                 total);
+    std::vector<std::vector<std::int32_t>> chains;
+    if (packed) {
+      const std::uint32_t first = (total + 1) / 2;
+      chains.push_back(chain_tokens(1U, first));
+      chains.push_back(chain_tokens(2U, total - first));
+    } else {
+      for (std::uint32_t left = total; left > 0; left -= std::min(8U, left))
+        chains.push_back(
+            chain_tokens(static_cast<std::uint32_t>(chains.size()) + 1U,
+                         std::min(8U, left)));
+    }
+    const auto count = chains.size();
+    std::vector<std::size_t> offsets(count);
+    {
+      std::size_t row = 0;
+      for (std::size_t i = 0; i < count; ++i) {
+        offsets[i] = row;
+        row += chains[i].size();
+      }
+    }
+    const auto wave = [&](const std::vector<std::unique_ptr<q::rocm::Session>>&
+                              wave_sessions) {
+      std::vector<q::rocm::Executor::BatchItem> items;
+      for (std::size_t i = 0; i < count; ++i)
+        items.push_back({wave_sessions[i].get(), chains[i], true});
+      Require(exec.ForwardBatch(items, &error), error);
+    };
+    const auto new_sessions = [&] {
+      std::vector<std::unique_ptr<q::rocm::Session>> sessions;
+      for (std::size_t i = 0; i < count; ++i)
+        sessions.push_back(fresh());
+      return sessions;
+    };
+    // Baseline: each item's chain as serial 1-row passes.
+    {
+      auto sessions = new_sessions();
+      for (std::size_t i = 0; i < count; ++i) {
+        restore(*sessions[i]);
+        serial_rows(*sessions[i], chains[i],
+                    baseline.data() + offsets[i] * vocab);
+      }
+    }
+    // Candidate: one wave on fresh sessions, then each item's logits out of
+    // the batch buffer.
+    {
+      auto sessions = new_sessions();
+      for (std::size_t i = 0; i < count; ++i)
+        restore(*sessions[i]);
+      wave(sessions);
+      for (std::size_t i = 0; i < count; ++i) {
+        Require(exec.SelectBatchLogits(
+                    static_cast<std::uint32_t>(offsets[i]),
+                    static_cast<std::uint32_t>(chains[i].size()),
+                    candidate.data() + offsets[i] * vocab, &error),
+                error);
+      }
+    }
+    char label[80];
+    std::snprintf(label, sizeof(label), "batch%s T=%u items=%zu",
+                  packed ? " packed" : "", total, count);
+    ReportRows(
+        label,
+        CompareLogitRows(baseline.data(), candidate.data(), total, vocab),
+        total, failures);
+  }
+  // Rollback-equality trials run last and non-fatally. Rollback(keep == n)
+  // with a null logits pointer takes its early-return path (no state
+  // restore), and the first pass after it faults on the current engine
+  // (0xC0000005 in Forward; bisect runs 3-6 and the Qwen4 run). Trials use
+  // the production Rollback form (frontier logits), report FAILED with the
+  // error, and never abort the audit.
+  std::vector<float> frontier(vocab);
+  for (const std::uint32_t rows : {2U, 8U, 16U}) {
+    const auto chain = chain_tokens(0, rows);
+    for (const std::uint32_t keep : {1U, rows}) {
+      char label[80];
+      std::snprintf(label, sizeof(label), "solo rollback R=%u keep=%u", rows,
+                    keep);
+      std::fprintf(stderr, "PROBE %s\n", label);
+      if (rows > max_spec) {
+        // The verify side of this equality needs a kVerify pass, which the
+        // cap rejects before any mutation — same blocker as the solo sweep.
+        std::printf(
+            "VERIFY_ROWS %s: BLOCKED (kVerify n=%u > max_speculative=%u)\n",
+            label, rows, max_spec);
+        std::fflush(stdout);
+        continue;
+      }
+      const std::int32_t probe = pattern[13U * keep % pattern.size()];
+      auto attempt = [&]() -> bool {
+        // Control first, on its own session. Its serial passes write scratch
+        // logits (rows 16+): a null-logits decode pass faults on capture
+        // under this audit's session history (finding 2), and production
+        // never runs one.
+        auto control = fresh();
+        restore(*control);
+        std::fprintf(stderr, "  serial control\n");
+        serial_rows(*control, std::span(chain).subspan(0, keep),
+                    baseline.data() + 16 * vocab);
+        if (!exec.Forward(*control, std::span(&probe, 1), 1, baseline.data(),
+                          q::rocm::Executor::ForwardMode::kDecode, &error))
+          return false;
+        auto trial = fresh();
+        restore(*trial);
+        if (!exec.Forward(*trial, chain, rows, nullptr,
+                          q::rocm::Executor::ForwardMode::kVerify, &error))
+          return false;
+        std::fprintf(stderr, "  rollback\n");
+        if (!exec.Rollback(*trial, keep, &error, frontier.data()))
+          return false;
+        std::fprintf(stderr, "  candidate probe\n");
+        return exec.Forward(*trial, std::span(&probe, 1), 1, candidate.data(),
+                            q::rocm::Executor::ForwardMode::kDecode, &error);
+      };
+      bool ok = true;
+      std::string thrown;
+      try {
+        ok = attempt();
+      } catch (const std::exception& e) {
+        thrown = e.what();
+        ok = false;
+      }
+      if (!ok) {
+        failures = true;
+        std::printf("VERIFY_ROWS %s: FAILED (%s)\n", label,
+                    thrown.empty() ? error.c_str() : thrown.c_str());
+        std::fflush(stdout);
+        continue;
+      }
+      ReportRows(label,
+                 CompareLogitRows(baseline.data(), candidate.data(), 1, vocab),
+                 1, failures);
+    }
+  }
+  // Total rows <= 8 only: the production envelope. Greedy T > 8 waves
+  // inherit the documented >8-row drift the primary table measures.
+  for (const std::uint32_t total : {2U, 8U}) {
+    std::vector<std::vector<std::int32_t>> chains;
+    for (std::uint32_t left = total; left > 0; left -= std::min(8U, left))
+      chains.push_back(chain_tokens(
+          static_cast<std::uint32_t>(chains.size()) + 1U, std::min(8U, left)));
+    const auto count = chains.size();
+    for (const bool keep_all : {false, true}) {
+      char label[80];
+      std::snprintf(label, sizeof(label), "batch rollback T=%u keep=%s", total,
+                    keep_all ? "item rows" : "1");
+      std::fprintf(stderr, "PROBE %s\n", label);
+      const std::int32_t probe =
+          pattern[(keep_all ? 29U : 17U) % pattern.size()];
+      auto attempt = [&]() -> bool {
+        // Controls first, on their own sessions; their serial passes write
+        // scratch logits (rows 16+): a null-logits decode pass faults on
+        // capture under this audit's session history (finding 2), and
+        // production never runs one.
+        std::vector<std::unique_ptr<q::rocm::Session>> controls;
+        std::vector<std::unique_ptr<q::rocm::Session>> sessions;
+        for (std::size_t i = 0; i < count; ++i) {
+          controls.push_back(fresh());
+          restore(*controls[i]);
+          const std::uint32_t control_keep =
+              keep_all ? static_cast<std::uint32_t>(chains[i].size()) : 1U;
+          std::fprintf(stderr, "  serial control item=%zu\n", i);
+          serial_rows(*controls[i],
+                      std::span(chains[i]).subspan(0, control_keep),
+                      baseline.data() + (16 + 8 * i) * vocab);
+          if (!exec.Forward(*controls[i], std::span(&probe, 1), 1,
+                            baseline.data() + i * vocab,
+                            q::rocm::Executor::ForwardMode::kDecode, &error))
+            return false;
+          sessions.push_back(fresh());
+          restore(*sessions[i]);
+        }
+        std::vector<q::rocm::Executor::BatchItem> items;
+        for (std::size_t i = 0; i < count; ++i)
+          items.push_back({sessions[i].get(), chains[i], true});
+        if (!exec.ForwardBatch(items, &error))
+          return false;
+        std::fprintf(stderr, "  rollback+probe\n");
+        for (std::size_t i = 0; i < count; ++i) {
+          const std::uint32_t keep =
+              keep_all ? static_cast<std::uint32_t>(chains[i].size()) : 1U;
+          if (!exec.Rollback(*sessions[i], keep, &error, frontier.data()))
+            return false;
+          if (!exec.Forward(*sessions[i], std::span(&probe, 1), 1,
+                            candidate.data() + i * vocab,
+                            q::rocm::Executor::ForwardMode::kDecode, &error))
+            return false;
+        }
+        return true;
+      };
+      bool ok = true;
+      std::string thrown;
+      try {
+        ok = attempt();
+      } catch (const std::exception& e) {
+        thrown = e.what();
+        ok = false;
+      }
+      if (!ok) {
+        failures = true;
+        std::printf("VERIFY_ROWS %s: FAILED (%s)\n", label,
+                    thrown.empty() ? error.c_str() : thrown.c_str());
+        std::fflush(stdout);
+        continue;
+      }
+      bool wave_failures = false;
+      for (std::size_t i = 0; i < count; ++i) {
+        wave_failures |=
+            CompareLogitRows(baseline.data() + i * vocab,
+                             candidate.data() + i * vocab, 1, vocab)
+                .rows != 0;
+      }
+      if (wave_failures) {
+        failures = true;
+        std::printf("VERIFY_ROWS %s: DIFFERS\n", label);
+      } else {
+        std::printf("VERIFY_ROWS %s: exact (%zu probes)\n", label, count);
+      }
+      std::fflush(stdout);
+    }
+  }
+  if (failures)
+    std::printf("VERIFY_ROWS: FAIL (a width-dependent comparison differs)\n");
+  else
+    std::printf("VERIFY_ROWS: PASS (every runnable comparison exact)\n");
+  std::fflush(stdout);
 }

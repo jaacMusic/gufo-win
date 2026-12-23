@@ -7,6 +7,7 @@
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
+// Verify row-invariance audit: --mtp-model MTP.gguf --rows-audit
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -36,6 +37,8 @@ void AuditMtpCosts(q::rocm::Executor& executor,
                    const gufo::tokenization::QwenTokenizer& tokenizer,
                    std::span<const std::uint32_t> depths,
                    std::uint32_t concurrency);
+void AuditVerifyRows(q::rocm::Executor& executor,
+                     const gufo::tokenization::QwenTokenizer& tokenizer);
 
 namespace {
 
@@ -84,6 +87,7 @@ int main(int argc, char** argv) {
   bool mtp_audit = false;
   bool reference = false;
   bool cost_audit = false;
+  bool rows_audit = false;
   std::uint32_t cost_concurrency = 0;
   std::optional<std::uint32_t> cost_depth;
   std::uint32_t batch = 512;
@@ -99,6 +103,8 @@ int main(int argc, char** argv) {
       mtp_path = next();
     } else if (arg == "--mtp-audit") {
       mtp_audit = true;
+    } else if (arg == "--rows-audit") {
+      rows_audit = true;
     } else if (arg == "--cost-audit") {
       cost_audit = true;
       const auto value = next();
@@ -156,12 +162,17 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "--model is required\n");
     return 2;
   }
-  if ((mtp_audit || cost_audit) && mtp_path.empty()) {
+  if ((mtp_audit || cost_audit || rows_audit) && mtp_path.empty()) {
     std::fprintf(stderr, "MTP audits require --mtp-model\n");
     return 2;
   }
-  if (cost_audit && (mtp_audit || reference || !dump_path.empty())) {
+  if (cost_audit &&
+      (mtp_audit || rows_audit || reference || !dump_path.empty())) {
     std::fprintf(stderr, "--cost-audit cannot be combined with other probes\n");
+    return 2;
+  }
+  if (rows_audit && (mtp_audit || reference || !dump_path.empty())) {
+    std::fprintf(stderr, "--rows-audit cannot be combined with other probes\n");
     return 2;
   }
   if (cost_depth && !cost_audit) {
@@ -233,7 +244,7 @@ int main(int argc, char** argv) {
   q::rocm::Executor::Options options;
   options.max_batch = batch;
   options.max_logit_rows = std::min<std::uint32_t>(batch, 64);
-  if (mtp_audit || cost_audit)
+  if (mtp_audit || cost_audit || rows_audit)
     options.max_speculative = 8;
 
   if (cost_audit) {
@@ -256,6 +267,15 @@ int main(int argc, char** argv) {
       return 0;
     } catch (const std::exception& e) {
       std::fprintf(stderr, "cost audit failed: %s\n", e.what());
+      return 1;
+    }
+  }
+  if (rows_audit) {
+    try {
+      AuditVerifyRows(*executor, *tokenizer);
+      return 0;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "rows audit failed: %s\n", e.what());
       return 1;
     }
   }
