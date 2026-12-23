@@ -207,17 +207,16 @@ std::vector<std::uint8_t> DeepSeekCompatibilityIdentity(
 }
 
 std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
-    std::string_view artifact_fingerprint, std::string_view mtp_fingerprint,
-    bool has_mtp, std::uint32_t max_context, std::uint32_t max_draft_tokens,
-    std::uint32_t decode_concurrency) {
+    std::string_view artifact_fingerprint, std::string_view draft_fingerprint,
+    bool has_mtp, bool has_dflash, std::uint32_t max_context,
+    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Qwen3.8-Flash-Next disk cache requires an artifact fingerprint");
   }
-  if (has_mtp && !IsSha256Hex(mtp_fingerprint)) {
+  if ((has_mtp || has_dflash) && !IsSha256Hex(draft_fingerprint)) {
     throw std::invalid_argument(
-        "Qwen3.8-Flash-Next MTP disk cache requires a draft artifact "
-        "fingerprint");
+        "Qwen3.8-Flash-Next disk cache requires a draft artifact fingerprint");
   }
   std::ostringstream identity;
   identity << "schema=gufo-text-continuation-v2\n"
@@ -235,10 +234,11 @@ std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
            << "context_tokens=" << max_context << '\n'
            << "position_policy=absolute-v1\n"
            << "adapters=none\n";
-  if (has_mtp) {
-    identity << "draft_backend=qfn-mtp-v1\n"
+  if (has_mtp || has_dflash) {
+    identity << "draft_backend=" << (has_mtp ? "qfn-mtp-v1" : "qfn-dflash2-v1")
+             << '\n'
              << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
-             << mtp_fingerprint << '\n'
+             << draft_fingerprint << '\n'
              << "draft_max_tokens=" << max_draft_tokens << '\n'
              << "draft_cost_concurrency=" << decode_concurrency << '\n';
   }
@@ -2367,17 +2367,19 @@ public:
                           std::uint32_t max_draft_tokens,
                           std::string artifact_fingerprint = {},
                           std::string mtp_fingerprint = {},
-                          bool mtp_drafting = true)
+                          bool mtp_drafting = true, bool use_dflash = false)
       : model_(std::move(model)),
         max_context_(max_context),
         use_mtp_(use_mtp),
+        use_dflash_(use_dflash),
         mtp_drafting_(mtp_drafting),
         max_draft_tokens_(max_draft_tokens) {
     if (!artifact_fingerprint.empty()) {
       persistence_ = TextRunnerPersistenceDescriptor{
           .compatibility_identity = QwenFlashNextCompatibilityIdentity(
-              artifact_fingerprint, use_mtp_ ? mtp_fingerprint : std::string{},
-              use_mtp_, max_context_, max_draft_tokens_,
+              artifact_fingerprint,
+              (use_mtp_ || use_dflash_) ? mtp_fingerprint : std::string{},
+              use_mtp_, use_dflash_, max_context_, max_draft_tokens_,
               model_->DecodeConcurrency()),
           .payload_version =
               models::qwen38_flash_next::Session::kSnapshotPayloadVersion,
@@ -2397,10 +2399,12 @@ public:
                 .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = use_mtp_ && mtp_drafting_,
-                .batched_multi_token_decode = use_mtp_ && mtp_drafting_,
+                .multi_token_decode =
+                    (use_mtp_ && mtp_drafting_) || use_dflash_,
+                .batched_multi_token_decode =
+                    (use_mtp_ && mtp_drafting_) || use_dflash_,
                 .batched_multi_token_decode_max_width =
-                    (use_mtp_ && mtp_drafting_) ? 8u : 0u,
+                    (use_mtp_ && mtp_drafting_) || use_dflash_ ? 8u : 0u,
                 .prefix_reuse = true,
             },
         .persistence = persistence_,
@@ -2426,10 +2430,11 @@ public:
     return {
         .resident_weights_bytes = model_->ResidentBytes(),
         .state_capacity_bytes = capacity,
-        .per_request_state_bytes = model_->SessionBytes(
-            use_mtp_ ? gufo::core::SessionMode::kSpeculative
-                     : gufo::core::SessionMode::kAutoregressive,
-            max_context_),
+        .per_request_state_bytes =
+            model_->SessionBytes((use_mtp_ || use_dflash_)
+                                     ? gufo::core::SessionMode::kSpeculative
+                                     : gufo::core::SessionMode::kAutoregressive,
+                                 max_context_),
         // Runtime scratch is shared and already allocated at model load;
         // reserve its remaining lazy buffers once from aggregate capacity.
         .temporary_scratch_bytes = 0,
@@ -2511,8 +2516,8 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<QwenFlashNextTextRunnerState>(model_, max_context_,
-                                                          use_mtp_);
+    return std::make_unique<QwenFlashNextTextRunnerState>(
+        model_, max_context_, use_mtp_ || use_dflash_);
   }
 
   void PreparePrefixReuse(
@@ -2636,12 +2641,13 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!use_mtp_ || max_tokens == 1) {
+    if (!(use_mtp_ || use_dflash_) || max_tokens == 1) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
     if (max_tokens == 0) {
       throw std::invalid_argument(
-          "Qwen3.8-Flash-Next MTP decode budget must be at least one token");
+          "Qwen3.8-Flash-Next speculative decode budget must be at least "
+          "one token");
     }
     auto& qfn = RequireQwenFlashNextState(state);
     if (qfn.position() >= max_context_) {
@@ -2718,7 +2724,7 @@ public:
 
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || !use_mtp_) {
+    if (decodes.size() < 2 || !(use_mtp_ || use_dflash_)) {
       return TextModelRunner::DecodeBatch(decodes);
     }
     const auto count = decodes.size();
@@ -2899,6 +2905,7 @@ private:
   std::shared_ptr<QwenFlashNextModel> model_;
   std::uint32_t max_context_;
   bool use_mtp_;
+  bool use_dflash_;
   bool mtp_drafting_;
   std::uint32_t max_draft_tokens_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
@@ -3188,10 +3195,12 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       return false;
     }
     if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        speculative_config.backend == TextSpeculativeBackend::kMtp &&
+        (speculative_config.backend == TextSpeculativeBackend::kMtp ||
+         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
         resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
         !FingerprintArtifactFile(
-            "Qwen3.8-Flash-Next MTP", speculative_config.draft_model_path,
+            "Qwen3.8-Flash-Next draft model",
+            speculative_config.draft_model_path,
             &resolved_disk_cache_config.draft_model_artifact_fingerprint,
             error)) {
       return false;
@@ -3606,10 +3615,19 @@ bool InferenceBackend::load(
     return false;
   }
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      speculative_config.backend != TextSpeculativeBackend::kDFlash &&
       (speculative_config.backend != TextSpeculativeBackend::kMtp ||
        !model->HasMtp())) {
     SetError(error,
-             "Flash-Next MTP requires a model loaded with its draft sidecar");
+             "Flash-Next serving supports MTP (requires its draft sidecar) "
+             "or DFlash2 speculative decoding");
+    return false;
+  }
+  if (speculative_config.backend == TextSpeculativeBackend::kDFlash &&
+      speculative_config.min_draft_tokens != 1) {
+    SetError(error,
+             "DFlash2 requires --min-draft-tokens 1; bound blocks with "
+             "--draft-tokens");
     return false;
   }
   if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
@@ -3622,7 +3640,8 @@ bool InferenceBackend::load(
   }
   if (DiskCacheEnabled(disk_cache_config) &&
       (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
-       (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+       ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
+         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
         !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
        disk_cache_config.capacity_bytes == 0)) {
     SetError(error,
@@ -3638,7 +3657,8 @@ bool InferenceBackend::load(
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint,
-        speculative_config.mtp_drafting);
+        speculative_config.mtp_drafting,
+        speculative_config.backend == TextSpeculativeBackend::kDFlash);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     // This overload has no vision model; the load() that takes one sets it.
