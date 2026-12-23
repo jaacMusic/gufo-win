@@ -10,6 +10,8 @@ runs the concurrency matrix, and collects the artifact. A final table compares
 aggregate output throughput, inter-token latency and TTFT across arms.
 
   sessions-sweep.py --model qwen4 --sessions 1,4 --context 524288
+  sessions-sweep.py --model qwen4 --sessions 1,4 --no-mtp          # AR arm
+  sessions-sweep.py --model qwen4 --sessions 1,4 --dflash-model <drafter.gguf>
   sessions-sweep.py --model flash-next --sessions 1,2 --context 131072
   sessions-sweep.py --model qwen4 --sessions 1,4 --dry-run   # print commands only
   sessions-sweep.py --model qwen4 -- --temperature 0 --suite my-suite.json
@@ -174,13 +176,17 @@ def load_error(log_path):
     return text.strip().splitlines()[-1][:300] if text.strip() else "no log"
 
 
-def serve_cmd(gufo, fam, model, mtp, mmproj, sessions, context, port):
+def serve_cmd(gufo, fam, model, mtp, mmproj, sessions, context, port,
+              dflash=None):
     cmd = [str(gufo), "serve", "--host", "127.0.0.1", "--port", str(port),
            "--sessions", str(sessions), "--max-request-bytes", "134217728",
            "llm", "--model", str(model), "--served-model-name", fam["served"],
            "--context", str(context), "--max-output-bytes", "8388608"]
     cmd += fam["sampling"]
-    if mtp:
+    if dflash:
+        # DFlash2 and MTP are exclusive drafters; the DFlash2 arm wins.
+        cmd += ["--speculative", "dflash2", "--dflash-model", str(dflash)]
+    elif mtp:
         cmd += ["--speculative", "mtp", "--mtp-model", str(mtp)] + fam["mtp_extra"]
     if mmproj:
         cmd += ["--mmproj", str(mmproj)]
@@ -257,6 +263,11 @@ def main():
     ap.add_argument("--model", required=True, choices=sorted(FAMILIES))
     ap.add_argument("--model-path", help="explicit GGUF (skips discovery; sidecars "
                                          "are looked up beside it)")
+    ap.add_argument("--dflash-model",
+                    help="DFlash2 drafter GGUF; arms then serve with "
+                         "--speculative dflash2 instead of the MTP sidecar")
+    ap.add_argument("--no-mtp", action="store_true",
+                    help="serve without any drafter (AR baseline arm)")
     ap.add_argument("--sessions", default="1,2,4,8", help="comma-separated arms")
     ap.add_argument("--context", type=int, default=None,
                     help="default: family production context "
@@ -302,8 +313,17 @@ def main():
     else:
         model, mtp, mmproj, desc = discover(bench_args.model)
 
+    dflash = None
+    if bench_args.dflash_model:
+        dflash = Path(bench_args.dflash_model).resolve()
+        if not dflash.is_file():
+            ap.error(f"--dflash-model not found: {dflash}")
+    if bench_args.no_mtp:
+        mtp = None
+
     print(f"model:    {desc}")
     print(f"shard:    {model}")
+    print(f"dflash2:  {dflash or 'not set'}")
     print(f"mtp:      {mtp or 'NOT FOUND (speculative disabled)'}")
     print(f"mmproj:   {mmproj or 'NOT FOUND (text only)'}")
     print(f"engine:   {gufo}")
@@ -334,7 +354,7 @@ def main():
     for sessions_n in sessions:
         tag = f"s{sessions_n}-c{context}"
         serve = serve_cmd(gufo, fam, model, mtp, mmproj, sessions_n, context,
-                          bench_args.port)
+                          bench_args.port, dflash=dflash)
         artifact = out_dir / f"bench-{bench_args.model}-{tag}.json"
         print(f"\n=== sessions={sessions_n} context={context} ===")
         print("serve:", " ".join(serve))

@@ -1,7 +1,10 @@
 # Qwen4-35B-A3B DFlash2 review and benchmarks
 
 Date: 2026-12-23. Host: Windows 11, AMD Strix Halo `gfx1151`, unified memory.
-Build: `build/gpu-test/gufo.exe` with the uncommitted Qwen4 DFlash2 work.
+Build: `build/gpu-test/gufo.exe`; implementation committed on branch
+`dflash2-qwen4-35b-a3b` (`14afd0e05`). Mission handoff, research log and
+continuation instructions:
+[DFLASH2_QWEN4_35B_A3B_PROGRESS.md](DFLASH2_QWEN4_35B_A3B_PROGRESS.md).
 
 ## Artifacts
 
@@ -23,7 +26,9 @@ DFlash2 draft ...: unexpected tensor fc.weight (the Q4_K_M recipe: Q4_K or Q6_K)
 ```
 
 The local Q4_K_M file loads and runs. Update the fetcher or add Q8_0/BF16 matrix
-support before treating that script as the supported download path.
+support before treating that script as the supported download path. (Neither
+the fetcher nor the conversion script `convert_dflash2.py` is in this checkout;
+the hosted repo offers only BF16 and Q8_0, both of which fail to load.)
 
 ## Review fixes
 
@@ -43,12 +48,30 @@ support before treating that script as the supported download path.
 - **Prompt CLI** (`src/cli/prompt/prompt.cpp`): Qwen4exp `prompt` now accepts
   `--speculative dflash2 --dflash-model` instead of rejecting it before model
   load; DFlash2 is passed through to `ModelOptions`.
+- **Serve wiring** (`src/cli/serve/inference_backend.cpp`, 2026-12-23): the
+  Flash-Next runner accepts `--speculative dflash2`; previously its `load()`
+  rejected every non-MTP backend. kDFlash now creates kSpeculative sessions,
+  enables the multi-token and batched-decode capabilities, and extends the
+  disk-cache draft fingerprint into the compatibility identity as
+  `qfn-dflash2-v1` (the MTP identity bytes are unchanged).
 
 ## Validation
 
 - `python tools/ci/check-format.py`: pass.
 - `qwen38_flash_next.dflash2_metadata`: pass.
 - `qwen38_flash_next.dflash2_ops`: pass.
+- **Greedy equivalence gate (2026-12-23):**
+  `tools/models/qwen4_35b_a3b/dflash2_check.py` — 9/9 greedy AR-vs-DFlash2
+  exact output matches (chat, code, math, list, technical, translate,
+  code-complete, ~1400-token long-context, think-on reasoning 256 tok) and
+  3/3 sampled sanity runs coherent; exit 0. Confirms the upstream
+  greedy-losslessness claim on this host with the Q4_K_M drafter.
+- **Serve smoke (2026-12-23):** `gufo serve ... --speculative dflash2` loads
+  (`speculative=dflash2 draft_limit=7`) and serves a greedy chat completion
+  with live draft verification: 77.4% acceptance (41/53 drafted), 107.1 tok/s
+  decode vs 63.7 tok/s on the AR arm (64-token request, think on). A
+  512-token greedy request produced byte-identical reasoning/content on both
+  arms (serve-path greedy equivalence).
 - Real-model `gufo prompt` smoke with the Q4_K_M drafter:
   - Greedy `Say hello in one short sentence.` (`-n 8 -t 0 --think off`):
     generated `Hello! It's great to see you`; 75.1 tok/s, 4 cycles, 7 drafted,
@@ -96,4 +119,6 @@ acceptance on repeated prompts, so treat these as directional, not gate-grade.
 - No dedicated regression test currently exercises the executor wide/narrow
   feature-slot selection; validation was by build plus real-model smoke runs.
 - Sampled, concurrent/multi-session, and long-context DFlash2 benchmarks were
-  not run.
+  not run at the time of writing; the 2026-12-23 continuation iteration is
+  collecting them (battery B01–B15 + sessions sweep) — results land in
+  [DFLASH2_QWEN4_35B_A3B_PROGRESS.md](DFLASH2_QWEN4_35B_A3B_PROGRESS.md).

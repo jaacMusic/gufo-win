@@ -2,6 +2,46 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## Serve wiring for DFlash2
+
+2026-12-23. `gufo serve --speculative dflash2` was rejected by the
+Flash-Next `load()` with an MTP-worded error even though the CLI mapping,
+creation layer and engine all supported DFlash2 (`prompt`/`bench` ran it
+fine). The Flash-Next runner was MTP-only by construction: validation
+rejected kDFlash, sessions came up autoregressive, the multi-token and
+batched-decode capabilities were gated on `use_mtp_`, and the disk-cache
+compatibility identity had no DFlash2 branch. Wired kDFlash through
+`QwenFlashNextTextRunner`: validation accepts it (with the `--min-draft-tokens 1`
+rule the generic Qwen family already enforces), sessions are created in
+kSpeculative mode, both decode capabilities gate on `use_mtp_ || use_dflash_`,
+and the draft fingerprint enters the identity as `qfn-dflash2-v1` (MTP
+identity bytes unchanged, so no MTP cache invalidation). Verified: server
+loads with `speculative=dflash2 draft_limit=7` and a greedy chat completion
+runs with live draft verification (77.4% acceptance, 107.1 vs 63.7 tok/s AR
+on a 64-token request); a 512-token greedy request produced byte-identical
+reasoning/content on the DFlash2 and AR arms; the 9/9 greedy equivalence gate
+is unaffected.
+
+**Verdict: ACCEPTED** — unblocked the concurrent DFlash2 serving sweep:
++70% output tok/s vs AR at sessions=1/concurrency=1 and +21% at 4/4
+(2026-12-23); serving-side DFlash2 was previously unreachable.
+
+## DFlash2 greedy equivalence gate
+
+2026-12-23. Added `tools/models/qwen4_35b_a3b/dflash2_check.py`: nine greedy
+prompts (chat, code, math, list, technical, translate, code-complete,
+~1.4k-token long context, think-on reasoning) run through both the AR and the
+DFlash2 arms via `gufo prompt` with exact text match, plus three sampled
+sanity cases. All nine pairs matched; sampled runs coherent. This confirms
+the upstream losslessness claim (greedy == target) on this host with the
+Q4_K_M drafter before any DFlash2 throughput number is trusted.
+
+**Verdict: ACCEPTED** — correctness gate passed. Throughput conclusions stay
+directional until the sampled / long-context / concurrent battery (B01–B15 +
+sessions sweep; results in
+[DFLASH2_QWEN4_35B_A3B_PROGRESS.md](DFLASH2_QWEN4_35B_A3B_PROGRESS.md))
+completes.
+
 ## End-of-Feed draft-head sync (serving TTFT)
 
 2026-12-18. The MTP draft head (`mtp_position`) is never advanced by the trunk
