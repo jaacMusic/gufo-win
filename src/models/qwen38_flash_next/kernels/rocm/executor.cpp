@@ -52,7 +52,12 @@ bool Check(hipError_t err, const char* what, std::string* error_msg) {
   if (err == hipSuccess) {
     return true;
   }
-  AssignError(error_msg, std::string(what) + ": " + hipGetErrorString(err));
+  // hipGetErrorString can return null for an unregistered code;
+  // concatenating a null char* is UB and masks the real failure behind a
+  // crash (rows-audit bisect: memchr AV inside Forward).
+  const char* text = hipGetErrorString(err);
+  AssignError(error_msg,
+              std::string(what) + ": " + (text != nullptr ? text : "unknown"));
   return false;
 }
 
