@@ -124,6 +124,18 @@ Key mechanics (verified in code):
    affects only the draft residual region, never trunk logits: greedy
    generation is bit-exact (verified, §6). It can slightly change *draft
    quality* when restoring a snapshot written under a different batch shape.
+7. **Warm-turn prefill split into two passes** (impact: multi-turn TTFT —
+   fixed during this investigation). A warm turn whose stable chat-template
+   boundary falls within 128 tokens of the restore frontier was clipped there,
+   splitting prefill into a main pass plus a ~5-token tail pass — each paying
+   the full MoE expert sweep (~114-129 ms fixed) and serializing the snapshot
+   capture into TTFT. Restored the `kMinBoundaryStep = 128` single-pass guard
+   in the `Request::Impl` ctor (commit 349e43625); the guard had been dropped
+   by the spec-mode commit 69c4af858 while folding boundary floors into
+   `shared_prefix_reuse`, which is not equivalent. Measured on Qwen4
+   (probe-turn, ctx 32768, greedy): warm TTFT -32% (304.9 -> 207.4 ms) and
+   -45% (211.9 -> 117.3 ms), `prefill_chunks` 2 -> 1; cold/rotated turns
+   unchanged; generation bit-identical (parity 8/8 SHA-256, pre==post hashes).
 
 ## 4. Methodology
 
@@ -446,8 +458,13 @@ hits inflate it); one bench process at a time.
 
 ## 13. Change log
 
-- **Engine code**: none. Measurements justified a configuration-level outcome;
-  every code option considered is recorded in §9 with its rejection reason.
+- **Engine code**: the concurrency win itself was configuration-level (no
+  engine change for sessions; every code option considered is recorded in §9
+  with its rejection reason). One engine fix landed alongside this
+  investigation: `fix(serve): restore single-pass warm-turn prefill within one
+  boundary step` (commit 349e43625) — re-adds the `kMinBoundaryStep = 128`
+  guard dropped by 69c4af858, cutting Qwen4 warm-turn TTFT 32-45%
+  (bottleneck 7, §3) with bit-identical generation.
 - **Added**: `tools/serving/sessions-sweep.py` (reproducible sweep harness;
   dry-run mode for command preview; crash-safe engine cleanup).
 - **Added**: this report.

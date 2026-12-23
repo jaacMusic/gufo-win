@@ -72,6 +72,10 @@ runs serial plans). Prefill is per-request: concurrent prefills queue at
 roughly the single-stream aggregate rate. The historical 1.98x figure (four
 concurrent 2K prompts, 3210 ms vs 6371 ms sequential, Flash-Next `-j 2`) is
 end-to-end wall time from batched decode interleaving, not batched prefill.
+A warm turn whose stable chat-template boundary is within 128 tokens of the
+restore frontier prefills its whole suffix in one pass (the `kMinBoundaryStep`
+guard), avoiding a second expert sweep in TTFT; cold and rotated prompts still
+split into main + tail passes by design.
 Request state is capped in aggregate, so `-j 4 --context 262144` fails to
 load while `-j 2 --context 131072` fits.
 
