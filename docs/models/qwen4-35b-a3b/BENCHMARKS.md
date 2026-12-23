@@ -126,6 +126,24 @@ Same binary before the port review and after it, AR only.
 
 See [experiments](EXPERIMENTS.md) for the individual changes.
 
+## DFlash2 vs MTP (2026-12-23)
+
+Greedy, `--repetitions 1`, `build/gpu-test/gufo.exe`, target
+`Qwen4-35B-A3B-UD-Q4_K_XL`, DFlash2 `Qwen4-35B-A3B-DFlash2-Q4_K_M`, MTP
+`mtp-Qwen4-35B-A3B-Q5_K`. See [DFlash2](DFLASH2.md) for artifacts, review fixes
+and caveats (single repetitions and repeated-filler depth can inflate
+speculative acceptance).
+
+| Workload | Backend | pp tok/s | tg tok/s |
+| --- | --- | ---: | ---: |
+| 128 / 32 @ d0 | off / DFlash2 / MTP | 1079.7 / 1080.1 / 1040.9 | 64.7 / 67.7 / 88.9 |
+| 128 / 64 @ d0 | off / DFlash2 / MTP | 1061.9 / 1073.3 / 1049.2 | 63.2 / 83.1 / 92.3 |
+| 128 / 64 @ d4096 | off / DFlash2 / MTP | 1368.9 / 1014.2 / 1039.2 | 59.6 / 177.2 / 159.2 |
+| 512 / 128 @ d0 | DFlash2 / MTP | 2136.1 / 2158.4 | 88.9 / 92.3 |
+| 512 / 128 @ d4096 | DFlash2 / MTP | 2062.5 / 2107.3 | 196.6 / 180.8 |
+
+At depth 0 MTP leads; at depth 4096 DFlash2 leads by about 9-11%.
+
 ## Smoke run
 
 | Path | Metric | Value |

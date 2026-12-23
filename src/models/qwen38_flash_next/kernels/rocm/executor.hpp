@@ -5,6 +5,8 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -170,6 +172,11 @@ public:
     /// Build the Q2_K head proxy the draft positions screen with (off = the
     /// draft reads the full Q8_0 head every step).
     bool head_proxy{true};
+    /// DFlash2: the trunk layers whose features the drafter reads
+    /// (Dflash2::TargetLayers; all 0: no drafter) and whether that feature
+    /// is the layer's mixed read (else the hyper-connection stream mean).
+    std::array<std::uint32_t, 5> dflash2_layers{};
+    bool dflash2_mixed{false};
   };
 
   ~Executor();
@@ -426,6 +433,52 @@ public:
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
 
+  /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden].
+  struct DflashRange {
+    std::uint32_t first{0};  ///< pass row
+    std::uint32_t rows{0};
+    std::uint32_t row{0};  ///< buffer row
+  };
+  struct DflashFeatures {
+    const _Float16* data{nullptr};
+    std::array<DflashRange, 1> ranges{};
+    std::uint32_t count{0};
+    /// The buffer row of pass row `r`, or -1 when it was not captured.
+    [[nodiscard]] std::int64_t Row(std::uint32_t r) const noexcept {
+      for (std::uint32_t i = 0; i < count; ++i)
+        if (r >= ranges[i].first && r < ranges[i].first + ranges[i].rows)
+          return ranges[i].row + (r - ranges[i].first);
+      return -1;
+    }
+  };
+  /// A prompt pass keeps the rows of the drafter's context window
+  /// (Dflash2::kWindow) ending at the pass.
+  static constexpr std::uint32_t kDflashPrefillRows = 2048;
+  [[nodiscard]] bool dflash2() const noexcept {
+    return options_.dflash2_layers[0] != 0;
+  }
+  /// Whether speculative sessions are possible (MTP or DFlash2).
+  [[nodiscard]] bool speculative() const noexcept {
+    return has_mtp() || dflash2();
+  }
+  /// The last pass's features; a wide prompt pass keeps its last
+  /// kDflashPrefillRows rows until overwritten, any other pass keeps rows
+  /// [0, n) at the start of the small buffer so a graph replay writes them
+  /// where the engine reads them.
+  [[nodiscard]] DflashFeatures LastDflashFeatures() const noexcept {
+    if (dflash_wide_last_)
+      return dflash_last_[1];
+    DflashFeatures f;
+    f.data = dflash_small_;
+    f.ranges[0] = {0, kWideRows, 0};
+    f.count = 1;
+    return f;
+  }
+  void ClearDflashFeatures() const noexcept {
+    dflash_last_ = {};
+    dflash_wide_last_ = false;
+  }
+
   /// Reads the n-gram row waits blocked since the last drain (milliseconds and
   /// count); consumed by the TTFT probe only.
   void DrainPleWait(double* ms, std::uint32_t* n) const {
@@ -508,6 +561,20 @@ private:
   bool HcMixBatch(const DeviceMixer& m, const float* res, bool normed,
                   float* mixed, float* inject, std::uint32_t rows,
                   std::string* error) const;
+  /// DFlash2 feature rows: decode and verification passes, and the last
+  /// kDflashPrefillRows rows of a prompt pass (see LastDflashFeatures).
+  _Float16* dflash_small_{nullptr};
+  _Float16* dflash_wide_{nullptr};
+  mutable std::array<DflashFeatures, 2> dflash_last_{};
+  mutable bool dflash_wide_last_{false};
+  /// Captures layer `il`'s features of an n-row pass when it is a capture
+  /// layer; a prompt pass (`wide`) keeps its last kDflashPrefillRows rows.
+  void CaptureDflash(std::uint32_t il, const float* res, const float* mixed,
+                     std::uint32_t n, bool wide) const;
+  [[nodiscard]] bool DflashLayer(std::uint32_t il) const noexcept {
+    const auto& l = options_.dflash2_layers;
+    return dflash2() && std::find(l.begin(), l.end(), il) != l.end();
+  }
   void CombineBatch(float* res, const float* gamma, std::uint32_t rows,
                     const float* inject_w = nullptr,
                     const DeviceMixer* next = nullptr) const;

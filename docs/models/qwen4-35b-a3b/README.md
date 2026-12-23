@@ -26,6 +26,7 @@ architecture, tensor fusion, quantization and kernel-fallback notes are in
 | `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 2,006,805,984 B (1.9 GiB) | Optional MTP draft block |
 | `mtp-Qwen4-35B-A3B-Q5_K.gguf` | 1,685,523,936 B (1.6 GiB) | Optional MTP draft block, Q5_K |
 | `mmproj-BF16.gguf` | 902,822,144 B (0.9 GiB) | Optional vision projector; place beside the model |
+| `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | 240,356,608 B (0.2 GiB) | Optional DFlash2 drafter (Q4_K/Q6_K recipe; see [DFlash2](DFLASH2.md)) |
 
 Total target weights are about 35.2 GB (decimal), plus the MTP sidecar. The PLE
 table is 160,003,584 rows by 128 values in IQ4_NL and accounts for about
@@ -96,6 +97,12 @@ two concurrent chats at 131072 tokens each use the same state budget as one at
 because the weights do not fit twice in unified memory. `serve` enables MTP
 whenever `--mtp-model` is present; `prompt` and `bench` require the explicit
 `--speculative mtp`.
+
+DFlash2 uses `--speculative dflash2 --dflash-model <Q4_K_M GGUF>` instead of
+`--mtp-model`; the two drafters are exclusive. The current loader supports
+Q4_K/Q6_K DFlash2 matrices only: the `Q8_0`/`BF16` files from the default
+`fetch-qwen4-35b-dflash2.ps1` repository fail with `unexpected tensor ...`.
+See [DFlash2 review and benchmarks](DFLASH2.md).
 
 The GGUF advertises a 1,048,576-token context. The verified launch used
 262,144; longer contexts were not tested.

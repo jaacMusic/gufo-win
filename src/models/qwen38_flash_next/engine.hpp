@@ -17,6 +17,8 @@
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
+#include "src/models/qwen38_flash_next/dflash2.hpp"
+#include "src/models/qwen38_flash_next/dflash2_policy.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
@@ -65,6 +67,9 @@ struct ModelOptions {
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
   /// speculative decoding off.
   std::string mtp_model_path;
+  /// Optional DFlash2 drafter (RadixArk `*-DFlash2-*.gguf`); exclusive
+  /// with mtp_model_path.
+  std::string dflash_model_path;
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -174,6 +179,8 @@ private:
   std::shared_ptr<core::GgufReader> mtp_reader_;
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
+  /// The DFlash2 drafter; it reads the trunk's own embedding and head.
+  std::unique_ptr<Dflash2> dflash_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
@@ -372,6 +379,22 @@ private:
                     std::size_t minimum = 1, bool require_resume = false);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
+  /// Whether this speculative session has DFlash2 drafter rows.
+  [[nodiscard]] bool D2Enabled() const noexcept {
+    return d2_.memory != nullptr;
+  }
+  /// Replays the committed context rows [pos0 + offset, pos0 + offset + keep)
+  /// into the drafter from the last captured pass (`offset`: the row of
+  /// `pos0` in that pass).
+  void D2Commit(std::size_t pos0, std::uint32_t keep, std::uint32_t offset = 0);
+  Dflash2::Request D2Request(const PendingDecode& pending,
+                             const sampling::SamplerState& sampler,
+                             std::int32_t anchor);
+  void D2Append(PendingDecode& pending, const Dflash2::Request& rq, int width,
+                bool stop_at_eos);
+  /// One drafter pass for every proposing session of a batched cycle.
+  static void D2ProposeBatch(std::span<const DecodeRequest> requests,
+                             std::vector<PendingDecode>& pending);
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
@@ -410,6 +433,13 @@ private:
   void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.
   bool SyncDraftVocab(std::string* error_msg);
+  /// DFlash2 drafter rows and this session's width policy (greedy / sampled).
+  Dflash2::State d2_{};
+  Dflash2Calibration d2_cal_{kDflash2Policy, false};
+  Dflash2Calibration d2_cal_sampled_{kDflash2Policy, true};
+  Dflash2Costs d2_costs_{kDflash2Policy};
+  Dflash2Rate d2_rate_{d2_costs_};
+  Dflash2Rate d2_rate_sampled_{d2_costs_};
   [[nodiscard]] bool MtpEnabled() const noexcept;
 };
 

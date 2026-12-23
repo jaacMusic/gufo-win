@@ -25,6 +25,7 @@
 #include "src/core/platform/tuning.hpp"
 #include "src/core/ttft_probe.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/dflash2_kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/trace.hpp"
 #ifdef GUFO_NPU
@@ -418,6 +419,8 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(batch_logits_);
+  (void)hipFree(dflash_small_);
+  (void)hipFree(dflash_wide_);
   (void)hipFree(hook_park_);
   (void)hipFree(wide_controls_);
   for (float* p : wide_allocations_) {
@@ -482,6 +485,20 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_logit_rows, 1, e->options_.max_batch);
   e->options_.max_speculative = std::clamp<std::uint32_t>(
       options.max_speculative, 1, e->options_.max_logit_rows);
+  if (e->dflash2()) {
+    // Prompt passes run eagerly; their window must be complete from the
+    // first one, before any decode graph captures the small buffer.
+    const std::size_t row =
+        d2::kFeatures * model.config().hidden_size * sizeof(_Float16);
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
+                         kWideRows * row),
+               "DFlash2 features", error_msg) ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
+                         kDflashPrefillRows * row),
+               "DFlash2 features", error_msg)) {
+      return nullptr;
+    }
+  }
   qfn_mmq_set_hc_down_deep_prefetch(Tune().fused_hc_down ? 1 : 0);
   if (qfn_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
@@ -777,7 +794,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
-  if (model.has_mtp()) {
+  if (model.has_mtp() || e->dflash2()) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split
     // projections consume h/embd before the first mixer rewrites xn/mixed.
@@ -1000,9 +1017,11 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                                                  std::string* error_msg) const {
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
-  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative;
-  if (s->mtp_enabled_ && !has_mtp()) {
-    AssignError(error_msg, "MTP session requires a loaded predictor");
+  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();
+  if (mode == core::SessionMode::kSpeculative && !speculative()) {
+    AssignError(error_msg,
+                "speculative session requires a loaded MTP or "
+                "DFlash2 drafter");
     return nullptr;
   }
   const Config& c = config();
@@ -2225,6 +2244,38 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   }
   HcCombine(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn, n_tokens,
             c.hidden_size, c.hc_count, c.rms_eps, stream_);
+}
+
+void Executor::CaptureDflash(std::uint32_t il, const float* res,
+                             const float* mixed, std::uint32_t n,
+                             bool wide) const {
+  if (!DflashLayer(il) || n == 0)
+    return;
+  const int slot =
+      static_cast<int>(std::find(options_.dflash2_layers.begin(),
+                                 options_.dflash2_layers.end(), il) -
+                       options_.dflash2_layers.begin());
+  DflashFeatures f;
+  f.data = wide ? dflash_wide_ : dflash_small_;
+  f.ranges[0] = {
+      wide ? (n > kDflashPrefillRows ? n - kDflashPrefillRows : 0U) : 0U,
+      wide ? std::min(n, kDflashPrefillRows) : std::min(n, kWideRows), 0};
+  f.count = 1;
+  dflash_wide_last_ = wide;
+  if (wide)
+    dflash_last_[1] = f;
+  const int first = static_cast<int>(f.ranges[0].first);
+  const int rows = static_cast<int>(f.ranges[0].rows);
+  _Float16* out =
+      (wide ? dflash_wide_ : dflash_small_) +
+      std::size_t{f.ranges[0].row} * d2::kFeatures * config().hidden_size;
+  const int ld = static_cast<int>(d2::kFeatures * config().hidden_size);
+  if (options_.dflash2_mixed)
+    d2::MixedFeature(stream_, static_cast<int>(config().hidden_size), mixed,
+                     first, rows, out, ld, slot);
+  else
+    d2::HcMean(stream_, static_cast<int>(config().hidden_size), res, first,
+               rows, out, ld, slot);
 }
 
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
@@ -4354,16 +4405,20 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
-    // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = !looping && WidePrefill(n) && !speculative &&
-                           n <= options_.max_batch && l.linear &&
-                           DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    // unused F32/Q8 copies when the wide mixer can supply that input
+    // directly. A layer whose mixed read is a drafter feature keeps its
+    // F32 copy.
+    const bool half_only =
+        !looping && WidePrefill(n) && !speculative && n <= options_.max_batch &&
+        l.linear && !(options_.dflash2_mixed && DflashLayer(il)) &&
+        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols;
     if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
                half_only)) {
       return false;
     }
+    if (dflash2())
+      CaptureDflash(il, s_.res, s_.mixed, n, WidePrefill(n));
     mark_phase(Timeline::kPhMixA, n);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
