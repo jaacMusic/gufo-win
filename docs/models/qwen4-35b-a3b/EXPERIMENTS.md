@@ -2,6 +2,65 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## Crucible speculative-decoding transfer study
+
+2026-12-23. Studied `jaedync/crucible-strix-halo` (Apache-2.0, native
+C++20/HIP, same Strix Halo gfx1151 target) for techniques to make MTP or
+DFlash2 faster, code-verified each against gufo and measured the headline
+claim. Their ranked wins vs gufo:
+
+1. **Full-window MTP warm-up (`--mtp-prefix 0`)** — their biggest item
+   (+51% decode at 128K, accept 43.3→79.2%) fixes a *bounded* 4096-row MTP
+   window. **Not transferable: gufo already warms the whole prompt.**
+   `Feed()` runs `DraftCatchUp(chunk, kv_only)` per prefill chunk and
+   `DraftReplay` tracks the trunk position, so the MTP sidecar sees full
+   history. Measured acceptance ladder (greedy 64-tok completions, synthetic
+   non-repeating filler, serve `--sessions 1 --context 262144`):
+   MTP 66.7 / 73.5 / 72.3 / 70.0 / 81.8 % at 503 / 4,065 / 16,895 / 70,295 /
+   142,792-token prompts — flat-to-up, **no cliff**; DFlash2 60.7 / 66.0 /
+   59.7 / 54.9 / 48.6 % — a mild glide consistent with the drafter's 2048
+   sliding window, no cliff either.
+2. **KV-only / last-row MTP catch-up + verify overlap** — gufo has the
+   `kv_only` MTP mode; crucible's own overlap number is ~0.4% at C=1.
+   Marginal.
+3. **Online per-request acceptance calibration (DraftValue)** — equivalent
+   machinery exists: `MtpLengthController` (per-depth counts with decay,
+   censored-observation handling, probe growth, AR backoff, cost-table
+   `BestLength`) and `Dflash2Calibration` (decaying online bins). No
+   meaningful gap.
+4. **Adaptive wide copy spans (7→11→15, +19–25% copy workloads)** and
+   **solo DFlash2 burst widening (B=8→16, +4–6%)** — both blocked by gufo's
+   8-row verify cap (`Executor::kDecodeRows`), which is deliberate: above 8
+   rows the tiled route reassociates and batch output would drift from
+   serial. Crucible removed that limit with a row-invariance kernel program
+   (exact-R decode dispatch, per-row reduction invariance, side-buffer state
+   rings, a R=1..16 row-invariance test binary) plus solo-only 16-row spans.
+   **This is the one substantial transferable program** — it unlocks #4,
+   their burst widening, and wide packed passes (cap scales with C, +9–30%
+   at high concurrency) together. Multi-day kernel work, not a tweak.
+5. **DFlash2 body quantization (block-64 Q8, then hybrid Q4_64
+   propose-only)** — gufo's drafter is already Q4_K_M GGUF (240 MB), more
+   aggressive than crucible's Q8_64; their lessons (verify is lossless so
+   body quantization is safe, keep KV at Q8, per-matrix cosine >0.999 gate)
+   inform the open Q8_0-loader item rather than replacing anything.
+6. Remaining items (GPU-resident chain / draft lead, lazy logit copy / GPU
+   shortlist, drafter graph-cache device params, adaptive draft head,
+   exactness gates) — gufo has equivalents or the measured gain is in the
+   ~0.4% class (`flag_waits`/spin-wait, `gpu_verification`, `ProposeKey`
+   cache, head2 Q2_K copy, the dflash2 equivalence gate).
+
+Their **negative results** worth keeping: tree verification raises
+acceptance but *lowers* tok/s on this hardware (do not port); k1=N / sync
+draft-chain variants measured no gain; BF16 PLE n-gram table ~neutral.
+
+**Verdict: NO-CODE.** Nothing cheap and high-value is missing from gufo's
+speculative loops — their headline win is already present (measured above),
+their policy machinery has equivalents, and the rest is either marginal or
+gated behind the >8-row verify row-invariance project, recommended as the
+next optimization effort if wide-copy / burst / high-concurrency gains are
+wanted. Probe: `tools/models/qwen4_35b_a3b/spec_depth_probe.py` (serve +
+synthetic-filler acceptance ladder, both arms; paths via `expanduser`).
+
 ## DFlash2 joint batch width planning
 
 2026-12-23. Ported upstream's joint verification-row planning for batched
