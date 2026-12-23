@@ -271,6 +271,47 @@ int main(int argc, char** argv) {
     }
   }
   if (rows_audit) {
+    // Stage 1b: the wide path's real projection shapes and weight types, so
+    // kernel-level bit-tests can mirror the engine's actual dispatch.
+    const auto print_tensor = [](const char* name,
+                                 const q::rocm::DeviceTensor& t) {
+      const std::string type = std::string(gufo::core::ToString(t.type));
+      const std::string decode =
+          t.decode_data == nullptr
+              ? std::string("none")
+              : std::string(gufo::core::ToString(t.decode_type));
+      std::printf(
+          "ROWS_TYPES %s: type=%s rows=%u cols=%u experts=%u decode=%s\n", name,
+          type.c_str(), static_cast<unsigned>(t.rows),
+          static_cast<unsigned>(t.cols), static_cast<unsigned>(t.experts),
+          decode.c_str());
+    };
+    const auto& layers = device->layers();
+    for (const std::uint32_t il : {0U, 1U, 3U}) {
+      const auto& l = layers[il];
+      std::printf("ROWS_TYPES layer=%u linear=%d\n", il,
+                  static_cast<int>(l.linear));
+      print_tensor("  ssm_in", l.ssm_in);
+      print_tensor("  ssm_qkv", l.ssm_qkv);
+      print_tensor("  ssm_gate", l.ssm_gate);
+      print_tensor("  ssm_alpha_beta", l.ssm_alpha_beta);
+      print_tensor("  ssm_out", l.ssm_out);
+      print_tensor("  attn_qkv", l.attn_qkv);
+      print_tensor("  attn_q", l.attn_q);
+      print_tensor("  attn_k", l.attn_k);
+      print_tensor("  attn_v", l.attn_v);
+      print_tensor("  attn_out", l.attn_out);
+      print_tensor("  router", l.router);
+      print_tensor("  hc_attn.down", l.hc_attn.down);
+      print_tensor("  hc_attn.up", l.hc_attn.up);
+      print_tensor("  shexp_up", l.shexp_up);
+      print_tensor("  shexp_gate", l.shexp_gate);
+      print_tensor("  shexp_down", l.shexp_down);
+    }
+    print_tensor("output (lm_head)", device->output());
+    print_tensor("hc_head.down", device->hc_head().down);
+    print_tensor("hc_head.up", device->hc_head().up);
+    std::fflush(stdout);
     try {
       AuditVerifyRows(*executor, *tokenizer);
       return 0;

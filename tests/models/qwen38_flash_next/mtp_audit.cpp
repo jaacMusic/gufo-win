@@ -572,12 +572,14 @@ void AuditMtpCosts(q::rocm::Executor& exec,
 // Solo R = 9..16 cannot run as kVerify on the current engine: max_speculative
 // caps a chain at 8 rows, and a wider single pass would write
 // RollbackRows::rows[7..14] out of bounds (kernels.hpp:21-23; the audit's
-// §3.1 blocker that Increment 1's wide segments remove). The audit reports
-// those widths BLOCKED and runs a kDecode diagnostic instead: kDecode takes
-// no snapshots (executor.cpp:2972-2973), so it is memory-safe, and it shows
-// how far the solo tiled route's reassociation carries into the logits.
-// The diagnostic never fails the audit - the tiled route is bypassed by
-// design, not fixed.
+// §3.1 blocker). Increment 1 Stage 1's gate runs those widths through the
+// wide segmented path (Executor::ForwardWide -> ForwardBatchImpl(wide)):
+// <=8-row decode-route segments for the per-item state, the batch route for
+// the shared projections, segment-aware Rollback. Every logit row must match
+// the serial baseline bit for bit, or the audit fails. A kDecode diagnostic
+// (the solo tiled route) runs alongside, report-only: it shows how far the
+// tiled route's reassociation carries, and never fails the audit - the tiled
+// route is bypassed by design, not fixed.
 struct RowDiff {
   std::size_t rows = 0;
   std::size_t floats = 0;
@@ -633,6 +635,34 @@ void ReportRows(const char* label, const RowDiff& diff, std::size_t rows,
   std::fflush(stdout);
 }
 
+// Per-row detail for the wide gate: which rows diverge and by how much.
+// A row whose arithmetic depends on the pass width shows a diff that moves
+// with the width; a uniform diff across rows points at a shared stage.
+void ReportRowsWide(const char* label, const float* ref, const float* cand,
+                    std::size_t rows, std::size_t vocab, bool& failures) {
+  std::printf("VERIFY_ROWS %s per-row: ", label);
+  std::size_t bad = 0;
+  for (std::size_t r = 0; r < rows; ++r) {
+    double max_abs = 0.0;
+    std::size_t floats = 0;
+    const float* a = ref + r * vocab;
+    const float* b = cand + r * vocab;
+    if (std::memcmp(a, b, vocab * sizeof(float)) != 0) {
+      for (std::size_t i = 0; i < vocab; ++i) {
+        if (a[i] == b[i])
+          continue;
+        ++floats;
+        max_abs = std::max(max_abs, std::fabs(double(a[i]) - b[i]));
+      }
+      ++bad;
+    }
+    std::printf("r%zu=%.6g/%zu ", r, max_abs, floats);
+  }
+  std::printf("[%zu/%zu rows]\n", bad, rows);
+  failures |= bad != 0;
+  std::fflush(stdout);
+}
+
 void AuditVerifyRows(q::rocm::Executor& exec,
                      const gufo::tokenization::QwenTokenizer& tokenizer) {
   const auto& c = exec.config();
@@ -643,11 +673,21 @@ void AuditVerifyRows(q::rocm::Executor& exec,
   Require(!pattern.empty(), "empty rows-audit prompt pattern");
   std::printf(
       "VERIFY_ROWS config: vocab=%llu layers=%llu ssm_head_dim=%u "
-      "ssm_conv_kernel=%u ple_layer=%d\n",
+      "ssm_conv_kernel=%u ple_layer=%d hidden=%u hc_count=%u hc_low_rank=%u "
+      "attn_interval=%u num_heads=%u head_dim=%u experts=%u used=%u "
+      "expert_ff=%u shared_ff=%u\n",
       static_cast<unsigned long long>(c.vocab_size),
       static_cast<unsigned long long>(c.num_layers),
       static_cast<unsigned>(c.ssm_head_dim),
-      static_cast<unsigned>(c.ssm_conv_kernel), static_cast<int>(c.ple_layer));
+      static_cast<unsigned>(c.ssm_conv_kernel), static_cast<int>(c.ple_layer),
+      static_cast<unsigned>(c.hidden_size), static_cast<unsigned>(c.hc_count),
+      static_cast<unsigned>(c.hc_low_rank),
+      static_cast<unsigned>(c.full_attention_interval),
+      static_cast<unsigned>(c.num_heads), static_cast<unsigned>(c.head_dim),
+      static_cast<unsigned>(c.num_experts),
+      static_cast<unsigned>(c.num_experts_used),
+      static_cast<unsigned>(c.expert_ff),
+      static_cast<unsigned>(c.shared_expert_ff));
   std::fflush(stdout);
   // A chain's tokens: deterministic, distinct per item and width.
   const auto chain_tokens = [&](std::uint32_t item, std::uint32_t count) {
@@ -712,8 +752,9 @@ void AuditVerifyRows(q::rocm::Executor& exec,
     return session;
   };
 
-  // Solo sweep: kVerify within max_speculative, BLOCKED beyond it, kDecode
-  // diagnostic past the cap.
+  // Solo sweep: kVerify within max_speculative; beyond the cap the wide
+  // segmented path is the Stage 1 gate, with a report-only kDecode
+  // diagnostic alongside.
   const auto max_spec = exec.max_speculative();
   Require(max_spec >= 1, "rows audit needs a speculative width");
   for (std::uint32_t rows = 1; rows <= 16; ++rows) {
@@ -735,8 +776,8 @@ void AuditVerifyRows(q::rocm::Executor& exec,
           CompareLogitRows(baseline.data(), candidate.data(), rows, vocab),
           rows, failures);
     } else {
-      // Beyond the cap the pass is rejected before any launch; the wide
-      // segmented path that would run these rows is Increment 1's wiring.
+      // Beyond the cap kVerify rejects the pass before any launch; the
+      // wide segmented path below is the gate for these rows.
       const bool accepted =
           exec.Forward(*session, chain, n_logits, candidate.data(),
                        q::rocm::Executor::ForwardMode::kVerify, &error);
@@ -748,8 +789,8 @@ void AuditVerifyRows(q::rocm::Executor& exec,
           rows, max_spec, error.c_str());
       std::fflush(stdout);
       // The kDecode diagnostic: the solo tiled route, report-only. A
-      // rejection is not an audit failure (the wide decode path is
-      // Increment 1's wiring), so it reports and moves on.
+      // rejection is not an audit failure (the tiled route is bypassed by
+      // design), so it reports and moves on.
       restore(*session);
       char label[80];
       std::snprintf(label, sizeof(label), "solo-tiled R=%u (kDecode)", rows);
@@ -770,6 +811,23 @@ void AuditVerifyRows(q::rocm::Executor& exec,
                              "by design]");
         std::fflush(stdout);
       }
+    }
+    // Increment 1 Stage 1 gate: the wide segmented path verifies these
+    // rows (batch route for the shared projections, <=8-row decode-route
+    // segments for the per-item state). At or below the cap it is a single
+    // segment, so this also regression-gates the wide orchestration itself.
+    // Every logit row must match the serial baseline bit for bit.
+    restore(*session);
+    char wide_label[80];
+    std::snprintf(wide_label, sizeof(wide_label), "solo-wide R=%u", rows);
+    if (!exec.ForwardWide(*session, chain, &error) ||
+        !exec.SelectBatchLogits(0, rows, candidate.data(), &error)) {
+      failures = true;
+      std::printf("VERIFY_ROWS %s: FAILED (%s)\n", wide_label, error.c_str());
+      std::fflush(stdout);
+    } else {
+      ReportRowsWide(wide_label, baseline.data(), candidate.data(), rows, vocab,
+                     failures);
     }
   }
 
@@ -868,6 +926,7 @@ void AuditVerifyRows(q::rocm::Executor& exec,
       if (rows > max_spec) {
         // The verify side of this equality needs a kVerify pass, which the
         // cap rejects before any mutation — same blocker as the solo sweep.
+        // The wide segmented path gates those rows in the trials below.
         std::printf(
             "VERIFY_ROWS %s: BLOCKED (kVerify n=%u > max_speculative=%u)\n",
             label, rows, max_spec);
@@ -892,6 +951,68 @@ void AuditVerifyRows(q::rocm::Executor& exec,
         restore(*trial);
         if (!exec.Forward(*trial, chain, rows, nullptr,
                           q::rocm::Executor::ForwardMode::kVerify, &error))
+          return false;
+        std::fprintf(stderr, "  rollback\n");
+        if (!exec.Rollback(*trial, keep, &error, frontier.data()))
+          return false;
+        std::fprintf(stderr, "  candidate probe\n");
+        return exec.Forward(*trial, std::span(&probe, 1), 1, candidate.data(),
+                            q::rocm::Executor::ForwardMode::kDecode, &error);
+      };
+      bool ok = true;
+      std::string thrown;
+      try {
+        ok = attempt();
+      } catch (const std::exception& e) {
+        thrown = e.what();
+        ok = false;
+      }
+      if (!ok) {
+        failures = true;
+        std::printf("VERIFY_ROWS %s: FAILED (%s)\n", label,
+                    thrown.empty() ? error.c_str() : thrown.c_str());
+        std::fflush(stdout);
+        continue;
+      }
+      ReportRows(label,
+                 CompareLogitRows(baseline.data(), candidate.data(), 1, vocab),
+                 1, failures);
+    }
+  }
+  // Wide rollback trials (Increment 1 Stage 1): the segment-aware Rollback
+  // restores from three sources — the session's own snapshots (a keep inside
+  // the first segment), the next segment's executor-owned start state (a
+  // whole segment kept) and the segment's own snapshot rows (a keep inside a
+  // later segment). keep = 1, 8, 9 and 16 exercise all three plus the
+  // keep == n no-restore path at a two-segment (R = 9) and a full-width
+  // (R = 16) chain. SelectBatchLogits points VerificationLogits at the
+  // batch buffer so Rollback's frontier row is the kept row's logits.
+  for (const std::uint32_t rows : {9U, 16U}) {
+    for (const std::uint32_t keep : {1U, 8U, 9U, 16U}) {
+      if (keep > rows)
+        continue;
+      char label[80];
+      std::snprintf(label, sizeof(label), "wide rollback R=%u keep=%u", rows,
+                    keep);
+      std::fprintf(stderr, "PROBE %s\n", label);
+      const auto chain = chain_tokens(0, rows);
+      const std::int32_t probe = pattern[23U * keep % pattern.size()];
+      auto attempt = [&]() -> bool {
+        // Control first, on its own session; same session-isolation rule as
+        // the trials above (one trial per session, finding 2).
+        auto control = fresh();
+        restore(*control);
+        std::fprintf(stderr, "  serial control\n");
+        serial_rows(*control, std::span(chain).subspan(0, keep),
+                    baseline.data() + 16 * vocab);
+        if (!exec.Forward(*control, std::span(&probe, 1), 1, baseline.data(),
+                          q::rocm::Executor::ForwardMode::kDecode, &error))
+          return false;
+        auto trial = fresh();
+        restore(*trial);
+        if (!exec.ForwardWide(*trial, chain, &error))
+          return false;
+        if (!exec.SelectBatchLogits(0, rows, nullptr, &error))
           return false;
         std::fprintf(stderr, "  rollback\n");
         if (!exec.Rollback(*trial, keep, &error, frontier.data()))

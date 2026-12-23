@@ -930,6 +930,193 @@ void CheckVec4Epilogue(const Weights& w, const std::vector<float>& xn,
             << " differ\n";
 }
 
+// ---------------------------------------------------------------------------
+// Stage 1b divergence localization: the wide path's GDN/attention projections
+// at Qwen4's real geometry, with the Q4_1 decode copies the engine's default
+// GUFO_DECODE_COPY=balanced creates for Qwen4 (device_model.cpp:978-1098;
+// classes ssm_in, attn_qkv, shexp, lm_head, attn_out). The decode route
+// (Dense -> Dense(Q8Input), executor.cpp:1685-1697) serves <=8 rows from the
+// Q4_1 copy; DenseBatch serves >8 rows from the resident Q8_0 original,
+// ignoring w.decode_data (batch.cpp:726-750). This reproduces both routes
+// bitwise on the shapes Qwen4 actually copies (R=1..16) and validates the
+// proposed fix -- serving the copy in kDecodeRows chunks, the design
+// mmvq.hip.cpp:776-779 documents ("the copies serve wide rows through
+// kDecodeRows chunks"). Report-only: the current-route divergence is the
+// diagnosis target, not a gate.
+// ---------------------------------------------------------------------------
+struct ProjCase {
+  const char* name;
+  std::uint32_t rows;  ///< weight rows (per-token output width)
+  std::uint32_t cols;  ///< weight cols (per-token input width)
+  bool copy;           ///< engine creates a Q4_1 decode copy (Qwen4 default)
+  std::uint32_t seed;
+};
+
+void RunProjectionRoutes() {
+  // Qwen4-35B-A3B real shapes (device print, gpu_probe --rows-audit).
+  const ProjCase cases[] = {
+      {"ssm_in   (GDN input, 30 linear layers)", 12288, 2048, true,
+       0x51A10001U},
+      {"attn_qkv (attn input, 10 attn layers)", 9216, 2048, true, 0x51A10002U},
+      {"attn_out (attn output, 10 attn layers)", 2048, 4096, true, 0x51A10003U},
+      {"ssm_out   (GDN output, no copy)", 2048, 4096, false, 0x51A10004U},
+      {"shexp_down (shared-expert down)", 2048, 512, true, 0x51A10005U},
+      {"output / lm_head", 248320, 2048, true, 0x51A10006U},
+  };
+  std::cout << "Stage 1b: Qwen4 projection routes -- decode (Q4_1 copy) vs "
+               "DenseBatch>8 (Q8_0 original) vs fixed (copy chunked)\n";
+  for (const ProjCase& c : cases) {
+    const std::size_t blocks = std::size_t{c.rows} * c.cols / 32;
+    HipBuffer<std::uint8_t> orig{blocks * 34};
+    const std::vector<std::uint8_t> q8 = MakeQ8_0(c.rows, c.cols, c.seed);
+    CheckHip(hipMemcpy(orig.get(), q8.data(), q8.size(), hipMemcpyHostToDevice),
+             "upload q8_0");
+    HipBuffer<std::uint8_t> copy{blocks * 20 + 4096};  // + tail margin
+    if (c.copy) {
+      q::RequantQ8_0ToQ4_1(orig.get(), copy.get(), blocks, nullptr);
+      CheckHip(hipDeviceSynchronize(), "requant Q4_1");
+    }
+    const std::vector<float> x =
+        MakeValues(std::size_t{kMaxR} * c.cols, c.seed ^ 0x5A5AA5A5U, 0.5F);
+    HipBuffer<float> xin{std::size_t{kMaxR} * c.cols};
+    CheckHip(hipMemcpy(xin.get(), x.data(), x.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "upload input");
+    HipBuffer<std::uint8_t> xq8{
+        qfn_mmq_q8_1_bytes(kMaxR, static_cast<int>(c.cols))};
+    HipBuffer<float> base{std::size_t{kMaxR} * c.rows},
+        cand{std::size_t{kMaxR} * c.rows}, fix{std::size_t{kMaxR} * c.rows};
+    std::vector<float> base_h(base.bytes() / sizeof(float)),
+        cand_h(cand.bytes() / sizeof(float)),
+        fix_h(fix.bytes() / sizeof(float));
+
+    const auto quantize = [&](std::uint32_t n, bool pad) {
+      if (pad) {
+        const auto padded = (n + 7) / 8 * 8;
+        if (padded != n) {
+          CheckHip(
+              hipMemset(
+                  xq8.get() + qfn_mmq_q8_1_bytes(n, static_cast<int>(c.cols)),
+                  0, qfn_mmq_q8_1_bytes(padded - n, static_cast<int>(c.cols))),
+              "zero q8 padding");
+        }
+      }
+      RequireQ(qfn_mmq_quantize_q8_1(xin.get(), xq8.get(), static_cast<int>(n),
+                                     static_cast<int>(c.cols), nullptr),
+               "quantize");
+    };
+    const auto gemv = [&](const void* w, float* dst, std::uint32_t n, bool q4) {
+      RequireQ(q4 ? qfn_mmq_q4_1_dense_vec_preq(
+                        w, nullptr, xq8.get(), dst, static_cast<int>(c.rows),
+                        static_cast<int>(n), static_cast<int>(c.cols), nullptr)
+                  : qfn_mmq_q8_0_dense_vec_preq(
+                        w, nullptr, xq8.get(), dst, static_cast<int>(c.rows),
+                        static_cast<int>(n), static_cast<int>(c.cols), nullptr),
+               "dense GEMV");
+    };
+    // Bounded per-row diff over the first R rows is inlined in the loop below.
+    std::size_t cand_bad = 0, fix_bad = 0;
+    for (std::uint32_t cur_R = 1; cur_R <= kMaxR; ++cur_R) {
+      const std::uint32_t R = cur_R;
+      // Baseline: R independent 1-row decode-route runs (Dense -> Q8Input).
+      for (std::uint32_t r = 0; r < R; ++r) {
+        RequireQ(qfn_mmq_quantize_q8_1(xin.get() + std::size_t{r} * c.cols,
+                                       xq8.get(), 1, static_cast<int>(c.cols),
+                                       nullptr),
+                 "quantize row");
+        gemv(c.copy ? static_cast<const void*>(copy.get())
+                    : static_cast<const void*>(orig.get()),
+             base.get() + std::size_t{r} * c.rows, 1, c.copy);
+      }
+      if (R <= 8) {
+        // DenseBatch delegates to Dense: one multi-row GEMV on the decode
+        // source (the copy when present). The fixed route is identical here.
+        quantize(R, false);
+        gemv(c.copy ? static_cast<const void*>(copy.get())
+                    : static_cast<const void*>(orig.get()),
+             cand.get(), R, c.copy);
+        CheckHip(hipMemcpy(fix.get(), cand.get(), fix.bytes(),
+                           hipMemcpyDeviceToDevice),
+                 "copy fix");
+      } else {
+        quantize(R, true);
+        // Current DenseBatch >8: q8 preq chunks over the ORIGINAL weights.
+        for (std::uint32_t first = 0; first < R; first += 8) {
+          const auto count = std::min(8U, R - first);
+          const auto* input =
+              xq8.get() + qfn_mmq_q8_1_bytes(first, static_cast<int>(c.cols));
+          RequireQ(qfn_mmq_q8_0_dense_vec_preq(
+                       orig.get(), nullptr, input,
+                       cand.get() + std::size_t{first} * c.rows,
+                       static_cast<int>(c.rows), static_cast<int>(count),
+                       static_cast<int>(c.cols), nullptr),
+                   "batched q8 chunk");
+        }
+        // Fixed: kDecodeRows chunks over the COPY (q4_1), or the original
+        // when no copy exists (then identical to the current route).
+        const void* fw = c.copy ? static_cast<const void*>(copy.get())
+                                : static_cast<const void*>(orig.get());
+        for (std::uint32_t first = 0; first < R; first += 8) {
+          const auto count = std::min(8U, R - first);
+          const auto* input =
+              xq8.get() + qfn_mmq_q8_1_bytes(first, static_cast<int>(c.cols));
+          RequireQ(c.copy
+                       ? qfn_mmq_q4_1_dense_vec_preq(
+                             fw, nullptr, input,
+                             fix.get() + std::size_t{first} * c.rows,
+                             static_cast<int>(c.rows), static_cast<int>(count),
+                             static_cast<int>(c.cols), nullptr)
+                       : qfn_mmq_q8_0_dense_vec_preq(
+                             fw, nullptr, input,
+                             fix.get() + std::size_t{first} * c.rows,
+                             static_cast<int>(c.rows), static_cast<int>(count),
+                             static_cast<int>(c.cols), nullptr),
+                   "fixed chunk");
+        }
+      }
+      CheckHip(hipDeviceSynchronize(), "projection routes");
+      CheckHip(hipMemcpy(base_h.data(), base.get(),
+                         base_h.size() * sizeof(float), hipMemcpyDeviceToHost),
+               "download base");
+      CheckHip(hipMemcpy(cand_h.data(), cand.get(),
+                         cand_h.size() * sizeof(float), hipMemcpyDeviceToHost),
+               "download cand");
+      CheckHip(hipMemcpy(fix_h.data(), fix.get(), fix_h.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "download fix");
+      std::size_t d_cand = 0, d_fix = 0;
+      double worst = 0.0;
+      for (std::uint32_t r = 0; r < R; ++r) {
+        const float* pb = base_h.data() + std::size_t{r} * c.rows;
+        const float* pc = cand_h.data() + std::size_t{r} * c.rows;
+        const float* pf = fix_h.data() + std::size_t{r} * c.rows;
+        if (std::memcmp(pb, pc, std::size_t{c.rows} * sizeof(float)) != 0) {
+          ++d_cand;
+          for (std::uint32_t i = 0; i < c.rows; ++i)
+            if (pb[i] != pc[i])
+              worst = std::max(worst, std::fabs(static_cast<double>(pb[i]) -
+                                                static_cast<double>(pc[i])));
+        }
+        if (std::memcmp(pb, pf, std::size_t{c.rows} * sizeof(float)) != 0)
+          ++d_fix;
+      }
+      cand_bad += d_cand;
+      fix_bad += d_fix;
+      std::cout << "    R=" << R
+                << ": current=" << (d_cand == 0 ? "exact" : "DIFFERS") << " ("
+                << d_cand << "/" << R << " rows"
+                << (d_cand == 0 ? "" : ", max_abs " + std::to_string(worst))
+                << ")  fixed=" << (d_fix == 0 ? "exact" : "DIFFERS") << " ("
+                << d_fix << "/" << R << ")\n";
+    }
+    std::cout << "    => " << c.name << ": current route "
+              << (cand_bad == 0 ? "exact at all widths"
+                                : "DIVERGES above 8 rows")
+              << "; fixed (copy chunked) "
+              << (fix_bad == 0 ? "exact at all widths" : "DIVERGES") << "\n";
+  }
+}
+
 std::size_t RunWidths() {
   const std::uint32_t parts = q::HcInjectParts(kHidden);
   const Inputs in(parts);
@@ -984,6 +1171,10 @@ std::size_t RunWidths() {
 
 int main() {
   try {
+    // Stage 1b diagnostic (report-only): Qwen4 projection routes vs the
+    // Q4_1 decode copies the engine's default creates. Runs first so its
+    // findings print even if the width gate below were to fail.
+    RunProjectionRoutes();
     const std::size_t failures = RunWidths();
     if (failures != 0) {
       std::cerr << "batch route rows depend on the pass width (" << failures
