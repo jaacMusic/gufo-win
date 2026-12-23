@@ -291,6 +291,18 @@ public:
   /// Caps max_copy_rows() before any session is created, so the wide
   /// rollback rows fit beside the sessions.
   void LimitCopyRows(std::uint32_t rows) noexcept { copy_rows_cap_ = rows; }
+  /// Verifies one MTP session's chain of 1..max_copy_rows() rows as
+  /// consecutive decode-route segments of at most kDecodeRows rows: shared
+  /// projections span the whole chain through the batch route, every
+  /// per-item state kernel runs per segment, and Rollback restores the
+  /// segment state. Logit rows stay in the batch buffer until
+  /// SelectBatchLogits is called.
+  [[nodiscard]] bool ForwardWide(Session& session,
+                                 std::span<const std::int32_t> tokens,
+                                 std::string* error_msg) const {
+    const BatchItem item{&session, tokens, true};
+    return ForwardBatchImpl(std::span(&item, 1), true, error_msg);
+  }
   /// Moves kept trunk hidden row `row` to row 0 (the draft block caught up
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,

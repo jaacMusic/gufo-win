@@ -725,22 +725,39 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   }
   if (!QuantizeBatch(x, rows, w.cols, error))
     return false;
+  // The <=8 decode route serves the Q4_1 decode copy (Dense -> Dense(Q8Input),
+  // executor.cpp:1685-1697). Above eight rows the same weights must serve, or
+  // the batch verifies against a different (lossy-requantized) projection than
+  // the lone session. The q4_1 GEMV caps at eight tokens per launch
+  // (mul_mat_vec_q4_1_dispatch, mmvq.hip.cpp:784), so a copy forces 8-row
+  // chunks; without one the Q8_0 path is unchanged.
+  const bool use_copy =
+      w.decode_data != nullptr && w.decode_type == core::GgmlType::kQ4_1;
   const auto project = [&](std::uint32_t first, std::uint32_t count) {
     const auto* input = static_cast<const std::uint8_t*>(s_.x_q8t) +
                         qfn_mmq_q8_1_bytes(first, w.cols);
-    return qfn_mmq_q8_0_dense_vec_preq(
-               w.data, nullptr, input,
-               out + static_cast<std::size_t>(first) * w.rows, w.rows, count,
-               w.cols, stream_) == 0 ||
-           Fail(error, "batched Q8 projection failed");
+    const int status = use_copy
+                           ? qfn_mmq_q4_1_dense_vec_preq(
+                                 w.decode_data, nullptr, input,
+                                 out + static_cast<std::size_t>(first) * w.rows,
+                                 w.rows, count, w.cols, stream_)
+                           : qfn_mmq_q8_0_dense_vec_preq(
+                                 w.data, nullptr, input,
+                                 out + static_cast<std::size_t>(first) * w.rows,
+                                 w.rows, count, w.cols, stream_);
+    return status == 0 || Fail(error, "batched Q8 projection failed");
   };
   if (w.rows == 320 && w.cols == 10240) {
-    const auto full = rows / kDecodeRows * kDecodeRows;
+    // A copy caps the span at eight rows (the q4_1 launch limit); the Q8_0
+    // path keeps its exact-8 split plus remainder.
+    const auto full = use_copy ? std::min(rows, kDecodeRows)
+                               : rows / kDecodeRows * kDecodeRows;
     return project(0, full) && (full == rows || project(full, rows - full));
   }
   // Three matrix tiles help 33–48 rows; four tiles cost more than two
-  // 32-row launches. Small outputs with long K sweeps stay at eight.
-  const auto chunk = w.cols == 2560 && w.rows >= 8192
+  // 32-row launches. Small outputs with long K sweeps stay at eight. A decode
+  // copy forces eight-row chunks regardless (the q4_1 launch limit).
+  const auto chunk = !use_copy && w.cols == 2560 && w.rows >= 8192
                          ? (rows > 32 && rows <= 48 ? 48U : 32U)
                          : kDecodeRows;
   for (std::uint32_t r = 0; r < rows; r += chunk) {
