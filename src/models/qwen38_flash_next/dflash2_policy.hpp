@@ -12,31 +12,43 @@
 #include <cstdint>
 
 #include "src/models/qwen38_flash_next/dflash2.hpp"
+namespace gufo::models::qwen38_flash_next {
+
 /// Cycle timings (ms) and acceptance priors of Qwen4-35B-A3B with its
 /// DFlash2 drafter, measured on gfx1151 (upstream traits.cpp).
 struct Dflash2PolicyTable {
   std::array<double, 9> one{}, base{};
   std::array<double, 3> slope{};
+  /// What a pass of several sessions adds each time its rows pass a multiple
+  /// of eight, where its launches split.
+  double step = 0;
   double draft = 0, draft_per_session = 0;
   std::array<double, 14> greedy_prior{}, sampled_prior{};
   bool long_run_rate = false;
 };
 
+// RadixArk's DFlash2 drafter (Q4_K_M), gfx1151, UD-Q4_K_XL target (upstream
+// traits.cpp, measured 2026-12-22/23). One session's costs are the mean
+// cycles of served requests at short context (2,500 cycles, adaptive widths):
+// 17.0, 18.9, 20.7, 22.4, 24.3, 26.1, 27.6 and 29.7 ms for 1..8 rows, 1.6 ms
+// of them the drafter's pass. Several sessions' costs fit 5,400 served cycles
+// of 2, 3, 4, 6 and 8 users (rms 0.3-0.9 ms); 5 and 7 are interpolated.
+// Priors measured with every draft verified: 20 prompts (chat, code, maths,
+// tool calls; English, German and Spanish) x 320 tokens, thinking on and off,
+// greedy and at the default sampling of each mode.
 inline constexpr Dflash2PolicyTable kDflash2Policy{
-    .one = {0.0, 17.52, 20.46, 23.37, 26.10, 28.74, 31.19, 34.11, 37.99},
-    .base = {0.0, 17.520, 25.947, 29.607, 36.038, 42.525, 47.459, 52.394,
-             52.948},
-    .slope = {2.661, 2.495, 2.301},
-    .draft = 1.80,
+    .one = {0.0, 15.4, 17.3, 19.1, 20.8, 22.7, 24.5, 26.0, 28.1},
+    .base = {0.0, 15.4, 19.3, 23.3, 26.9, 30.0, 32.7, 36.5, 40.2},
+    .slope = {1.8, 1.6, 1.65},
+    .step = 2.5,
+    .draft = 1.6,
     .draft_per_session = 0.49,
-    .greedy_prior = {0.05, 0.08, 0.08, 0.21, 0.26, 0.35, 0.46, 0.55, 0.66, 0.80,
-                     0.84, 0.92, 0.97, 0.994},
-    .sampled_prior = {0.20, 0.20, 0.20, 0.30, 0.33, 0.41, 0.46, 0.50, 0.61,
-                      0.72, 0.81, 0.81, 0.86, 0.91},
+    .greedy_prior = {0.10, 0.10, 0.17, 0.25, 0.36, 0.45, 0.53, 0.63, 0.72, 0.83,
+                     0.91, 0.95, 0.97, 0.995},
+    .sampled_prior = {0.14, 0.14, 0.21, 0.29, 0.37, 0.43, 0.49, 0.60, 0.69,
+                      0.81, 0.89, 0.94, 0.97, 0.995},
     .long_run_rate = true,
 };
-
-namespace gufo::models::qwen38_flash_next {
 
 /// P(accepted | the drafter's probability), as running counts that start
 /// from a measured prior. Tenths below 0.9, then bins by how close to 1.
@@ -119,8 +131,10 @@ class Dflash2Costs {
 public:
   static constexpr int kMaxRows = 64;
   explicit Dflash2Costs(const Dflash2PolicyTable& table) : t_(&table) {}
+  /// Without `stepped` the table's step is spread over the rows, for a search
+  /// that ends at the first row that does not pay.
   [[nodiscard]] double Verify(int rows, std::uint32_t context = 0,
-                              int sessions = 1) const {
+                              int sessions = 1, bool stepped = true) const {
     sessions = std::clamp(sessions, 1, 8);
     rows = std::max(rows, sessions);
     double ms;
@@ -129,7 +143,9 @@ public:
     } else {
       // sessions x one row, then the per-row slope of a batch
       const double slope = t_->slope[sessions <= 3 ? 0 : sessions == 4 ? 1 : 2];
-      ms = t_->base[sessions] + slope * (rows - sessions);
+      ms = t_->base[sessions] + slope * (rows - sessions) +
+           t_->step * (stepped ? (rows - 1) / 8 - (sessions - 1) / 8
+                               : (rows - sessions) / 8.0);
     }
     const double k = std::min<double>(context, 262144) / 4096.0;
     ms += k * (0.1 * sessions + 0.02 * (rows - sessions));
@@ -234,6 +250,100 @@ private:
                                         lookahead)
              : ChooseDflash2Width(p, n, cal, costs, context, costs.Draft(1),
                                   lookahead);
+}
+
+/// Widths of a batched cycle (several sessions in one verification pass):
+/// rows go one at a time to the session whose next draft is the most likely
+/// to survive, and the row count that maximises E[emitted] / (draft +
+/// Verify(rows)) is kept. `fixed_rows` rows of `fixed_sessions` other
+/// sessions share the pass (each counted as one emitted token). Without
+/// `lookahead` (a sampled session takes part) the first row that does not
+/// raise the rate ends the search, as in ChooseDflash2Width.
+/// `copies[i]` (default 1) sessions share session i's history and drafts
+/// (identical requests arriving together): each of its drafts takes that many
+/// rows, so the copies keep one width and stay in lockstep.
+inline void ChooseDflash2BatchWidths(
+    int sessions, const float* const* p, const int* n,
+    const Dflash2Calibration* const* cal, const Dflash2Costs& costs,
+    std::uint32_t context, double draft_ms, bool lookahead, int* w,
+    int fixed_rows = 0, int fixed_sessions = 0, const int* copies = nullptr) {
+  const auto copy = [&](int i) { return copies ? copies[i] : 1; };
+  int all = fixed_sessions;
+  for (int i = 0; i < sessions; ++i)
+    all += copy(i);
+  std::array<double, 8> survive{};
+  std::array<int, 8> at{};
+  std::array<int, Dflash2Costs::kMaxRows + 1> order{};
+  for (int i = 0; i < sessions; ++i) {
+    survive[i] = 1;
+    w[i] = 0;
+  }
+  int rows = all - fixed_sessions + fixed_rows;
+  double expect = rows;
+  double best_rate =
+      expect / (draft_ms + costs.Verify(rows, context, all, lookahead));
+  int steps = 0, best_steps = 0;
+  for (;;) {
+    int pick = -1;
+    double gain = 0;
+    for (int i = 0; i < sessions; ++i) {
+      if (at[i] >= n[i] || rows + copy(i) > Dflash2Costs::kMaxRows)
+        continue;
+      const double g = survive[i] * cal[i]->Estimate(p[i][at[i]]);
+      if (pick < 0 || g > gain) {
+        pick = i;
+        gain = g;
+      }
+    }
+    if (pick < 0)
+      break;
+    survive[pick] *= cal[pick]->Estimate(p[pick][at[pick]]);
+    ++at[pick];
+    order[steps++] = pick;
+    rows += copy(pick);
+    expect += gain * copy(pick);
+    const double rate =
+        expect / (draft_ms + costs.Verify(rows, context, all, lookahead));
+    if (rate > best_rate) {
+      best_rate = rate;
+      best_steps = steps;
+    } else if (!lookahead) {
+      break;
+    }
+  }
+  for (int s = 0; s < best_steps; ++s)
+    ++w[order[s]];
+}
+
+/// Groups `items` into classes of duplicates (`same(a, b)`), in order of
+/// first appearance: slot[i] is item i's class, leader[k] the first member of
+/// class k and copies[k] its size. Returns the number of classes.
+template<typename Same>
+int GroupDflash2Copies(int items, Same&& same, int* leader, int* slot,
+                       int* copies) {
+  int classes = 0;
+  for (int i = 0; i < items; ++i) {
+    int k = 0;
+    while (k < classes && !same(leader[k], i))
+      ++k;
+    slot[i] = k;
+    if (k < classes) {
+      ++copies[k];
+      continue;
+    }
+    leader[classes] = i;
+    copies[classes++] = 1;
+  }
+  return classes;
+}
+
+/// Whether two proposals drafted the same block after the same anchor.
+[[nodiscard]] inline bool SameDflash2Drafts(const Dflash2::Request& x,
+                                            const Dflash2::Request& y) {
+  return x.anchor == y.anchor && x.n == y.n &&
+         std::equal(x.tokens.begin(), x.tokens.begin() + x.n,
+                    y.tokens.begin()) &&
+         std::equal(x.top.begin(), x.top.begin() + x.n, y.top.begin());
 }
 
 }  // namespace gufo::models::qwen38_flash_next

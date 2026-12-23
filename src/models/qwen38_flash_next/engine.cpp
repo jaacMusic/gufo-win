@@ -1540,19 +1540,23 @@ void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
 
 void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
                              std::vector<PendingDecode>& pending) {
-  // shortcut: every session takes the width it takes alone; the greedy
-  // sessions' joint row planning (ChooseDflash2BatchWidths) is not ported.
   std::array<Dflash2::Request, Dflash2::kMaxSessions> rq{};
   std::array<std::size_t, Dflash2::kMaxSessions> who{};
   int n = 0;
+  int fixed_rows = 0, fixed_sessions = 0;
   for (std::size_t i = 0; i < requests.size() && i < pending.size(); ++i) {
     auto& p = pending[i];
     auto& session = *requests[i].session;
-    if (!p.d2 || p.chain.empty())
+    if (p.chain.empty())
       continue;
-    if (p.chain.size() != 1 || p.width < 2 || session.session_->Cancelled()) {
-      p.width = static_cast<std::uint32_t>(p.chain.size());
-      p.speculative = p.chain.size() > 1;
+    if (!p.d2 || p.chain.size() != 1 || p.width < 2 ||
+        session.session_->Cancelled()) {
+      if (p.d2) {  // nothing to propose: the chain stays as it is
+        p.width = static_cast<std::uint32_t>(p.chain.size());
+        p.speculative = p.chain.size() > 1;
+      }
+      fixed_rows += static_cast<int>(p.chain.size());
+      ++fixed_sessions;
       continue;
     }
     who[n] = i;
@@ -1561,19 +1565,80 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
   }
   if (n == 0)
     return;
+  // shortcut: draft-vocabulary (subset) requests are dormant here (the target
+  // prefix is 0), so one whole-head pass serves every session's candidates
+  // exactly as when its session drafts alone.
   requests.front().session->model_->dflash_->Propose(
       requests.front().session->model_->executor_->stream(),
       std::span(rq).first(static_cast<std::size_t>(n)));
+  // A seeded session's width depends on its own drafts alone, as when it
+  // decodes alone: it then replays the same text in any batch. Its rows are
+  // fixed rows of the other sessions' joint widths. Without a seed a sampled
+  // session is planned jointly too: priced as if it decoded alone, a draft
+  // costs a batch about twice what it returns at the margin.
+  std::array<int, Dflash2::kMaxSessions> widths{}, shared{};
+  int joint = 0;
+  bool draws = false;
+  for (int g = 0; g < n; ++g) {
+    const auto& p = pending[who[g]];
+    if (!p.sampled || requests[who[g]].sampler->config().seed < 0) {
+      draws |= p.sampled;
+      shared[joint++] = g;
+      continue;
+    }
+    // The rule it takes alone, with its own calibration and rate.
+    const auto& own = *requests[who[g]].session;
+    widths[g] = ChooseDflash2SessionWidth(rq[g].top.data(), rq[g].n,
+                                          own.d2_cal_sampled_, own.d2_costs_,
+                                          own.d2_rate_sampled_, p.base, false);
+    fixed_rows += 1 + widths[g];
+    ++fixed_sessions;
+  }
+  if (joint != 0) {
+    // Greedy sessions with the same history and drafts (identical requests
+    // arriving together) are planned as one, at the calibration of the
+    // first: copies on slots with different histories would otherwise take
+    // different widths and stop sharing their work (#2170).
+    std::array<const float*, Dflash2::kMaxSessions> conf{};
+    std::array<int, Dflash2::kMaxSessions> count{}, joint_widths{}, copies{},
+        leader{}, slot{};
+    std::array<const Dflash2Calibration*, Dflash2::kMaxSessions> cal{};
+    const auto session_of = [&](int j) -> const Session& {
+      return *requests[who[shared[j]]].session;
+    };
+    const int planned = GroupDflash2Copies(
+        joint,
+        [&](int a, int b) {
+          const auto& x = session_of(a);
+          const auto& y = session_of(b);
+          return !pending[who[shared[a]]].sampled &&
+                 !pending[who[shared[b]]].sampled &&
+                 SameDflash2Drafts(rq[shared[a]], rq[shared[b]]) &&
+                 std::ranges::equal(x.tokens_, y.tokens_);
+        },
+        leader.data(), slot.data(), copies.data());
+    std::uint32_t context = 0;
+    for (int j = 0; j < joint; ++j)
+      context = std::max<std::uint32_t>(context, pending[who[shared[j]]].base);
+    for (int k = 0; k < planned; ++k) {
+      const int g = shared[leader[k]];
+      conf[k] = rq[g].top.data();
+      count[k] = rq[g].n;
+      auto& own = *requests[who[g]].session;
+      cal[k] = pending[who[g]].sampled ? &own.d2_cal_sampled_ : &own.d2_cal_;
+    }
+    const Dflash2Costs& costs = requests[who[shared[0]]].session->d2_costs_;
+    ChooseDflash2BatchWidths(planned, conf.data(), count.data(), cal.data(),
+                             costs, context, costs.Draft(n), !draws,
+                             joint_widths.data(), fixed_rows, fixed_sessions,
+                             copies.data());
+    for (int j = 0; j < joint; ++j)
+      widths[shared[j]] = joint_widths[slot[j]];
+  }
   for (int g = 0; g < n; ++g) {
     auto& session = *requests[who[g]].session;
-    auto& p = pending[who[g]];
-    const int w = ChooseDflash2SessionWidth(
-        rq[g].top.data(), rq[g].n,
-        p.sampled ? session.d2_cal_sampled_ : session.d2_cal_,
-        session.d2_costs_,
-        p.sampled ? session.d2_rate_sampled_ : session.d2_rate_, p.base,
-        !p.sampled);
-    session.D2Append(p, rq[g], w, requests[who[g]].stop_at_eos);
+    session.D2Append(pending[who[g]], rq[g], widths[g],
+                     requests[who[g]].stop_at_eos);
   }
 }
 
