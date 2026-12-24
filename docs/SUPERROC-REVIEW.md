@@ -242,6 +242,17 @@ Evaluated, not implemented:
   No critical gap versus Super Roc; no code change warranted - the optional
   constant-time key compare was declined as over-engineering for a safe,
   documented pattern.
+- **Item 9** (SPEC_CTRL draft-length controller): evaluated 2026-12-24 - do
+  not adopt; keep our acceptance-history `MtpLengthController`
+  (`mtp_policy.hpp`/`mtp_costs.hpp`). Super Roc's `SUPERROC_SPEC_CTRL` is a
+  wall-clock cost model (`SpecCostPrior` v1/per_row/c0/per_draft) needing a
+  manually measured prior per routed-expert count and disabling itself when
+  none exists, so it is inactive on Qwen4-35B-A3B (8 experts; the only default
+  is the 7-expert seat numbers) and gated to single-request greedy MTP (no
+  DFlash2, no batching). Ours is already cost-aware (models C8 cycles vs
+  expected accepted-token return) but self-tunes from committed acceptance
+  history, is deterministic, and is robust to the timing noise item 1's GPU
+  validation just exposed in a cost/timing router. Not worth the prior burden.
 
 Scoped, awaiting context or measurement windows (ranked order):
 
@@ -255,9 +266,6 @@ Scoped, awaiting context or measurement windows (ranked order):
   and our serve is stateless per request (the continuation cache is a token-prefix
   KV cache, not conversation-aware), so matching Super Roc needs a server-side
   reasoning store or cache-integrated re-injection - a design decision.
-- **Item 9** SPEC_CTRL evaluation: on Qwen4 their controller leaves length
-  unchanged; the value is the Flash-Next tuned tier. Evaluate against
-  `mtp_policy.hpp`/`mtp_costs.hpp` before porting.
 - **Item 11** ROUND_OVERLAP: our lookup reads are synchronous in DecodeStep;
   overlap needs threading changes - measure first.
 - **Item 4** in-prompt checkpoint grid: medium engine surgery (one-pass long
