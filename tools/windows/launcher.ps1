@@ -41,6 +41,11 @@ param(
   # --mtp-model). Only models that carry them; Qwen4 needs the sidecar.
   # Mutually exclusive with -MtpModel.
   [switch]$MtpInModel,
+  # Draft scheme for this launch: "" = the launcher's own choice (MTP for
+  # Qwen4, DFlash2 where the family has one); "dflash" = the model's DFlash2
+  # drafter sidecar (Qwen4-35B-A3B). Console-settable via its Draft field.
+  [ValidateSet("", "mtp", "dflash")]
+  [string]$DraftSel = "",
   # Looped recurrent-depth adapter (gufo --loop-adapter): ckpt_final.safetensors
   # with its JSON sidecar beside it. 0 passes = the checkpoint's num_passes.
   [string]$LoopAdapter = "",
@@ -179,9 +184,20 @@ function Get-Option($Target) {
     "muse" { $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "DFlash2" } }
     "a3b" {
       if ($Target.Arch -eq "qwen4exp") {
-        # The in-file nextn block is not enough: serve requires --mtp-model.
-        $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1
-        if ($draft) { $draftKind = "MTP" }
+        if ($DraftSel -eq "dflash") {
+          # Qwen4-35B-A3B also runs DFlash2 drafters (the console's Draft
+          # field); the drafter is a companion GGUF like Muse's.
+          $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1
+          if ($draft) { $draftKind = "DFlash2" }
+          else {
+            Write-Host "no DFlash2 drafter for $($Target.Name): put a DFlash2 Q8_0/Q4_K_M GGUF in the model's DFLASH folder (hf download mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF dflash2-Qwen4-35B-A3B-Q8_0.gguf)" -ForegroundColor Red
+            exit 1
+          }
+        } else {
+          # The in-file nextn block is not enough: serve requires --mtp-model.
+          $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1
+          if ($draft) { $draftKind = "MTP" }
+        }
       } elseif ($Target.HasMtp) { $draftKind = "MTP" }
       else {
         $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1
@@ -220,8 +236,9 @@ if ($MtpModel) {
   foreach ($o in $options) {
     $o.Draft = [pscustomobject]@{ Path = $mtpFile.FullName; FileName = $mtpFile.Name; Bytes = $mtpFile.Length }
     # Muse drafts are DFlash2 heads, not MTP - the family switch in New-Plan
-    # emits --dflash-model for them regardless of this kind.
-    $o.DraftKind = if ($o.Target.Family -eq "muse") { "DFlash2" } else { "MTP" }
+    # emits --dflash-model for them regardless of this kind. The same holds
+    # for a Qwen4 launch pinned to its DFlash2 drafter (-DraftSel dflash).
+    $o.DraftKind = if ($o.Target.Family -eq "muse" -or $DraftSel -eq "dflash") { "DFlash2" } else { "MTP" }
   }
 }
 # The console can ask for the MTP layers inside the model GGUF instead of a
@@ -229,6 +246,7 @@ if ($MtpModel) {
 # trunk file itself (a3b/qwen4exp), so name the trunk as the head. fn has none.
 if ($MtpInModel) {
   if ($MtpModel) { Write-Host "-MtpInModel and -MtpModel are mutually exclusive" -ForegroundColor Red; exit 1 }
+  if ($DraftSel -eq "dflash") { Write-Host "-MtpInModel and -DraftSel dflash are mutually exclusive" -ForegroundColor Red; exit 1 }
   foreach ($o in $options) {
     if ($o.Target.Family -ne "a3b" -or -not $o.Target.HasMtp) {
       Write-Host "no in-model MTP layers: $($o.Target.Name) needs an MTP sidecar" -ForegroundColor Red; exit 1
