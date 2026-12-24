@@ -37,12 +37,17 @@ enum class TextSpeculativeBackend : std::uint8_t {
   kDisabled,
   kDFlash,
   kDSpark,
-  kMtp,  ///< Qwen MTP draft block
+  kMtp,    ///< Qwen MTP draft block
+  kTimed,  ///< Qwen4: route solo cycles between resident MTP + DFlash2
 };
 
 struct TextSpeculativeConfig {
   TextSpeculativeBackend backend{TextSpeculativeBackend::kDisabled};
   std::string draft_model_path;
+  /// kTimed only: the second resident drafter. serve.cpp stores the MTP
+  /// sidecar in draft_model_path and the DFlash2 file here; qwen4exp timed
+  /// routing loads both (qwen38_flash_next::ModelOptions::timed_routing).
+  std::string timed_other_draft_path;
   std::uint32_t max_draft_tokens{7};
   std::uint32_t min_draft_tokens{1};
   speculative::DFlashDraftPolicy dflash_policy{

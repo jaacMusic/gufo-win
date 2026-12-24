@@ -3112,11 +3112,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kMtp &&
-        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+        speculative_config.backend != TextSpeculativeBackend::kDFlash &&
+        speculative_config.backend != TextSpeculativeBackend::kTimed) {
       SetError(error,
-               "Qwen3.8-Flash-Next HTTP models support only MTP or DFlash2 "
-               "speculative decoding (--speculative mtp --mtp-model, or "
-               "--speculative dflash2 --dflash-model)");
+               "Qwen3.8-Flash-Next HTTP models support only MTP, DFlash2 or "
+               "timed drafter routing (--speculative mtp --mtp-model, "
+               "--speculative dflash2 --dflash-model, or --speculative timed "
+               "with both)");
       return false;
     }
     if (speculative_config.backend == TextSpeculativeBackend::kDFlash &&
@@ -3130,6 +3132,14 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         speculative_config.draft_model_path.empty()) {
       SetError(error,
                "Qwen3.8-Flash-Next MTP HTTP decoding requires --mtp-model");
+      return false;
+    }
+    if (speculative_config.backend == TextSpeculativeBackend::kTimed &&
+        (speculative_config.draft_model_path.empty() ||
+         speculative_config.timed_other_draft_path.empty())) {
+      SetError(error,
+               "Qwen3.8-Flash-Next timed drafter routing requires both "
+               "--mtp-model and --dflash-model");
       return false;
     }
     if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
@@ -3152,13 +3162,18 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     auto flash_options = models::qwen38_flash_next::ModelOptions{
         .max_context = max_context,
         .mtp_model_path =
-            speculative_config.backend == TextSpeculativeBackend::kMtp
+            speculative_config.backend == TextSpeculativeBackend::kMtp ||
+                    speculative_config.backend == TextSpeculativeBackend::kTimed
                 ? speculative_config.draft_model_path
                 : std::string{},
         .dflash_model_path =
-            speculative_config.backend == TextSpeculativeBackend::kDFlash
+            speculative_config.backend == TextSpeculativeBackend::kTimed
+                ? speculative_config.timed_other_draft_path
+            : speculative_config.backend == TextSpeculativeBackend::kDFlash
                 ? speculative_config.draft_model_path
                 : std::string{},
+        .timed_routing =
+            speculative_config.backend == TextSpeculativeBackend::kTimed,
         .max_draft_tokens = speculative_config.max_draft_tokens,
         .vision_model_path = vision_model_path,
         .decode_concurrency = static_cast<std::uint32_t>(
@@ -3205,7 +3220,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     }
     if (DiskCacheEnabled(resolved_disk_cache_config) &&
         (speculative_config.backend == TextSpeculativeBackend::kMtp ||
-         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
+         speculative_config.backend == TextSpeculativeBackend::kDFlash ||
+         speculative_config.backend == TextSpeculativeBackend::kTimed) &&
         resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
         !FingerprintArtifactFile(
             "Qwen3.8-Flash-Next draft model",
@@ -3625,11 +3641,12 @@ bool InferenceBackend::load(
   }
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
       speculative_config.backend != TextSpeculativeBackend::kDFlash &&
+      speculative_config.backend != TextSpeculativeBackend::kTimed &&
       (speculative_config.backend != TextSpeculativeBackend::kMtp ||
        !model->HasMtp())) {
     SetError(error,
-             "Flash-Next serving supports MTP (requires its draft sidecar) "
-             "or DFlash2 speculative decoding");
+             "Flash-Next serving supports MTP (requires its draft sidecar), "
+             "DFlash2, or timed drafter routing speculative decoding");
     return false;
   }
   if (speculative_config.backend == TextSpeculativeBackend::kDFlash &&
@@ -3650,7 +3667,8 @@ bool InferenceBackend::load(
   if (DiskCacheEnabled(disk_cache_config) &&
       (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
        ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
-         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
+         speculative_config.backend == TextSpeculativeBackend::kDFlash ||
+         speculative_config.backend == TextSpeculativeBackend::kTimed) &&
         !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
        disk_cache_config.capacity_bytes == 0)) {
     SetError(error,
@@ -3662,12 +3680,14 @@ bool InferenceBackend::load(
     auto new_state = std::make_shared<Impl::State>();
     auto runner = std::make_shared<QwenFlashNextTextRunner>(
         std::move(model), max_context,
-        speculative_config.backend == TextSpeculativeBackend::kMtp,
+        speculative_config.backend == TextSpeculativeBackend::kMtp ||
+            speculative_config.backend == TextSpeculativeBackend::kTimed,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint,
         speculative_config.mtp_drafting,
-        speculative_config.backend == TextSpeculativeBackend::kDFlash);
+        speculative_config.backend == TextSpeculativeBackend::kDFlash ||
+            speculative_config.backend == TextSpeculativeBackend::kTimed);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     // This overload has no vision model; the load() that takes one sets it.

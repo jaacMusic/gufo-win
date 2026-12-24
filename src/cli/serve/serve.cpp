@@ -805,7 +805,7 @@ void PrintServeHelp(std::string_view program_name,
 
     // Speculative & Hardware
     parser.AddOption("", "--speculative", "MODE",
-                     "HTTP draft backend: dspark, dflash2, mtp, or off",
+                     "HTTP draft backend: dspark, dflash2, mtp, timed, or off",
                      "Speculative", &speculative_backend);
     parser.AddOption("", "--spec-mode", "MODE",
                      "Speculative mode: off, or target to keep the MTP "
@@ -1340,9 +1340,10 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption("", "--preserve-thinking", "MODE",
                          "Replay prior reasoning: on, off, or auto",
                          "Reasoning Defaults", &preserve_thinking);
-    llm_parser.AddOption("", "--speculative", "MODE",
-                         "HTTP draft backend: dspark, dflash2, mtp, or off",
-                         "Speculative", &speculative_backend);
+    llm_parser.AddOption(
+        "", "--speculative", "MODE",
+        "HTTP draft backend: dspark, dflash2, mtp, timed, or off",
+        "Speculative", &speculative_backend);
     llm_parser.AddOption("", "--spec-mode", "MODE",
                          "Speculative mode: off, or target to keep the MTP "
                          "state resident without drafting (Flash-Next)",
@@ -1525,6 +1526,8 @@ int RunServe(std::span<const char* const> args) {
       speculative_config.backend = server::TextSpeculativeBackend::kDSpark;
     } else if (speculative_backend == "mtp") {
       speculative_config.backend = server::TextSpeculativeBackend::kMtp;
+    } else if (speculative_backend == "timed") {
+      speculative_config.backend = server::TextSpeculativeBackend::kTimed;
     } else {
       std::cerr << "Error: speculative backend '" << speculative_backend
                 << "' is not supported by the HTTP server\n";
@@ -1532,7 +1535,9 @@ int RunServe(std::span<const char* const> args) {
     }
     try {
       if (!draft_policy.empty() &&
-          speculative_config.backend != server::TextSpeculativeBackend::kDFlash)
+          speculative_config.backend !=
+              server::TextSpeculativeBackend::kDFlash &&
+          speculative_config.backend != server::TextSpeculativeBackend::kTimed)
         throw std::invalid_argument("--draft-policy requires DFlash2");
       speculative_config.dflash_policy =
           speculative::ParseDFlashDraftPolicy(draft_policy);
@@ -1546,12 +1551,24 @@ int RunServe(std::span<const char* const> args) {
                    "--min-draft-tokens 1; bound blocks with --draft-tokens\n";
       return 2;
     }
-    speculative_config.draft_model_path =
-        speculative_config.backend == server::TextSpeculativeBackend::kDSpark
-            ? dspark_model_path
-        : speculative_config.backend == server::TextSpeculativeBackend::kMtp
-            ? mtp_model_path
-            : dflash_model_path;
+    if (speculative_config.backend == server::TextSpeculativeBackend::kTimed &&
+        (mtp_model_path.empty() || dflash_model_path.empty() ||
+         min_draft_tokens != 1)) {
+      std::cerr << "Error: timed drafter routing requires --mtp-model, "
+                   "--dflash-model and --min-draft-tokens 1\n";
+      return 2;
+    }
+    if (speculative_config.backend == server::TextSpeculativeBackend::kTimed) {
+      speculative_config.draft_model_path = mtp_model_path;
+      speculative_config.timed_other_draft_path = dflash_model_path;
+    } else {
+      speculative_config.draft_model_path =
+          speculative_config.backend == server::TextSpeculativeBackend::kDSpark
+              ? dspark_model_path
+          : speculative_config.backend == server::TextSpeculativeBackend::kMtp
+              ? mtp_model_path
+              : dflash_model_path;
+    }
     speculative_config.max_draft_tokens =
         static_cast<std::uint32_t>(draft_tokens);
     speculative_config.min_draft_tokens =
@@ -1641,6 +1658,8 @@ int RunServe(std::span<const char* const> args) {
             ? "dspark"
         : speculative_config.backend == server::TextSpeculativeBackend::kMtp
             ? "mtp"
+        : speculative_config.backend == server::TextSpeculativeBackend::kTimed
+            ? "timed"
             : "off";
     load_log.Complete(
         "model=" + backend->model_id() +
