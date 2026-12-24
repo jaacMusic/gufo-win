@@ -54,11 +54,12 @@ void PrewarmSnapshotPool();
 // never cross a process, so a counter is enough.
 std::atomic<std::uint64_t> next_session_id{1};
 
-// Wide-copy-span prototype knob: the rows a solo greedy history-copy chain
-// may reach before the wide segment verify takes over. Unset keeps the
-// 8-row decode cap; 9..kWideRows raises only the prompt-lookup copy cap
-// (neural drafts keep their own width), and DecodeStep verifies wider
-// chains through ForwardWide. GO/NO-GO measurement for the wide path.
+// Wide-copy-span ceiling: GUFO_WIDE_SPAN (9..kWideRows) is the most the
+// adaptive CopyWidthPolicy may reach; unset keeps the 8-row decode cap, so
+// the wide path stays opt-in. Only copies may pass the cap (neural drafts
+// keep their own width), and DecodeStep verifies wider chains through
+// ForwardWide. The policy widens only while copy rounds keep committing
+// their full width; see copy_width.hpp.
 std::size_t WideCopySpan() {
   static const std::size_t rows = [] {
     const char* value = std::getenv("GUFO_WIDE_SPAN");
@@ -562,6 +563,8 @@ Session::Session(std::shared_ptr<Model> model,
       id_(next_session_id.fetch_add(1)),
       draft_length_(model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
+      // GUFO_WIDE_SPAN is the adaptive ceiling; unset (0) keeps the 8-row cap.
+      copy_width_(WideCopySpan()),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
   accept_table_.Seed(kMtpAcceptByTop, 32.0F);
@@ -1342,6 +1345,8 @@ struct Session::PendingDecode {
   std::size_t lookup_cap{0};
   /// Committed index the copied tokens continue.
   std::size_t lookup_start{0};
+  /// This cycle's chain used the adaptive wide-copy width (solo greedy).
+  bool wide_cap{false};
   bool draft_subset{false};  ///< this cycle drafts through the subset head
   bool sampled_subset_cost{false};
   std::uint32_t policy_concurrency{0};
@@ -1870,18 +1875,22 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // sampled request's proposals or RNG sequence.
   const bool lookup = model_->options_.prompt_lookup && !batch_drafts;
   if (lookup) {
-    // Wide-copy-span prototype: a solo greedy chain may exceed the 8-row
+    // Adaptive wide-copy width: a solo greedy chain may exceed the 8-row
     // decode width when history copies fill it; only copies may pass the
     // cap, so the neural draft width (and its draft cost) stays put. The
-    // chain still may not exceed the request's token budget or the context
-    // room: the serve runner rejects a step returning more tokens than its
-    // budget, and cap only priced those into the 8-row width.
+    // span grows only while copy rounds commit their full width
+    // (copy_width.hpp). The chain still may not exceed the request's token
+    // budget or the context room: the serve runner rejects a step returning
+    // more tokens than its budget, and cap only priced those into the
+    // 8-row width.
     std::size_t copy_cap = cap;
     if (gpu_greedy) {
       const std::size_t span =
-          std::min(WideCopySpan(), std::min(max_tokens, room));
-      if (span > copy_cap)
+          std::min(copy_width_.Span(), std::min(max_tokens, room));
+      if (span > copy_cap) {
         copy_cap = span;
+        pending->wide_cap = true;
+      }
     }
     pending->lookup_cap = lookup_.Step(base) ? copy_cap : 0;
     if (pending->lookup_cap != 0) {
@@ -2157,6 +2166,10 @@ bool Session::FinishDecode(const DecodeRequest& request,
     // rejected copy keeps the next match long.
     lookup_.Observe(pending.lookup_start, pending.lookup,
                     keep - 1 - mtp_accepted);
+    // Only rounds that used the adaptive wide width train its policy; a
+    // full-width commit earns the next knot, a partial miss resets to 8.
+    if (pending.wide_cap)
+      copy_width_.Observe(pending.lookup, keep - 1 - mtp_accepted);
   }
   // A fully accepted neural tail is hidden behind the copies: observe the
   // full kept length so the controller does not over-draft after copies.

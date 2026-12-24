@@ -17,6 +17,7 @@
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
+#include "src/models/qwen38_flash_next/copy_width.hpp"
 #include "src/models/qwen38_flash_next/dflash2.hpp"
 #include "src/models/qwen38_flash_next/dflash2_policy.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
@@ -294,6 +295,7 @@ public:
     // A fully reused prompt skips SyncImpl; it still starts a new request, so
     // do not inherit a copy cursor or widen its first step.
     lookup_.BeginRequest();
+    copy_width_.Reset();
   }
 
   struct SpeculativeStats {
@@ -420,6 +422,9 @@ private:
   MtpAcceptTable accept_table_;
   /// Index of tokens_ for ModelOptions::prompt_lookup.
   PromptLookup lookup_;
+  /// Adaptive width for history-copy verify rounds; the GUFO_WIDE_SPAN
+  /// ceiling is fixed at construction (unset keeps the 8-row cap).
+  CopyWidthPolicy copy_width_;
   SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
