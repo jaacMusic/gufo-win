@@ -192,9 +192,6 @@ below.
 
 ## Implementation status (2026-12-23)
 
-Next-session cold start: see [SUPERROC-HANDOFF-20261224.md](SUPERROC-HANDOFF-20261224.md)
-for the full pending queue, environment and house rules.
-
 Landed on `verify-row-invariance`:
 
 - **Item 12** `266f089dc` - disk-cache entries bound to the writing build
@@ -217,9 +214,15 @@ Landed on `verify-row-invariance`:
   resident per session and routes each solo greedy cycle from
   `TimedRouter::NextRoute()`, timed with steady_clock and fed to `Observe()`
   at commit; `--speculative timed` (with `--mtp-model` and `--dflash-model`)
-  exposes it. Default-off, so the shipping single-drafter path is untouched;
-  GPU row-invariance + measurement window still pending (Qwen4-35B-A3B
-  weights only, never Flash-Next).
+  exposes it. Default-off, so the shipping single-drafter path is untouched.
+  GPU-validated 2026-12-24 on Qwen4-35B-A3B (two greedy generative prompts,
+  %TEMP% serve log): cross-arm completions byte-identical to the MTP-only arm
+  (row-invariance holds - the router picks the drafter, the target verifies)
+  and the router engaged (`timed drafter routing decided: dflash_faster`).
+  Throughput was even on the 512-token prompt (87 vs 88 tok/s) but lower on a
+  153-token prompt (46 vs 79), where the router locked onto DFlash2 at 10%
+  acceptance and the short generation left no room for the NeedsTrial re-trial
+  - a cost-router limit on short workloads, not a correctness bug.
 
 Evaluated, not implemented:
 
@@ -230,10 +233,6 @@ Evaluated, not implemented:
 
 Scoped, awaiting context or measurement windows (ranked order):
 
-- **Item 1 (engine tap)** landed in code (`ca4e3cb20` + serve `ba03447ec`,
-  see Landed above); only the GPU measurement window remains - row-invariance
-  with the flag off (unchanged) plus a flag-on measurement window, Qwen4-35B-A3B
-  weights only, never Flash-Next, one engine process at a time.
 - **Item 15** drafter warmup + reasoning restore - scoped 2026-12-24, two real
   features, both deferred to a focused session: (a) warmup is net-new code -
   `PrewarmSnapshotPool` (engine.cpp:974) only pre-allocates pinned snapshot
