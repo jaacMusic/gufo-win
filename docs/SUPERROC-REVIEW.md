@@ -192,6 +192,9 @@ below.
 
 ## Implementation status (2026-12-23)
 
+Next-session cold start: see [SUPERROC-HANDOFF-20261224.md](SUPERROC-HANDOFF-20261224.md)
+for the full pending queue, environment and house rules.
+
 Landed on `verify-row-invariance`:
 
 - **Item 12** `266f089dc` - disk-cache entries bound to the writing build
