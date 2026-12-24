@@ -50,6 +50,10 @@
 #include "src/models/muse_glimmer/text_runner.hpp"
 #endif
 
+#ifndef GUFO_VERSION
+#define GUFO_VERSION "development"
+#endif
+
 namespace gufo::server {
 namespace {
 
@@ -181,8 +185,11 @@ std::vector<std::uint8_t> DeepSeekCompatibilityIdentity(
         "DeepSeek disk cache requires an artifact fingerprint");
   }
   std::ostringstream identity;
-  identity << "schema=gufo-text-continuation-v2\n"
+  identity << "schema=gufo-text-continuation-v3\n"
            << "model_kind=deepseek4\n"
+           // Cross-build restore can change greedy replies; bind the cache to
+           // the build that wrote it (Super Roc records the same guard).
+           << "build=" << GUFO_VERSION << '\n'
            << "artifact_id=" << core::kGgufIdentityScheme << ':'
            << artifact_fingerprint << '\n'
            << "tokenizer=joyai-byte-bpe-v1\n"
@@ -219,8 +226,9 @@ std::vector<std::uint8_t> QwenFlashNextCompatibilityIdentity(
         "Qwen3.8-Flash-Next disk cache requires a draft artifact fingerprint");
   }
   std::ostringstream identity;
-  identity << "schema=gufo-text-continuation-v2\n"
+  identity << "schema=gufo-text-continuation-v3\n"
            << "model_kind=qwen38-flash-next\n"
+           << "build=" << GUFO_VERSION << '\n'
            << "artifact_id=" << core::kGgufIdentityScheme << ':'
            << artifact_fingerprint << '\n'
            << "tokenizer=embedded-in-artifact\n"
@@ -263,8 +271,9 @@ std::vector<std::uint8_t> QwenCompatibilityIdentity(
       QwenStateAbi(speculative, execution_policy.UsesFp16AttentionKv(),
                    execution_policy.UsesBf16RecurrentState());
   std::ostringstream identity;
-  identity << "schema=gufo-text-continuation-v2\n"
+  identity << "schema=gufo-text-continuation-v3\n"
            << "model_kind=qwen3.8\n"
+           << "build=" << GUFO_VERSION << '\n'
            << "artifact_id=" << core::kGgufIdentityScheme << ':'
            << artifact_fingerprint << '\n'
            << "tokenizer=embedded-in-artifact\n"
