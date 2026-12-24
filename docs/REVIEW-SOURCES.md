@@ -26,6 +26,7 @@ commit or date reviewed; the dated review doc keeps the findings.
 | `asf0/libstrix` | <https://github.com/asf0/libstrix> | gfx1151 vLLM plugin; NPU+Qwen4 reference (banks3 NPU prefill) | [REVIEW-20261208.md](REVIEW-20261208.md), [REVIEW-20261210b.md](REVIEW-20261210b.md), [REVIEW-20261212.md](REVIEW-20261212.md), [REVIEW-20261213.md](REVIEW-20261213.md), [REVIEW-20261215.md](REVIEW-20261215.md), [REVIEW-20261219.md](REVIEW-20261219.md) | `14ddd600` (2026-12-19; unchanged) |
 | `ROCm/hrx-system` (Loom) | <https://github.com/ROCm/hrx-system> | Loom JIT compiler/runtime; gfx1151 calibration and AMD hardware contracts | [LOOM-REVIEW.md](LOOM-REVIEW.md) | `main` (2026-12-13) |
 | `loom-fun/loom-skills` | <https://github.com/loom-fun/loom-skills> | Loom agent skills; Strix Halo device/roofline knowledge and benchmark harness | [LOOM-REVIEW.md](LOOM-REVIEW.md) | `main` (2026-12-13) |
+| `kingjones30/superroc` | <https://github.com/kingjones30/superroc> | Same-hardware engine (gfx1151); Gufo v0.19.0 fork; ROCmFP4, draft stack, Glimmer fast paths | [SUPERROC-REVIEW.md](SUPERROC-REVIEW.md) | `a382cd80` (2026-12-21) |
 
 [REVIEW-20261215.md](REVIEW-20261215.md) swept every row above (the bubo,
 qwenllama and radiance rows had no new commits);
