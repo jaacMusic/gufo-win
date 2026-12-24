@@ -159,6 +159,7 @@ __device__ __forceinline__ float WaveSum(float v) {
 }
 
 /// Block-wide sum over kThreads threads; every thread receives the total.
+template<bool kOrdered = false>
 __device__ float BlockSum(float v, float* shared) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -174,6 +175,8 @@ __device__ float BlockSum(float v, float* shared) {
   float total = 0.0f;
   for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w) {
     total += shared[w];
+    if constexpr (kOrdered)
+      total = Materialize(total);
   }
   return total;
 }
@@ -222,7 +225,8 @@ __global__ void RmsNormKernel(const float* x, const float* gamma, float* out,
   for (std::uint32_t i = threadIdx.x; i < group_dim; i += blockDim.x) {
     ss += src[i] * src[i];
   }
-  ss = BlockSum(ss, shared);
+  // Keep the cross-wave sum in source order across HIP compiler versions.
+  ss = BlockSum<true>(ss, shared);
   const float scale = rsqrtf(ss / static_cast<float>(group_dim) + eps);
   // A grouped norm shares one gamma row across the groups of a token.
   const float* g =
@@ -1358,7 +1362,7 @@ __global__ void PleGateKernel(const float* key_n, const float* query_n,
   for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
     dot += key_n[base + i] * query_n[base + i];
   }
-  dot = BlockSum(dot, shared);
+  dot = BlockSum<true>(dot, shared);
   const float sc = dot * rsqrtf(static_cast<float>(hidden));
   const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
   const float sign = sc < 0.0f ? -1.0f : (sc > 0.0f ? 1.0f : 0.0f);
@@ -2705,7 +2709,7 @@ __global__ void PrepareAttentionKernel(
     const std::uint32_t head = query ? h : h - heads;
     float total = 0.0f;
     for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w)
-      total += partial[j][w];
+      total = Materialize(total + partial[j][w]);
     const float scale = rsqrtf(total / static_cast<float>(d) + eps);
     const float* gamma = query ? q_gamma : k_gamma;
     if (tid < d) {
@@ -2834,11 +2838,11 @@ __global__ void PoolBlocksKernel(const float* raw, const float* gamma,
   if (i < dim) {
     for (std::uint32_t r = 0; r < ratio; ++r) {
       const std::uint32_t row = (b * ratio + r) & (capacity - 1);
-      mean += raw[static_cast<std::size_t>(row) * dim + i];
+      mean = Materialize(mean + raw[static_cast<std::size_t>(row) * dim + i]);
     }
     mean /= static_cast<float>(ratio);
   }
-  const float ss = BlockSum(i < dim ? mean * mean : 0.0f, shared);
+  const float ss = BlockSum<true>(i < dim ? mean * mean : 0.0f, shared);
   const float scale = rsqrtf(ss / static_cast<float>(dim) + eps);
   if (i < dim) {
     v[i] = mean * scale * gamma[i];
@@ -3985,7 +3989,7 @@ __device__ __forceinline__ void RouterTopKBody(
     probs[e] = __expf(src[e] - max_logit);
     local_sum += probs[e];
   }
-  const float denom = BlockSum(local_sum, shared);
+  const float denom = BlockSum<true>(local_sum, shared);
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     probs[e] /= denom;
   }
@@ -4033,7 +4037,7 @@ __device__ __forceinline__ void RouterTopKBody(
   if (threadIdx.x == 0) {
     float sum = 0.0f;
     for (std::uint32_t slot = 0; slot < k; ++slot) {
-      sum += chosen_p[slot];
+      sum = Materialize(sum + chosen_p[slot]);
     }
     sum = fmaxf(sum, 6.103515625e-5f);
     for (std::uint32_t slot = 0; slot < k; ++slot) {
