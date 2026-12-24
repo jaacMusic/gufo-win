@@ -7772,7 +7772,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   uint4 a_codes[kAPer][2];
   uint4 a_half[kRawWeights ? kAPer : 1][4];
   std::uint32_t a_d[kAPer];
-  uint4 b_data[kBPer][4];
+  // Keep each 16-byte activation load in registers through the LDS store.
+  // HIP uint4 aggregate copies can leave a private array on gfx1151.
+  using BVector = unsigned int __attribute__((ext_vector_type(4)));
+  BVector b_data[kBPer][4];
 
   const auto fetch_stage = [&](int kb0) {
 #pragma unroll
@@ -7801,12 +7804,12 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         const auto* src = reinterpret_cast<const uint4*>(b_ptr[p] + (kb * 32));
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-          b_data[p][c] = src[c];
+          b_data[p][c] = __builtin_bit_cast(BVector, src[c]);
         }
       } else {
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-          b_data[p][c] = make_uint4(0u, 0u, 0u, 0u);
+          b_data[p][c] = BVector{};
         }
       }
     }
@@ -7868,7 +7871,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       const int kk = idx % BK;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        s_b[kk][t][swizzle(t, c)] = b_data[p][c];
+        s_b[kk][t][swizzle(t, c)] = __builtin_bit_cast(uint4, b_data[p][c]);
       }
     }
   };
