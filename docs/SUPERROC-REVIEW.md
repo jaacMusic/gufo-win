@@ -200,6 +200,12 @@ Landed on `verify-row-invariance`:
   rounds commit their full proposed width and resets to 8 on a partial miss.
   The wide path stays opt-in; default behavior unchanged. Recorded in
   [WIDE-PATH-STAGE2-HANDOFF.md](models/qwen4-35b-a3b/WIDE-PATH-STAGE2-HANDOFF.md).
+- **Item 1 (policy)** `5dd0aaa80` - `timed_router.hpp` ported standalone
+  (Super Roc's SUPERROC_FN_DFLASH_TIMED: interleaved trial cycles, aggregate
+  elapsed per accepted draft, measured hysteresis band, invalid-cycle classes
+  that never fill the quota, abort keeps the caller's old policy) + CPU test
+  `qwen38_flash_next.timed_router`. The engine-side cycle-timing tap (both
+  drafters resident, per-cycle routing) is still pending.
 
 Evaluated, not implemented:
 
@@ -210,9 +216,11 @@ Evaluated, not implemented:
 
 Scoped, awaiting context or measurement windows (ranked order):
 
-- **Item 1** timed drafter routing: port `timed_router.hpp` (standalone,
-  CPU-testable) + a cycle-timing tap; replaces the prompt-length/`-DraftSel`
-  pick for MTP vs DFlash2.
+- **Item 1 (engine tap)** timed drafter routing: policy landed (`5dd0aaa80`);
+  remaining work is the cycle-timing tap - both drafters resident per session,
+  per-cycle route from `TimedRouter::NextRoute()`, steady_clock around greedy
+  decode cycles feeding `Observe()`, replacing the prompt-length/`-DraftSel`
+  pick for MTP vs DFlash2. Needs a GPU measurement window to validate.
 - **Item 15** drafter warmup + reasoning restore: no serve-path warmup exists
   (the first drafted request pays graph capture); reasoning replay injection
   needs the continuation path (our `reasoning_content` mapping exists at
