@@ -33,6 +33,15 @@ Preset definitions, build options and repository mechanics are in
 documentation/dependency checks run on the editing host without building Gufo;
 their entrypoints are in `tools/ci/`.
 
+Kernel-resource gate: `python3 tools/ci/check-kernel-resources.py
+<elf-binary> --baseline tools/ci/kernel-resources.json` fails any kernel
+whose scratch exceeds its allowance. The baseline is generated once with
+`--write-baseline` and committed; `--compare <old> <new>` lists scratch,
+spill and occupancy regressions between two builds. It reads the
+`.hip_fatbin` code objects of a Linux ELF build without a GPU. Run it after
+kernel or compiler changes; a compiler update can add scratch without a
+source change.
+
 Selection by preset: `gpu-fast` excludes `slow` and `external-model` tests,
 `deepseek-gpu` and `qwen-gpu-kernel-oracle` select model/device suites, and
 `gpu-full` covers the complete hardware tree. External-model tests require
