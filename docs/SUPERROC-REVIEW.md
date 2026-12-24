@@ -230,6 +230,18 @@ Evaluated, not implemented:
   a measured fault-service limit (57K-128K rows/s, ngram.cpp); a fully resident
   table adds ~15 s load plus host-memory accounting on a host where Windows
   sees ~32 GB. Measure resident-vs-file gather latency before landing it.
+- **Item 14** (serving hardening audit): complete 2026-12-24 - all four areas
+  verified against the code and already satisfied: API key SHA-256-hashed and
+  compared as digests (`IsAuthorized`, http_server.cpp:293; safe by preimage
+  resistance, not constant-time but no real leak), HTTP size caps
+  (`content_length`, `max_request_body_bytes_`) plus a 120 s `SO_RCVTIMEO` /
+  `SO_SNDTIMEO` read deadline (`kSocketTimeout`), HIP launches checked through
+  the `Check()` wrapper (hip_utils.hpp:28) plus `hipGetErrorString`, and a
+  thorough `gguf_reader.cpp` validator (magic, version, descriptor/metadata
+  limits, alignment, tensor shape, duplicates, full split-shard consistency).
+  No critical gap versus Super Roc; no code change warranted - the optional
+  constant-time key compare was declined as over-engineering for a safe,
+  documented pattern.
 
 Scoped, awaiting context or measurement windows (ranked order):
 
@@ -243,8 +255,6 @@ Scoped, awaiting context or measurement windows (ranked order):
   and our serve is stateless per request (the continuation cache is a token-prefix
   KV cache, not conversation-aware), so matching Super Roc needs a server-side
   reasoning store or cache-integrated re-injection - a design decision.
-- **Item 14** serving hardening audit: HTTP deadlines/size caps, constant-time
-  key compare, checked HIP launches, GGUF validation vs ours.
 - **Item 9** SPEC_CTRL evaluation: on Qwen4 their controller leaves length
   unchanged; the value is the Flash-Next tuned tier. Evaluate against
   `mtp_policy.hpp`/`mtp_costs.hpp` before porting.
