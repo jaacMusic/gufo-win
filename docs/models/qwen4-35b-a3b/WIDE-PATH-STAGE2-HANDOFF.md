@@ -194,3 +194,18 @@ shared) — reading/editing it is correct and in scope; loading Flash-Next weigh
 Stage-2 prototype (`engine.cpp` +48/−9) and probe (`wide_span_probe.py`) in working
 tree, uncommitted; not pushed. **Next action: user GO/NO-GO decision on the full
 Increment-1 unlock with the measured numbers above.**
+
+## Update 2026-12-23 — adaptivity landed (Super Roc review)
+
+The prototype shipped as `05f9bc71e` (env-gated `GUFO_WIDE_SPAN`). The Stage-2
+"adaptive CopySpan policy" bullet is now implemented for the Super Roc borrowable
+item "copy-width price model + adaptive copy-verify rows": `copy_width.hpp`
+`CopyWidthPolicy` starts at the 8-row cap and widens to the next knot {15, 31, 63,
+ceiling} only while copy rounds commit their full proposed width; a partial miss
+resets to 8; a match running out short keeps the width. `GUFO_WIDE_SPAN` is now the
+adaptive ceiling (unset keeps the 8-row cap — the wide path stays opt-in); only
+solo-greedy wide rounds train the policy (`PendingDraft::wide_cap`), and
+`Session::ResetDraftPolicy` restarts each request at the cap. Commit `a04219d6f`
+(CPU policy test `qwen38_flash_next.copy_width`). Crucible's +4-per-accept ramp and
+the cap unlock (`kDecodeRows`/`max_speculative`) remain unlanded; the measured
++5–8% at span 16 is the only wide-path speed evidence.

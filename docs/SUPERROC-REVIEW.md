@@ -182,6 +182,51 @@ recipes.md) plus source spot-checks (`timed_router.hpp`, `compact_head.hpp`,
 against our tree (no compact head, no timed router, no copy-width table, no
 in-pass grid, no K-quant matrix-core path, no disk-cache fingerprint, no
 kernel-resource CI check). Not done: line-by-line kernel diffs, benchmark
-reproduction, ROCm version check on our build box. No implementation started —
-pick items and I will port them one at a time with the parity gates from
-AGENTS.md.
+reproduction, ROCm version check on our build box. Implementation status
+below.
+
+## Implementation status (2026-12-23)
+
+Landed on `verify-row-invariance`:
+
+- **Item 12** `266f089dc` - disk-cache entries bound to the writing build
+  (`gufo-text-continuation-v3` + a `build=` line in the three compatibility
+  identity builders; a different build is a deterministic cold miss).
+- **Item 13** `3b3984713` - `tools/ci/check-kernel-resources.py` ported
+  (scratch/spill/occupancy gate; the baseline JSON needs a Linux ELF build).
+- **Item 3** `a04219d6f` - adaptive copy-width policy (`copy_width.hpp` +
+  engine wiring + CPU test `qwen38_flash_next.copy_width`): `GUFO_WIDE_SPAN`
+  becomes the adaptive ceiling; the span climbs {15, 31, 63} only while copy
+  rounds commit their full proposed width and resets to 8 on a partial miss.
+  The wide path stays opt-in; default behavior unchanged. Recorded in
+  [WIDE-PATH-STAGE2-HANDOFF.md](models/qwen4-35b-a3b/WIDE-PATH-STAGE2-HANDOFF.md).
+
+Evaluated, not implemented:
+
+- **Item 10** (PLE/n-gram host residency): our n-gram path is file-backed with
+  a measured fault-service limit (57K-128K rows/s, ngram.cpp); a fully resident
+  table adds ~15 s load plus host-memory accounting on a host where Windows
+  sees ~32 GB. Measure resident-vs-file gather latency before landing it.
+
+Scoped, awaiting context or measurement windows (ranked order):
+
+- **Item 1** timed drafter routing: port `timed_router.hpp` (standalone,
+  CPU-testable) + a cycle-timing tap; replaces the prompt-length/`-DraftSel`
+  pick for MTP vs DFlash2.
+- **Item 15** drafter warmup + reasoning restore: no serve-path warmup exists
+  (the first drafted request pays graph capture); reasoning replay injection
+  needs the continuation path (our `reasoning_content` mapping exists at
+  inference_backend.cpp:1721, but replay does not re-inject dropped reasoning).
+- **Item 14** serving hardening audit: HTTP deadlines/size caps, constant-time
+  key compare, checked HIP launches, GGUF validation vs ours.
+- **Item 9** SPEC_CTRL evaluation: on Qwen4 their controller leaves length
+  unchanged; the value is the Flash-Next tuned tier. Evaluate against
+  `mtp_policy.hpp`/`mtp_costs.hpp` before porting.
+- **Item 11** ROUND_OVERLAP: our lookup reads are synchronous in DecodeStep;
+  overlap needs threading changes - measure first.
+- **Item 4** in-prompt checkpoint grid: medium engine surgery (one-pass long
+  prompts + turn-2 reuse); gates: continuation parity + soak.
+- **Items 2, 5, 6, 7, 8**: kernel ports / new files. Item 2 needs their
+  head-compact512.gguf (1.76 GB, HF kingjones777) plus a loader/kernel path;
+  5/6/7/8 need GPU measurement windows and the ROCm-version check first
+  (their 10.2 register-vs-scratch regressions).
