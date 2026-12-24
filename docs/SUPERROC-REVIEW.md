@@ -221,6 +221,26 @@ Scoped, awaiting context or measurement windows (ranked order):
   per-cycle route from `TimedRouter::NextRoute()`, steady_clock around greedy
   decode cycles feeding `Observe()`, replacing the prompt-length/`-DraftSel`
   pick for MTP vs DFlash2. Needs a GPU measurement window to validate.
+  Integration map for a cold start (all in `src/models/qwen38_flash_next/`
+  unless noted): backend selection `src/cli/serve/inference_backend.cpp:3112`
+  (qwen4exp branch sets EITHER `mtp_model_path` OR `dflash_model_path`, one or
+  the other, from `speculative_config.backend` kMtp/kDFlash); engine
+  exclusivity `engine.cpp:228` ("MTP and DFlash2 drafters are exclusive"), MTP
+  load ~`:275`, DFlash2 load `Dflash2::Open` ~`:359`; DFlash2 proposal path
+  `Rebuild`/`D2Request`/`D2Append`/`ChooseDflash2SessionWidth`/
+  `GroupDflash2Copies` ~`:1480-1653` and ~`:1786`; per-session drafter state
+  `d2_`/`d2_costs_`/`d2_cal_`/`d2_rate_` `engine.hpp:441`; commit/observe in
+  `FinishDecode` ~`:2130` (DFlash2 observe) and ~`:2155`
+  (`copy_width_.Observe`). Design: gate the whole thing behind a new
+  default-off flag so the shipping single-drafter path is untouched; when on,
+  relax exclusivity and load both (MTP Q5_K ~2 GB + DFlash2 Q4_K_M ~0.34 GB,
+  fits the 96 GB carve), pick the route per cycle from `NextRoute()`, time each
+  greedy decode cycle with steady_clock, feed `Observe()` at commit
+  (committed = kept tokens incl. the anchor, accepted_spec excludes it; verify
+  `accepted_spec + 1 == committed`), and `Abort()` on any bridge desync so the
+  old policy stands. Validate with the row-invariance gates plus a GPU
+  measurement window (one engine process at a time; Qwen4-35B-A3B weights only,
+  never Flash-Next).
 - **Item 15** drafter warmup + reasoning restore: no serve-path warmup exists
   (the first drafted request pays graph capture); reasoning replay injection
   needs the continuation path (our `reasoning_content` mapping exists at
