@@ -124,7 +124,12 @@ story; the draft stack, policies and prompt-pass machinery are the differentiato
 15. **Drafter warmup before the port opens** (first request no longer pays the
     drafted path) and **reasoning restore into replayed assistant turns** (Muse
     turn 2 reuses the cached prompt even when the client drops
-    `reasoning_content`). Both small serving niceties.
+    `reasoning_content`). Scoped 2026-12-24: NOT the small niceties this first
+    draft assumed. Warmup is net-new (the engine's only warmup,
+    `PrewarmSnapshotPool`, pre-allocates pinned snapshot memory, not the drafted
+    decode path); reasoning restore needs conversation state our stateless
+    serve does not keep. Both are focused-session items - see Implementation
+    status.
 
 ### Tier 4 — big lifts, evaluate separately
 
@@ -226,10 +231,16 @@ Scoped, awaiting context or measurement windows (ranked order):
   see Landed above); only the GPU measurement window remains - row-invariance
   with the flag off (unchanged) plus a flag-on measurement window, Qwen4-35B-A3B
   weights only, never Flash-Next, one engine process at a time.
-- **Item 15** drafter warmup + reasoning restore: no serve-path warmup exists
-  (the first drafted request pays graph capture); reasoning replay injection
-  needs the continuation path (our `reasoning_content` mapping exists at
-  inference_backend.cpp:1721, but replay does not re-inject dropped reasoning).
+- **Item 15** drafter warmup + reasoning restore - scoped 2026-12-24, two real
+  features, both deferred to a focused session: (a) warmup is net-new code -
+  `PrewarmSnapshotPool` (engine.cpp:974) only pre-allocates pinned snapshot
+  memory, there is no serve-path drafted-decode warmup (the bench warms the
+  draft graph separately), so a startup dummy cycle must be added; (b) reasoning
+  restore needs conversation state we do not keep - `reasoning_content` is parsed
+  into `message->thought` only when the client sends it (openai_chat.cpp:288-297)
+  and our serve is stateless per request (the continuation cache is a token-prefix
+  KV cache, not conversation-aware), so matching Super Roc needs a server-side
+  reasoning store or cache-integrated re-injection - a design decision.
 - **Item 14** serving hardening audit: HTTP deadlines/size caps, constant-time
   key compare, checked HIP launches, GGUF validation vs ours.
 - **Item 9** SPEC_CTRL evaluation: on Qwen4 their controller leaves length
