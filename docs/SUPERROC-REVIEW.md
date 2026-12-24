@@ -200,12 +200,18 @@ Landed on `verify-row-invariance`:
   rounds commit their full proposed width and resets to 8 on a partial miss.
   The wide path stays opt-in; default behavior unchanged. Recorded in
   [WIDE-PATH-STAGE2-HANDOFF.md](models/qwen4-35b-a3b/WIDE-PATH-STAGE2-HANDOFF.md).
-- **Item 1 (policy)** `5dd0aaa80` - `timed_router.hpp` ported standalone
-  (Super Roc's SUPERROC_FN_DFLASH_TIMED: interleaved trial cycles, aggregate
-  elapsed per accepted draft, measured hysteresis band, invalid-cycle classes
-  that never fill the quota, abort keeps the caller's old policy) + CPU test
-  `qwen38_flash_next.timed_router`. The engine-side cycle-timing tap (both
-  drafters resident, per-cycle routing) is still pending.
+- **Item 1** `5dd0aaa80` (policy), `ca4e3cb20` (engine tap),
+  `ba03447ec` (serve wiring) - `timed_router.hpp` ported standalone (Super
+  Roc's SUPERROC_FN_DFLASH_TIMED: interleaved trial cycles, aggregate elapsed
+  per accepted draft, measured hysteresis band, invalid-cycle classes that
+  never fill the quota, abort keeps the caller's old policy) + CPU test
+  `qwen38_flash_next.timed_router`. The engine tap keeps both drafters
+  resident per session and routes each solo greedy cycle from
+  `TimedRouter::NextRoute()`, timed with steady_clock and fed to `Observe()`
+  at commit; `--speculative timed` (with `--mtp-model` and `--dflash-model`)
+  exposes it. Default-off, so the shipping single-drafter path is untouched;
+  GPU row-invariance + measurement window still pending (Qwen4-35B-A3B
+  weights only, never Flash-Next).
 
 Evaluated, not implemented:
 
@@ -216,31 +222,10 @@ Evaluated, not implemented:
 
 Scoped, awaiting context or measurement windows (ranked order):
 
-- **Item 1 (engine tap)** timed drafter routing: policy landed (`5dd0aaa80`);
-  remaining work is the cycle-timing tap - both drafters resident per session,
-  per-cycle route from `TimedRouter::NextRoute()`, steady_clock around greedy
-  decode cycles feeding `Observe()`, replacing the prompt-length/`-DraftSel`
-  pick for MTP vs DFlash2. Needs a GPU measurement window to validate.
-  Integration map for a cold start (all in `src/models/qwen38_flash_next/`
-  unless noted): backend selection `src/cli/serve/inference_backend.cpp:3112`
-  (qwen4exp branch sets EITHER `mtp_model_path` OR `dflash_model_path`, one or
-  the other, from `speculative_config.backend` kMtp/kDFlash); engine
-  exclusivity `engine.cpp:228` ("MTP and DFlash2 drafters are exclusive"), MTP
-  load ~`:275`, DFlash2 load `Dflash2::Open` ~`:359`; DFlash2 proposal path
-  `Rebuild`/`D2Request`/`D2Append`/`ChooseDflash2SessionWidth`/
-  `GroupDflash2Copies` ~`:1480-1653` and ~`:1786`; per-session drafter state
-  `d2_`/`d2_costs_`/`d2_cal_`/`d2_rate_` `engine.hpp:441`; commit/observe in
-  `FinishDecode` ~`:2130` (DFlash2 observe) and ~`:2155`
-  (`copy_width_.Observe`). Design: gate the whole thing behind a new
-  default-off flag so the shipping single-drafter path is untouched; when on,
-  relax exclusivity and load both (MTP Q5_K ~2 GB + DFlash2 Q4_K_M ~0.34 GB,
-  fits the 96 GB carve), pick the route per cycle from `NextRoute()`, time each
-  greedy decode cycle with steady_clock, feed `Observe()` at commit
-  (committed = kept tokens incl. the anchor, accepted_spec excludes it; verify
-  `accepted_spec + 1 == committed`), and `Abort()` on any bridge desync so the
-  old policy stands. Validate with the row-invariance gates plus a GPU
-  measurement window (one engine process at a time; Qwen4-35B-A3B weights only,
-  never Flash-Next).
+- **Item 1 (engine tap)** landed in code (`ca4e3cb20` + serve `ba03447ec`,
+  see Landed above); only the GPU measurement window remains - row-invariance
+  with the flag off (unchanged) plus a flag-on measurement window, Qwen4-35B-A3B
+  weights only, never Flash-Next, one engine process at a time.
 - **Item 15** drafter warmup + reasoning restore: no serve-path warmup exists
   (the first drafted request pays graph capture); reasoning replay injection
   needs the continuation path (our `reasoning_content` mapping exists at
