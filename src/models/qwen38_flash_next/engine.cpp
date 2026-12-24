@@ -231,8 +231,16 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                 "Flash-Next MTP supports at most seven draft tokens");
     return nullptr;
   }
-  if (!options.mtp_model_path.empty() && !options.dflash_model_path.empty()) {
+  if (!options.mtp_model_path.empty() && !options.dflash_model_path.empty() &&
+      !options.timed_routing) {
     AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
+    return nullptr;
+  }
+  if (options.timed_routing &&
+      (options.mtp_model_path.empty() || options.dflash_model_path.empty())) {
+    AssignError(error_msg,
+                "timed drafter routing needs both the MTP sidecar and the "
+                "DFlash2 drafter");
     return nullptr;
   }
   m->options_ = options;
@@ -436,6 +444,10 @@ std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,
   if (dflash_ && mode == core::SessionMode::kSpeculative &&
       !dflash_->NewState(&out->d2_, error_msg))
     return nullptr;
+  // Timed routing needs both drafters resident in this session; anything
+  // else leaves the router empty and the configured drafter in charge.
+  if (options_.timed_routing && out->MtpEnabled() && out->D2Enabled())
+    out->timed_router_.emplace();
   return out;
 }
 
@@ -1362,6 +1374,10 @@ struct Session::PendingDecode {
   std::array<float, Dflash2::kMaxDraft> d2_top{};
   /// Row of `base` in the verifying batch pass.
   std::uint32_t batch_offset{0};
+  /// Timed drafter routing: this cycle is router-eligible (solo) and when it
+  /// started. FinishDecode prices the whole cycle against the router.
+  bool timed{false};
+  std::chrono::steady_clock::time_point timed_start{};
 };
 
 namespace {
@@ -1684,6 +1700,17 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const auto is_stop = [&](std::int32_t token) {
     return stop_at_eos && model_->IsStopToken(token);
   };
+  // Timed drafter routing (ModelOptions::timed_routing): solo cycles follow
+  // the router's choice between the two resident drafters; batches and an
+  // aborted trial keep the configured drafter (DFlash2 when resident).
+  const bool timed = timed_router_.has_value() && !batch_drafts.has_value();
+  TimedRoute route = D2Enabled() ? TimedRoute::kDFlash : TimedRoute::kMtp;
+  if (timed) {
+    if (const auto next = timed_router_->NextRoute())
+      route = *next;
+    pending->timed_start = std::chrono::steady_clock::now();
+  }
+  pending->timed = timed;
   rocm::Executor& exec = *model_->executor_;
   const std::size_t room = ContextSize() - tokens_.size();
   const std::size_t cap = std::min<std::size_t>(
@@ -1716,7 +1743,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // planned greedy batch keeps the planned width as its cap. The controller
   // still backs off to AR.
   std::uint32_t drafts = 0;
-  if (MtpEnabled() && cap > 1 && model_->options_.mtp_drafting) {
+  if (route == TimedRoute::kMtp && MtpEnabled() && cap > 1 &&
+      model_->options_.mtp_drafting) {
     drafts =
         batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
         : survival
@@ -1758,7 +1786,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     result->stop = true;
     return true;
   }
-  if (D2Enabled() && cap > 1) {
+  if (D2Enabled() && cap > 1 && route == TimedRoute::kDFlash) {
     const std::uint32_t base = static_cast<std::uint32_t>(tokens_.size());
     const bool sampled = sampler.config().uses_random_sampling();
     const bool gpu_greedy = sampler.config().temperature == 0.0F;
@@ -2200,6 +2228,39 @@ bool Session::FinishDecode(const DecodeRequest& request,
     // Evaluate the residual as the next cycle's anchor, avoiding a separate
     // target pass. Preserve the actual draw: resampling p would be biased.
     sampler.DeferSample(static_cast<sampling::TokenId>(*correction));
+  }
+  if (pending.timed && timed_router_) {
+    // Whole-cycle price: prepare + target verify + commit. `keep` includes
+    // the anchor and the accepted tail is keep - 1, so the router's
+    // accepted_spec + 1 == committed invariant holds by construction.
+    const std::int64_t elapsed_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - pending.timed_start)
+            .count();
+    const TimedRoute route =
+        pending.d2 ? TimedRoute::kDFlash : TimedRoute::kMtp;
+    TimedSampleFlags flags;
+    flags.speculative = pending.speculative;
+    flags.sampled = pending.sampled;
+    flags.copy = pending.lookup != 0;
+    flags.stopped = result->stop;
+    flags.partial = keep >= request.max_tokens;
+    const auto obs =
+        timed_router_->Observe(route, elapsed_ns, keep, keep - 1, flags);
+    if (obs.aborted_now) {
+      server::Logger::Warn(
+          "draft",
+          "timed drafter routing gave up; keeping the configured drafter");
+    } else if (obs.decided_now) {
+      server::Logger::Info("draft",
+                           std::string("timed drafter routing decided: ") +
+                               timed_router_->DecisionReason());
+    } else if (obs.counted && timed_router_->Decided() &&
+               route == TimedRoute::kDFlash &&
+               timed_router_->NeedsTrial(elapsed_ns, keep)) {
+      // DFlash lost its edge on this text; re-measure both sides.
+      timed_router_->Reset();
+    }
   }
   return true;
 }

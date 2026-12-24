@@ -6,6 +6,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +26,7 @@
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/prompt_lookup.hpp"
+#include "src/models/qwen38_flash_next/timed_router.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -68,9 +70,13 @@ struct ModelOptions {
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
   /// speculative decoding off.
   std::string mtp_model_path;
-  /// Optional DFlash2 drafter (RadixArk `*-DFlash2-*.gguf`); exclusive
-  /// with mtp_model_path.
+  /// Optional DFlash2 drafter (RadixArk `*-DFlash2-*.gguf`); exclusive with
+  /// mtp_model_path unless timed_routing loads both.
   std::string dflash_model_path;
+  /// Route solo decode cycles between the resident MTP and DFlash2 drafters
+  /// by measured cost (timed_router.hpp). Requires both model paths. Default
+  /// off: the session keeps its single configured drafter.
+  bool timed_routing{false};
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -425,6 +431,10 @@ private:
   /// Adaptive width for history-copy verify rounds; the GUFO_WIDE_SPAN
   /// ceiling is fixed at construction (unset keeps the 8-row cap).
   CopyWidthPolicy copy_width_;
+  /// Timed drafter routing (ModelOptions::timed_routing); empty unless both
+  /// drafters are resident in this session. Solo cycles follow its choice
+  /// between the MTP and DFlash2 drafters; batches keep the configured one.
+  std::optional<TimedRouter> timed_router_;
   SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
