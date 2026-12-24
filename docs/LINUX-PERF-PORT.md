@@ -22,7 +22,15 @@ with exact-selection repair — dedicated session). The 2026-12-19 sweep
 ported gufo `96fe7e38` (accept Qwen's official generation-marker chat
 template; robustness fix, no perf delta) and closed #2050 (ROCr VM timeline
 skip) as N/A — the fork has no VMM mapping path; see
-[REVIEW-20261219.md](REVIEW-20261219.md). The 2026-12-18 sweep adds
+[REVIEW-20261219.md](REVIEW-20261219.md). The 2026-12-24 sweep triaged the
+209-commit upstream delta: the Qwen4/Flash-Next perf cluster (#2290 MTP
+verify, #2366 screened head, #2426 bit-exact prefill, #2250 select, #2277
+planar Q8_0 screen, #2274+#2275 DFlash2 trunk head) is ranked in
+[REVIEW-20261224.md](REVIEW-20261224.md), and three cheap fixes were
+grep-verified absent and queued first (#2237 ordered reductions, #2227 dense
+WMMA register staging, #2328 qwen27b FP16-every-pass); the next-session
+checklist is [PERF-ACTIONS-20261224.md](PERF-ACTIONS-20261224.md). The
+2026-12-18 sweep adds
 two gufo candidates, see [REVIEW-20261218.md](REVIEW-20261218.md): ~~#2140
 Part A `6cbe6cda`~~ and ~~#2088 slice (2) `0a419a2f`~~ **both ported and kept
 2026-12-18** (ProposalSupport binary search + HcMix/MoeEpilogue grid swaps;
@@ -72,9 +80,11 @@ that trade-off is revisited explicitly.
 
 - Upstream: <https://github.com/gufo-org/gufo>
 - Review clone: `%TEMP%\opencode\gufo-upstream` (bare clone works; fetch +
-  `git show <sha>`). Last swept upstream `56b540a4` (2026-12-13):
-  see [REVIEW-20261213.md](REVIEW-20261213.md) for the boundary table and
-  verdicts; earlier: `c6a7cb38` (2026-12-12) in
+  `git show <sha>`). Last swept upstream `3855184c` (2026-12-24):
+  see [REVIEW-20261224.md](REVIEW-20261224.md) and
+  [PERF-ACTIONS-20261224.md](PERF-ACTIONS-20261224.md); earlier: `583dbd9b`
+  (2026-12-19) in
+  [REVIEW-20261219.md](REVIEW-20261219.md), `c6a7cb38` (2026-12-12) in
   [REVIEW-20261212.md](REVIEW-20261212.md), and `f6346864` (2026-11-18)
   with open-PR triage in the
   2026-11-18 section below (893 rejected: 960-commit infrastructure gap),
@@ -3830,4 +3840,30 @@ variance tight. Logs: `build\ab1_base.txt`..`ab4_base.txt` (local).
 Pre-port baseline binary preserved at `build\release-baseline\gufo.exe` for
 future A/B. Upstream's bigger numbers (+22-29%) come from their C1/C4
 multi-config corpus; this fork's single-stream MTP serve sees +3.1% on tg128.
+
+## Upstream sweep 2026-12-24 — Qwen4/Flash-Next perf cluster queued
+
+Sweep of every tracked row at its 12-19 boundary: upstream moved 209 commits
+(`583dbd9b..3855184c`). Verdicts in [REVIEW-20261224.md](REVIEW-20261224.md);
+the next-session action checklist is
+[PERF-ACTIONS-20261224.md](PERF-ACTIONS-20261224.md). Nothing was ported this
+session; three cheap fixes were grep-verified absent from the fork and queued
+first:
+
+- **#2237 `65aebb59`** — ordered `BlockSum<true>` + `Materialize` reductions
+  (stable arithmetic across ROCm SDKs). Fork `BlockSum` is non-template.
+- **#2227 `e409c3f9`** — `DenseF16GEMMKernel` activation staging via
+  `ext_vector_type(4)` instead of `uint4` aggregates (register residency on
+  gfx1151). Fork still uses `uint4 b_data[kBPer][4]`.
+- **#2328 `0b006215`** — qwen27b FP16-every-prefill-pass (drops the
+  `batch < 1024` gate so continuation rows match cold-prefill arithmetic;
+  upstream #2300). Fork gate still present and live.
+
+The big cluster, ranked: #2290 (MTP verify/decode), #2366 (screened verify
+head), #2426 (bit-exact prefill kernels), #2250 (select without score
+matrix), #2277 (planar Q8_0 verify screen), #2274+#2275 (DFlash2 trunk-head
+read — check mikealanni overlap first). Cache cluster (#2432/#2479) is
+evaluate-only against the fork's continuation-v3 identity; #2353 stays N/A
+(no state page pool). All other rows closed as in prior sweeps.
+
 
