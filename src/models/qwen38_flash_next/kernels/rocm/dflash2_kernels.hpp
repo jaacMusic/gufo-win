@@ -209,12 +209,13 @@ void Top16OfListTable(hipStream_t s, const float* v, const int* id,
                       float* vals, int* ids);
 
 inline constexpr int kMaxGemvMats = 12;
-/// Rows of a row-invariant Q4_K or Q6_K GemvK (context encoding).
+/// Rows of a row-invariant Q4_K, Q6_K or Q8_0 GemvK (context encoding).
 inline constexpr int kMaxGemvRows = 512;
 /// y[i][r][m] = W_i[m] . x[r] for n (<= kMaxGemvMats) matrices of one K-quant
-/// type (ggml 10: Q2_K in HeadToQ2K's tiled layout, 12: Q4_K, 14: Q6_K) and one
-/// input: x F16 [nrows (1..64, or kMaxGemvRows when row-invariant)][k] (k % 256
-/// == 0, m % 16 == 0) quantized to int8 per 32 values (qa: nrows padded to 16 x
+/// type (ggml 8: Q8_0, 10: Q2_K in HeadToQ2K's tiled layout, 12: Q4_K,
+/// 14: Q6_K) and one input: x F16 [nrows (1..64, or kMaxGemvRows when
+/// row-invariant)][k] (k % 256 == 0, m % 16 == 0) quantized to int8 per 32
+/// values (qa: nrows padded to 16 x
 /// k bytes, qs and xs: as many floats / 32, xs16 twice that), int8 WMMA
 /// products. `quantized`: qa, qs and xs already hold x (a GemvK of the same
 /// input just before, or a producer's KqOut; Q2_K also needs its xs16).
@@ -243,8 +244,8 @@ void HcMean(hipStream_t s, int hidden, const float* res, int row0, int n,
 void MixedFeature(hipStream_t s, int hidden, const float* mixed, int row0,
                   int n, _Float16* out, int ld, int slot);
 
-/// out[i][0..256) = row ids[i] of a [rows][256] K-quant matrix (ggml 12:
-/// Q4_K, 14: Q6_K; one superblock per row), F32.
+/// out[i][0..256) = row ids[i] of a [rows][256] K-quant matrix (ggml 8:
+/// Q8_0, 12: Q4_K, 14: Q6_K; one superblock per row), F32.
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
                     int n, float* out);
 

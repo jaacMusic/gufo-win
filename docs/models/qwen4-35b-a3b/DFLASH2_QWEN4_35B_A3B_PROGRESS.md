@@ -49,14 +49,14 @@ validation). Implementation review and the original benchmark table:
 
 **Does not work / not done:**
 
-- Q8_0 and BF16 drafter GGUFs fail to load: `Dflash2::Open` accepts only the
-  Q4_K/Q6_K matrix recipe (`src/models/qwen38_flash_next/dflash2.cpp`,
-  "unexpected tensor ... (the Q4_K_M recipe: Q4_K or Q6_K)"). The only working
-  drafter is the locally converted Q4_K_M (240,356,608 B). The hosted
-  `foobarbif/Qwen4-35B-A3B-DFlash2-GGUF` repo ships only BF16 (801 MB) and
-  Q8_0 (431 MB), so any fetch-based setup path is currently broken; the
+- ~~Q8_0 and BF16 drafter GGUFs fail to load~~ **Q8_0 resolved this
+  iteration:** `Dflash2::Open` now accepts the Q8_0 matrix recipe (see
+  outstanding-work item 2); the hosted Q8_0 file (431 MB) loads, passes the
+  9/9 greedy gate and is the fastest drafter on this host (+16.7% tg vs
+  Q4_K_M at d0). BF16 (801 MB) still does not load — no BF16 GEMV path
+  exists for drafter matrices — but Q8_0 covers the download story; the
   conversion script (`convert_dflash2.py`) and fetch script referenced in
-  earlier notes are **not in this checkout**.
+  earlier notes remain **not in this checkout**.
 - Subset/constrained table proposal paths exist in `dflash2` but are dormant
   in the engine: `Target::prefix` is 0 and `rq.subset`/`rq.constrained` are
   never set.
@@ -146,6 +146,9 @@ claim.
    acceptance-vs-quantization A/B (Q8_0 ≈ 1.06 B/weight vs Q4_K ≈ 0.57
    B/weight; higher draft fidelity may raise AL, at ~190 MB extra draft
    weight traffic per step). **Confidence: high** (verified by load failure).
+   **Resolved this iteration:** the Q8_0 recipe loads; the A/B (outstanding
+   item 2) shows Q8_0 +1–17% tg over Q4_K_M at identical greedy output —
+   higher draft fidelity wins at every depth. BF16 remains unsupported.
 
 ## Implementation changes (this iteration)
 
@@ -357,15 +360,24 @@ fingerprint + `qfn-dflash2-v1` compatibility identity).
    (B01–B15 + MTP re-run) and the concurrency sweep (AR + DFlash2 arms) are
    recorded above; tooling, docs and the serve fix are committed on the
    branch.
-2. **Q8_0 drafter loader support** (`dflash2.cpp` Open + kernel dispatch in
-   `dflash2_kernels.hpp`/`dflash2.hip`). *Why:* fixes the hosted-download
-   story and enables an acceptance/throughput A/B of draft quantization
-   (Q8_0 vs Q4_K_M). *How:* accept `GgmlType::kQ8_0` matrices, convert to the
-   existing `RowFormat::kQ8_0` row layout (already used for embd/head rows)
-   or keep blocks and add a dequant GEMV dispatch; mind the row-count kernel
-   rounding rules (`kInjectRows`, Q4_K >16 rows, Q2_K >8). *Test:*
-   `dflash2_check.py` with the Q8_0 file must stay 9/9; compare tg tok/s and
-   acceptance vs Q4_K_M. *Measure:* tg tok/s delta, AL delta.
+2. ~~**Q8_0 drafter loader support**~~ **DONE (2026-12-23):** `Dflash2::Open`
+   accepts `GgmlType::kQ8_0` matrices (`dflash2.cpp`); `d2::GemvK` gained a
+   Q8_0 branch — `k_gemv_q8k` (mirror of the Q6_K kernel: one 32-value block
+   per wave unit, chained signed-int8 WMMA pair into one exact int32
+   accumulator, one F16 scale per block, `#pragma clang fp reassociate(off)`
+   for row invariance) with the same narrow/groups (row-invariant, up to
+   `kMaxGemvRows`) dispatch as Q6_K; `DequantRows256` accepts Q8_0 codebooks.
+   *Test:* `qwen38_flash_next_dflash2_ops_test` passes with type 8 added to
+   every loop (GEMV rel err ~5e-3 = the activation-quant noise floor,
+   dequant exact, per-pass row invariance incl. the 512-row groups variant);
+   `dflash2_check.py` with the hosted Q8_0 file stays **9/9 greedy exact +
+   3/3 sampled coherent**. *Measure (tg64 greedy, reps=1, this HEAD):* d0 —
+   AR 62.5, Q4_K_M 74.8, **Q8_0 87.3** (+16.7% vs Q4_K_M, +39.7% vs AR);
+   d4096 — AR 59.1, Q4_K_M 165.3, **Q8_0 173.4** (+4.9%); d16384 — Q4_K_M
+   174.3, **Q8_0 175.7** (+0.8%, verify-bound). Q8_0's higher draft fidelity
+   (and its single-scale-per-32-block GEMV) wins at every depth; the gap
+   narrows as verification dominates. Load time unchanged (~10 s; +190 MB
+   draft weight).
 3. ~~Calibrate `dflash2_policy.hpp` priors on this host~~ **DONE (2026-12-23,
    table refresh):** the stale local copy was replaced with upstream's
    2026-12-22/23 re-measurement (gfx1151, UD-Q4_K_XL target, RadixArk Q4_K_M
@@ -458,9 +470,10 @@ fingerprint + `qfn-dflash2-v1` compatibility identity).
    --repetitions 2 --warmup 1 --max-tokens 128 --gufo build/gpu-test/gufo.exe`,
    once with `--no-mtp` (AR arm) and once with
    `--dflash-model %USERPROFILE%\models\qwen4-35b-a3b-dflash2\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`.
-2. Then work the outstanding list: item 2 (Q8_0 drafter loader) is the main
-   remaining performance/compatibility item; items 5–7 are cleanup and deeper
-   verification. Items 1, 3 and 4 are done this iteration.
+2. Then work the outstanding list: items 5–7 are cleanup and deeper
+   verification (the dormant subset/constrained paths, the executor
+   feature-slot regression test, the sampled-distribution check). Items
+   1–4 are done this iteration.
 3. Re-run `dflash2_check.py` after **any** kernel or executor change — it is
    the correctness gate and takes ~7 minutes.
 4. Keep one engine process at a time; check `tasklist /fi "imagename eq

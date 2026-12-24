@@ -11,24 +11,17 @@ continuation instructions:
 | Item | Value |
 | --- | --- |
 | Target | `Qwen4-35B-A3B-UD-Q4_K_XL` (two shards) |
-| DFlash2 drafter | `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (240,356,608 B) |
+| DFlash2 drafter | `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (240,356,608 B) or the hosted `dflash2-Qwen4-35B-A3B-Q8_0.gguf` (431,124,512 B) |
 | MTP drafter | `mtp-Qwen4-35B-A3B-Q5_K.gguf` |
 | DFlash2 metadata | `hc_mixed`, causal, rope theta `1e7`, layers `20,24,28,32,36`, width 2048, block 8, mask id 248077 |
-| DFlash2 weights | Q4_K/Q6_K matrices and F32 norms/conv bases |
+| DFlash2 weights | Q4_K/Q6_K/Q8_0 matrices and F32 norms/conv bases |
 
-`Dflash2::Open` supports only Q4_K/Q6_K matrices (the Q4_K_M recipe). The
-`foobarbif/Qwen4-35B-A3B-DFlash2-GGUF` files fetched by the default
-`fetch-qwen4-35b-dflash2.ps1` (`Q8_0`, and similarly `BF16`) contain Q8_0/BF16
-matrices and fail to load with:
-
-```
-DFlash2 draft ...: unexpected tensor fc.weight (the Q4_K_M recipe: Q4_K or Q6_K)
-```
-
-The local Q4_K_M file loads and runs. Update the fetcher or add Q8_0/BF16 matrix
-support before treating that script as the supported download path. (Neither
-the fetcher nor the conversion script `convert_dflash2.py` is in this checkout;
-the hosted repo offers only BF16 and Q8_0, both of which fail to load.)
+`Dflash2::Open` supports the Q4_K_M (Q4_K/Q6_K) and the hosted Q8_0 recipes.
+BF16 drafter GGUFs still fail to load — there is no BF16 GEMV path for
+drafter matrices — so use the Q8_0 file (same shapes, 9/9 on the greedy gate
+and the fastest drafter on this host; see the progress doc's outstanding-work
+item 2). (Neither the fetcher `fetch-qwen4-35b-dflash2.ps1` nor the
+conversion script `convert_dflash2.py` is in this checkout.)
 
 ## Review fixes
 

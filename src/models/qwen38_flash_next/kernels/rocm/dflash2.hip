@@ -1268,6 +1268,63 @@ __global__ void __launch_bounds__(NW * 32)
   reduce_store<NW, NTILES, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows, g0);
 }
 
+// Q8_0 (34 bytes per 32 values: F16 d, 32 signed int8). A wave takes one
+// 32-value block of the 16 rows: the values are the int8 WMMA operands and
+// one scale serves the block, acc += d sa (q . a). Every load stays 2-byte
+// aligned (v4i_a2), as in the Q6_K superblocks.
+template<int NW, int NTILES, int MAX_I, bool kGroups = false>
+__global__ void __launch_bounds__(NW * 32)
+    k_gemv_q8k(Q4kSet set, int K, const v4i* __restrict__ qa,
+               const float* __restrict__ qs, int nrows) {
+  // -ffast-math reorders the sum differently in each instance, and a row must
+  // round alike in narrow and row-invariant launches.
+#pragma clang fp reassociate(off)
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c16 = lane & 15, half = lane >> 4;
+  int by = blockIdx.x, mi = 0;
+  while (mi + 1 < set.n && by >= set.blocks[mi])
+    by -= set.blocks[mi++];
+  const int r0 = by * 16;
+  const int nb = K / 32;
+  // kGroups: blockIdx.y is a group of NTILES activation tiles (a
+  // row-invariant launch wider than 64 rows); each row computes as in a
+  // one-group launch.
+  const int g0 = kGroups ? static_cast<int>(blockIdx.y) * NTILES : 0;
+  const uint8_t* __restrict__ Wrow = set.w[mi] + (size_t)(r0 + c16) * nb * 34;
+  float acc[NTILES][MAX_I];
+#pragma unroll
+  for (int t = 0; t < NTILES; ++t)
+#pragma unroll
+    for (int i = 0; i < MAX_I; ++i)
+      acc[t][i] = 0.f;
+  const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int u = wave; u < nb; u += NW) {
+    const uint8_t* blk = Wrow + (size_t)u * 34;
+    const float d = __half2float(*(const __half*)blk);
+    const v4i w0 = *(const v4i_a2*)(blk + 2);
+    const v4i w1 = *(const v4i_a2*)(blk + 18);
+#pragma unroll
+    for (int t = 0; t < NTILES; ++t) {
+      if (kGroups && (g0 + t) * 16 >= nrows)
+        continue;
+      const size_t tb = (size_t)(g0 + t) * nb + u;
+      // The chained pair sums the block's two 16-value halves in one exact
+      // int32 accumulator (|c| <= 32 * 128 * 127 < 2^24, so the float
+      // conversion is exact).
+      v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          true, qa[tb * 32 + c16], true, w0, z, false);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          true, qa[tb * 32 + c16 + 16], true, w1, c, false);
+      float sa[MAX_I];
+      row_vals<MAX_I>(qs, tb, half, sa);
+#pragma unroll
+      for (int i = 0; i < MAX_I; ++i)
+        acc[t][i] += sa[i] * (d * (float)c[i]);
+    }
+  }
+  reduce_store<NW, NTILES, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows, g0);
+}
+
 // Q2_K (84 bytes per 256 values: 16 scale bytes (4-bit scale | 4-bit min << 4)
 // per 16 values, 64 bytes of 2-bit values, F16 d, F16 dmin): value
 // 128n + 32j + l (n < 2, j < 4, l < 32) is bits 2j of byte 32n + l, group
@@ -1804,7 +1861,12 @@ __global__ void __launch_bounds__(256)
                  const int* __restrict__ ids, float* out) {
   const int i = blockIdx.x, t = threadIdx.x;
   float y;
-  if (type == 12) {  // Q4_K: d, dmin, scales[12], qs[128]
+  if (type == 8) {  // Q8_0: eight (F16 d, 32 int8) blocks per 256-value row
+    const uint8_t* b = w + (size_t)ids[i] * 272;
+    const int blk = t / 32, l = t % 32;
+    const float d = __half2float(*(const __half*)(b + blk * 34));
+    y = d * (int8_t)b[blk * 34 + 2 + l];
+  } else if (type == 12) {  // Q4_K: d, dmin, scales[12], qs[128]
     const uint8_t* b = w + (size_t)ids[i] * 144;
     const float d = __half2float(*(const __half*)b);
     const float dm = __half2float(*(const __half*)(b + 2));
@@ -1851,7 +1913,7 @@ __global__ void __launch_bounds__(256)
 }
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
                     int n, float* out) {
-  if (type != 12 && type != 14)
+  if (type != 8 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: codebook type");
   if (n <= 0)
     return;
@@ -2097,10 +2159,11 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
            int k, const _Float16* x, float* const* y, int nrows, void* qa,
            float* qs, float* xs, float* xs16, bool quantized,
            bool row_invariant) {
-  if (type != 10 && type != 12 && type != 14)
+  if (type != 8 && type != 10 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: k-quant gemv type");
-  // Past 64 rows only row-invariant Q4_K / Q6_K launches (context encoding):
-  // groups of four 16-row tiles along grid y, each row as in a 64-row launch.
+  // Past 64 rows only row-invariant Q4_K / Q6_K / Q8_0 launches (context
+  // encoding): groups of four 16-row tiles along grid y, each row as in a
+  // 64-row launch.
   if (nrows < 1 || nrows > (row_invariant ? kMaxGemvRows : 64) ||
       (nrows > 64 && type == 10) || k % 256 != 0 || n < 1 || n > kMaxGemvMats)
     throw std::runtime_error("dflash2: k-quant gemv shape");
@@ -2172,6 +2235,17 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
         k_gemv_q6k<W, T, I><<<blocks, W * 32, 0, s>>>(set, k, qap, qs, nrows);
       });
     Chk("q6k gemv");
+    return;
+  }
+  if (type == 8) {  // Q8_0
+    if (groups > 1)
+      k_gemv_q8k<NW6, 4, 8, true>
+          <<<dim3(blocks, groups), NW6 * 32, 0, s>>>(set, k, qap, qs, nrows);
+    else
+      LaunchRows<NW6>(nrows, [&]<int W, int T, int I>() {
+        k_gemv_q8k<W, T, I><<<blocks, W * 32, 0, s>>>(set, k, qap, qs, nrows);
+      });
+    Chk("q8k gemv");
     return;
   }
   if (row_invariant && nrows > 16) {

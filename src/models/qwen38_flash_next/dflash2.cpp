@@ -163,7 +163,7 @@ struct Dflash2::Impl {
             const _Float16* x16, float* const* y, int rows, bool ready = false,
             bool row_invariant = false) {
     bool quantized = ready;
-    for (const int type : {12, 14}) {
+    for (const int type : {8, 12, 14}) {
       const void* p[d2::kMaxGemvMats] = {};
       int mm[d2::kMaxGemvMats] = {};
       float* yy[d2::kMaxGemvMats] = {};
@@ -250,10 +250,12 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       const GgufTensorInfo* t = D.reader->FindTensor(n);
       if (t == nullptr)
         throw std::runtime_error("missing tensor " + std::string(n));
-      if ((t->type != GgmlType::kQ4_K && t->type != GgmlType::kQ6_K) ||
+      if ((t->type != GgmlType::kQ4_K && t->type != GgmlType::kQ6_K &&
+           t->type != GgmlType::kQ8_0) ||
           t->ElementCount() != rows * cols)
         throw std::runtime_error("unexpected tensor " + std::string(n) +
-                                 " (the Q4_K_M recipe: Q4_K or Q6_K)");
+                                 " (the Q4_K_M or Q8_0 recipe: Q4_K, Q6_K or "
+                                 "Q8_0)");
       return Mat{upload(*t), static_cast<int>(t->type)};
     };
     const std::uint64_t V = static_cast<std::uint64_t>(target.vocab);
