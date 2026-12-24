@@ -54,6 +54,24 @@ void PrewarmSnapshotPool();
 // never cross a process, so a counter is enough.
 std::atomic<std::uint64_t> next_session_id{1};
 
+// Wide-copy-span prototype knob: the rows a solo greedy history-copy chain
+// may reach before the wide segment verify takes over. Unset keeps the
+// 8-row decode cap; 9..kWideRows raises only the prompt-lookup copy cap
+// (neural drafts keep their own width), and DecodeStep verifies wider
+// chains through ForwardWide. GO/NO-GO measurement for the wide path.
+std::size_t WideCopySpan() {
+  static const std::size_t rows = [] {
+    const char* value = std::getenv("GUFO_WIDE_SPAN");
+    if (value == nullptr)
+      return std::size_t{0};
+    const long parsed = std::strtol(value, nullptr, 10);
+    if (parsed < 9 || parsed > rocm::Executor::kWideRows)
+      return std::size_t{0};
+    return static_cast<std::size_t>(parsed);
+  }();
+  return rows;
+}
+
 // Sampled drafting stops once the chain is unlikely to survive: each
 // proposal multiplies an acceptance estimate looked up from the draft head's
 // own top probability, and drafting ends when the product falls below
@@ -1852,7 +1870,20 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // sampled request's proposals or RNG sequence.
   const bool lookup = model_->options_.prompt_lookup && !batch_drafts;
   if (lookup) {
-    pending->lookup_cap = lookup_.Step(base) ? cap : 0;
+    // Wide-copy-span prototype: a solo greedy chain may exceed the 8-row
+    // decode width when history copies fill it; only copies may pass the
+    // cap, so the neural draft width (and its draft cost) stays put. The
+    // chain still may not exceed the request's token budget or the context
+    // room: the serve runner rejects a step returning more tokens than its
+    // budget, and cap only priced those into the 8-row width.
+    std::size_t copy_cap = cap;
+    if (gpu_greedy) {
+      const std::size_t span =
+          std::min(WideCopySpan(), std::min(max_tokens, room));
+      if (span > copy_cap)
+        copy_cap = span;
+    }
+    pending->lookup_cap = lookup_.Step(base) ? copy_cap : 0;
     if (pending->lookup_cap != 0) {
       lookup_.Extend(tokens_, sampled);
     }
@@ -1943,10 +1974,12 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return true;
   }
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
-  std::array<rocm::ArgmaxCandidate, kMaxMtpDraftTokens> greedy{};
+  // Wide copy chains propose up to the span minus the anchor, beyond the
+  // neural draft cap; size the candidate buffer to the chain itself.
+  std::vector<rocm::ArgmaxCandidate> greedy(k - 1);
   if (gpu_greedy &&
-      !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
-                                 std::span(chain).subspan(1), error_msg)) {
+      !exec.GreedyMtpPredictions(greedy, sampler, std::span(chain).subspan(1),
+                                 error_msg)) {
     return false;
   }
   // Tuning::fast_sampling: sampled verification reads GPU-selected
@@ -2191,11 +2224,21 @@ bool Session::DecodeStep(std::size_t max_tokens,
   if (!pending.speculative) {
     frontier_pending_ = false;  // the forward rewrites the whole row
   }
-  if (!model_->executor_->Forward(
-          *session_, pending.chain, pending.chain.size(), logits,
-          pending.speculative ? rocm::Executor::ForwardMode::kVerify
-                              : rocm::Executor::ForwardMode::kDecode,
-          error_msg, pending.rows_on_device)) {
+  // Wide-copy-span prototype: chains wider than the decode cap can only be
+  // solo greedy history-copy chains (the span raises only the copy cap);
+  // verify them as one wide pass of kDecodeRows-row segments.
+  if (pending.gpu_verification &&
+      pending.chain.size() > rocm::Executor::kDecodeRows) {
+    if (!model_->executor_->ForwardWide(*session_, pending.chain, error_msg) ||
+        !model_->executor_->SelectBatchLogits(0, pending.chain.size(), logits,
+                                              error_msg)) {
+      return false;
+    }
+  } else if (!model_->executor_->Forward(
+                 *session_, pending.chain, pending.chain.size(), logits,
+                 pending.speculative ? rocm::Executor::ForwardMode::kVerify
+                                     : rocm::Executor::ForwardMode::kDecode,
+                 error_msg, pending.rows_on_device)) {
     return false;
   }
   const bool ok = FinishDecode(request, pending, error_msg);

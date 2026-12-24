@@ -80,6 +80,51 @@ the Increment-1 fix stays as dead-code correctness insurance.
 rows-audit `VERIFY_ROWS: PASS`; **plus the real wide-path speed benchmark** (the
 go/no-go number).
 
+## Stage-2 GO/NO-GO — MEASURED 2026-12-23 (prototype in working tree, uncommitted)
+
+Minimal solo wiring, engine-side only (`engine.cpp` +48/−9), env-gated `GUFO_WIDE_SPAN`
+(unset = off; 9..64 raises the copy cap). Neural drafts, `max_speculative`,
+`max_logit_rows`, DFlash2, and packed waves untouched — chains exceed 8 rows only when
+prompt-lookup copies fill them, greedy solo requests only. Four edits: `WideCopySpan()`
+helper; `lookup_cap` raise clamped to `min(span, max_tokens, room)` (runner budget
+invariant: a step must not return more tokens than its budget —
+`text_generation_scheduler.cpp:878` passes the DECREMENTING remaining budget,
+`text_model_runner.cpp:1514` throws on overrun; found via HTTP 500 repro at the
+512-token tail); `DecodeStep` routes `gpu_verification` chains > `kDecodeRows` through
+`ForwardWide` + `SelectBatchLogits(0, k, …)`; `FinishDecode`'s 7-slot greedy array →
+`vector(k-1)`. Probe: `tools/models/qwen4_35b_a3b/wide_span_probe.py` (copy-heavy
+verbatim-repeat workload, both arms sequentially, cross-arm token-exactness check).
+
+**Gates (fixed build):** rows-audit `VERIFY_ROWS: PASS` (wide R=9/16 + rollback trials
+exact); `batch_route_rows_test` exact R=1..16; `snapshot_test` round trips exact=1;
+`dflash2_check.py` 9/9 greedy + sampled sanity; `check-format.py` PASS (658 files).
+`session_test` FAILS identically at HEAD (stash-proven): `batched snapshot state
+differs: 1` — the 4095-token sparse-boundary prompt, hidden-state only; pre-existing
+(suspect `f1426b0f0` #655 small-MTP-draft-head multi-session or earlier), not this work.
+
+**Speed (n=2 runs, greedy temp 0, 512 tokens, MTP arm, serve path):**
+
+| depth | baseline tok/s | wide(16) tok/s | Δ |
+|---|---|---|---|
+| 2048 (pure verbatim copy, 100% accept) | 154.0 / 158.1 | 166.1 / 165.3 | **+7.9% / +4.6%** |
+| 8192 (model refused copy; chains ≤8) | 42.0 / 42.7 | 43.3 / 43.5 | +3.1% / +1.9% |
+| 32768 (refused; chains ≤8) | 28.7 / 28.6 | 28.5 / 28.4 | −0.7% / −0.7% |
+
+Cross-arm completions IDENTICAL at all depths, both runs — the wide path is
+token-exact through the production serve loop. Drafted/accepted deterministic across
+runs (447/447 vs 478/478 at 2048: wide drafts 31 more accepted tokens via 16-row
+chains).
+
+**Verdict: GO, modest.** The segmented wide path pays on pure copy workloads
+(+5–8%, below crucible's +19–25% claim — gufo's baseline MTP already 100%-accepts at
+the 8-row cap, so wide only saves verify-pass overhead, net of segment-state cost) and
+is neutral (no regression) when copies don't engage. Adaptive CopySpan policy (reset
+on miss) would protect mixed workloads; not needed for the GO decision. The refusal
+dominated 8192/32768 (chains stayed ≤8 → span never engaged), so mixed-workload
+coverage is thin — a stronger copy instruction or a different corpus would sharpen it.
+Full Increment-1 (unlock caps, adaptivity, broader gates) awaits the user's go-ahead
+with these numbers.
+
 ## Environment
 
 - Host: Windows 11, AMD Strix Halo gfx1151 (Radeon 8060S), 128 GB unified (~96 GB GPU
@@ -146,4 +191,6 @@ shared) — reading/editing it is correct and in scope; loading Flash-Next weigh
   → 8ed7db007  test(qwen4): extend row-invariance gates to the wide batch route [Inc1]
 ```
 
-Tree clean, not pushed. **Next action: Stage-2 GO/NO-GO measurement (above).**
+Stage-2 prototype (`engine.cpp` +48/−9) and probe (`wide_span_probe.py`) in working
+tree, uncommitted; not pushed. **Next action: user GO/NO-GO decision on the full
+Increment-1 unlock with the measured numbers above.**
