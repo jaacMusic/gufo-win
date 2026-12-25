@@ -45,6 +45,11 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  /// Host base of the pinned verify-frontier rows, or nullptr when this
+  /// session has no mapped frontier (callers fall back to host staging).
+  [[nodiscard]] float* pinned_frontier() const noexcept {
+    return pinned_frontier_;
+  }
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
@@ -148,6 +153,10 @@ private:
   std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
   std::unordered_set<std::uint64_t> warmed_;
   std::vector<void*> allocations_;
+  /// Pinned verify-frontier rows: host base plus the mapped device pointer.
+  /// mapped_frontier_ stays null for the one-row fallback (never shared).
+  float* pinned_frontier_{nullptr};
+  float* mapped_frontier_{nullptr};
   std::size_t allocated_bytes_{0};
   std::size_t rollback_bytes_{0};
   std::function<bool()> is_cancelled_;
@@ -196,6 +205,9 @@ public:
   [[nodiscard]] std::size_t SessionBytes(
       core::SessionMode mode, std::uint32_t max_context,
       std::uint32_t rollback_depth) const noexcept;
+  /// Bytes of the pinned verify frontier a speculative session allocates, or
+  /// 0 when the frontier fast path does not apply.
+  [[nodiscard]] std::size_t FrontierBytes() const noexcept;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
 
   /// L-REL-2: before an NPU prefill chunk, copies the state the chunk adds to
@@ -315,6 +327,12 @@ public:
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,
                                    std::string* error_msg) const;
+  /// True when VerificationLogits() is this session's mapped pinned frontier,
+  /// i.e. the last forward was a shared greedy verification.
+  [[nodiscard]] bool SharedVerification(const Session& session) const noexcept {
+    return session.mapped_frontier_ != nullptr &&
+           selected_logits_ == session.mapped_frontier_;
+  }
 
   /// Keeps the first `keep` (1..n) tokens of the last speculative batch and
   /// discards the rest. If `logits` is supplied, copies the kept frontier
@@ -385,10 +403,13 @@ public:
                                      std::string* error_msg) const;
 
   /// Greedy verification keeps full logit rows on the GPU, including penalties.
+  /// With next_anchor, predictions holds one row more than drafts: the final
+  /// row predicts the token after the last draft (the next-cycle anchor).
   [[nodiscard]] bool GreedyMtpPredictions(
       std::span<ArgmaxCandidate> predictions,
       const sampling::SamplerState& sampler,
-      std::span<const std::int32_t> drafts, std::string* error_msg) const;
+      std::span<const std::int32_t> drafts, std::string* error_msg,
+      bool next_anchor = false) const;
 
   /// The top kMtpCandidates logits of each of the last forward's first
   /// rows.size() rows, selected on the GPU like the draft candidates. Lets
@@ -701,7 +722,8 @@ private:
                    bool download_logits, bool speculative, bool sparse,
                    std::uint32_t start_pos, std::uint32_t pool_grid,
                    std::uint32_t first_layer, std::uint32_t end_layer,
-                   std::string* error_msg) const;
+                   std::string* error_msg,
+                   float* shared_logits = nullptr) const;
   /// Applies the session's chained GDN update rows to its state, so a path
   /// that is not chaining reads the state the last pass left behind.
   void MaterializeGdn(const Session& session) const;
@@ -939,6 +961,10 @@ private:
   /// halo_wave32_ and the model speculates: enables shared verification, the
   /// mapped pinned frontier and the predictor embedding cache.
   bool halo_mtp_{false};
+  /// Pinned greedy-argmax results: host base and mapped device pointer. The
+  /// shared-verification gather writes here; the host copies after a drain.
+  ArgmaxCandidate* greedy_host_{nullptr};
+  ArgmaxCandidate* greedy_mapped_{nullptr};
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
   [[nodiscard]] std::size_t WideSegmentFloats() const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,

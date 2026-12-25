@@ -158,6 +158,9 @@ public:
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
+  /// Caps the shared (mapped pinned) verification frontier width before any
+  /// session is created; a zero-row cap forces the host-staging fallback.
+  void LimitFrontierRows(std::uint32_t rows) noexcept;
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] const tokenization::QwenTokenizer& tokenizer() const noexcept {
@@ -411,11 +414,23 @@ private:
   std::uint64_t id_{0};
   std::uint64_t epoch_{0};
   std::vector<std::int32_t> tokens_;
-  mutable std::vector<float> logits_;
+  /// The live frontier row of target logits. Points into the session's
+  /// mapped pinned frontier when it has one (host_logits_ then stays
+  /// empty), else into host_logits_. Every write goes through
+  /// MutableLogits(), which also clears frontier_argmax_.
+  mutable std::span<float> logits_;
+  mutable std::vector<float> host_logits_;
+  /// Greedy anchor reuse: the model argmax of the kept frontier row from the
+  /// last greedy cycle, valid only while the sampler can use an unmodified
+  /// argmax (PrepareDecode checks before reusing it).
+  mutable std::optional<std::int32_t> frontier_argmax_;
   /// A sampled cycle's rollback left the frontier row in flight (see
   /// FinishDecode): logits_ is stale until EnsureFrontier fetches it.
   mutable bool frontier_pending_{false};
   bool EnsureFrontier(std::string* error_msg = nullptr) const;
+  /// Rebinds logits_ to the current frontier row and returns its base;
+  /// clears frontier_argmax_ because the row's content is about to change.
+  float* MutableLogits() const noexcept;
   /// GPU-selected top candidates of logits_, valid only from a sampled MTP
   /// cycle's FinishDecode until the next PrepareDecode consumes them.
   MtpCandidateLogits anchor_candidates_{};

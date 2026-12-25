@@ -263,6 +263,7 @@ Session::~Session() {
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
+  (void)hipHostFree(pinned_frontier_);
 }
 
 void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
@@ -444,7 +445,8 @@ Executor::~Executor() {
         static_cast<void*>(mtp_token_host_), static_cast<void*>(counts_host_),
         static_cast<void*>(mtp_candidates_host_),
         static_cast<void*>(verify_candidates_host_),
-        static_cast<void*>(tiles_host_), static_cast<void*>(done_flag_)}) {
+        static_cast<void*>(tiles_host_), static_cast<void*>(done_flag_),
+        static_cast<void*>(greedy_host_)}) {
     if (p != nullptr) {
       (void)hipHostFree(p);
     }
@@ -518,6 +520,20 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         std::string_view(prop.gcnArchName).starts_with("gfx1151");
     e->halo_wave32_ = wave32;
     e->halo_mtp_ = wave32 && e->speculative();
+  }
+  if (e->halo_mtp_) {
+    // Shared verification gathers greedy argmaxes straight into pinned host
+    // memory; the mapped alias lets the gather kernel write it from the GPU.
+    void* host = nullptr;
+    if (!Check(hipHostMalloc(&host, 7 * sizeof(ArgmaxCandidate),
+                             hipHostMallocMapped | hipHostMallocCoherent),
+               "pinned greedy argmax", error_msg) ||
+        !Check(hipHostGetDevicePointer(
+                   reinterpret_cast<void**>(&e->greedy_mapped_), host, 0),
+               "mapped greedy argmax", error_msg)) {
+      return nullptr;
+    }
+    e->greedy_host_ = static_cast<ArgmaxCandidate*>(host);
   }
   if (!Check(hipStreamCreate(&e->primary_stream_), "hipStreamCreate",
              error_msg) ||
@@ -1162,6 +1178,29 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       s->mtp_.draft_ids = Alloc<std::int32_t>(a, kMtpDraftExtraRows, error_msg,
                                               &s->allocated_bytes_);
     }
+    // Shared greedy verification writes the target logit rows straight into
+    // this session's pinned frontier instead of staging them on the GPU.
+    const std::size_t frontier_bytes = FrontierBytes();
+    if (frontier_bytes > 0) {
+      void* pinned = nullptr;
+      if (!Check(hipHostMalloc(&pinned, frontier_bytes,
+                               hipHostMallocMapped | hipHostMallocCoherent),
+                 "pinned verify frontier", error_msg)) {
+        return nullptr;
+      }
+      s->pinned_frontier_ = static_cast<float*>(pinned);
+      if (!Check(hipHostGetDevicePointer(
+                     reinterpret_cast<void**>(&s->mapped_frontier_), pinned, 0),
+                 "mapped verify frontier", error_msg)) {
+        return nullptr;
+      }
+      if (frontier_bytes <= std::size_t{c.vocab_size} * sizeof(float)) {
+        // One row never satisfies the shared condition (it needs >= 2 rows);
+        // the host pointer alone serves the fallback paths.
+        s->mapped_frontier_ = nullptr;
+      }
+      s->allocated_bytes_ += frontier_bytes;
+    }
   }
   for (void* p : a) {
     if (p == nullptr) {
@@ -1548,6 +1587,16 @@ bool Executor::NpuRetryBackupMs(double* ms) const {
   return true;
 }
 
+std::size_t Executor::FrontierBytes() const noexcept {
+  if (!halo_mtp_ || config().hidden_size != 2048 ||
+      config().vocab_size != 248320) {
+    return 0;
+  }
+  const std::uint32_t rows =
+      std::min({kVecBatch, options_.max_speculative, frontier_rows_cap_});
+  return std::size_t{rows} * config().vocab_size * sizeof(float);
+}
+
 std::size_t Executor::SessionBytes(
     core::SessionMode mode, std::uint32_t max_context,
     std::uint32_t rollback_depth) const noexcept {
@@ -1609,6 +1658,7 @@ std::size_t Executor::SessionBytes(
          sizeof(Session::Control) +
          (mode == core::SessionMode::kSpeculative
               ? kv + index + hidden_rows * c.HcDim() * sizeof(float) +
+                    FrontierBytes() +
                     (model_->draft_output().empty()
                          ? 0
                          : std::size_t{kMtpDraftExtraRows} *
@@ -3911,7 +3961,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (mode == ForwardMode::kPrefill && model_->npu_prefill())
     model_->npu_prefill()->BeginChunk(static_cast<unsigned>(tokens.size()));
 #endif
-  const bool speculative = mode == ForwardMode::kVerify;
+  const bool speculative =
+      mode == ForwardMode::kVerify || mode == ForwardMode::kVerifyShared;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -4033,12 +4084,21 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                           speculative && logits == nullptr && n_logits > 0 &&
                           n_logits <= options_.max_logit_rows &&
                           verify_candidates_host_ != nullptr;
+  // Shared greedy verification: the logit rows land in the session's mapped
+  // pinned frontier, so the host never stages them and the kept row is the
+  // next cycle's anchor without a host scan.
+  const bool shared = mode == ForwardMode::kVerifyShared &&
+                      session.mapped_frontier_ != nullptr &&
+                      logits == nullptr && n_logits == n && n >= 2 &&
+                      n <= kVecBatch && n <= options_.max_speculative &&
+                      !candidates;
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{candidates} << 36);
+                            (std::uint64_t{candidates} << 36) |
+                            (std::uint64_t{shared} << 37);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -4074,7 +4134,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const auto body = [&] {
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg);
+                       first_layer, c.num_layers, error_msg,
+                       shared ? session.mapped_frontier_ : nullptr);
   };
   // Only the suffix waits for its pinned n-gram rows. During eager
   // execution and capture, Ple performs this wait at the same boundary.
@@ -4122,6 +4183,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   // The pass has completed: its candidate lists are on the host.
   verify_candidates_ready_ = candidates ? n_logits : 0;
+  if (shared) {
+    selected_logits_ = session.mapped_frontier_;
+  }
   if (n_logits > 0 && logits != nullptr) {
     std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
                 logits);
@@ -4382,7 +4446,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool speculative, bool sparse,
                            std::uint32_t start_pos, std::uint32_t pool_grid,
                            std::uint32_t first_layer, std::uint32_t end_layer,
-                           std::string* error_msg) const {
+                           std::string* error_msg, float* shared_logits) const {
   const Config& c = config();
   if (first_layer == 0) {
     if (!CopyPinned(control_host_, session.control_, sizeof(Session::Control),
@@ -4769,7 +4833,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const DeviceMixer& head = model_->hc_head();
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
                n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+        !Dense(model_->output(), s_.mixed,
+               shared_logits != nullptr ? shared_logits : s_.logits, n_logits,
+               error_msg)) {
       return false;
     }
     if (download_logits &&
@@ -4851,12 +4917,18 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   if (defer_frontier && logits == nullptr) {
     defer_frontier = false;
   }
-  if (logits != nullptr &&
-      !CopyPinned(VerificationLogits() +
-                      static_cast<std::size_t>(keep - 1) * c.vocab_size,
-                  defer_frontier ? frontier_host_ : logits_host_,
-                  c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream_,
-                  "frontier download", error_msg)) {
+  // Direct download: the kept row lands straight in the caller's pinned
+  // frontier row, so no staging copy is needed after the drain.
+  const bool direct = logits != nullptr && logits == session.pinned_frontier_ &&
+                      !defer_frontier;
+  const auto download = [&](float* dest) {
+    return CopyPinned(VerificationLogits() +
+                          static_cast<std::size_t>(keep - 1) * c.vocab_size,
+                      dest, c.vocab_size * sizeof(float), hipMemcpyDeviceToHost,
+                      stream_, "frontier download", error_msg);
+  };
+  if (logits != nullptr && !direct &&
+      !download(defer_frontier ? frontier_host_ : logits_host_)) {
     return false;
   }
   if (keep == n && logits == nullptr) {
@@ -4999,11 +5071,17 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     unwaited_ = true;
     return true;
   }
+  // The session-owned transfer starts only when the remaining operation is
+  // the drain: a failed restore must not leave a write in flight to session
+  // memory that the caller already considers rolled back.
+  if (direct && !download(logits)) {
+    return false;
+  }
   if (!Wait("rollback", error_msg)) {
     return false;
   }
   Tl().Host(Timeline::kSynced);
-  if (logits != nullptr) {
+  if (logits != nullptr && !direct) {
     std::copy_n(logits_host_, c.vocab_size, logits);
   }
   return true;
@@ -5513,8 +5591,14 @@ bool Executor::RestoreSnapshot(Session& session,
 bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     const sampling::SamplerState& sampler,
                                     std::span<const std::int32_t> drafts,
-                                    std::string* error_msg) const {
+                                    std::string* error_msg,
+                                    bool next_anchor) const {
   const auto rows = predictions.size();
+  if (next_anchor &&
+      (rows > 3 || !sampler.config().can_use_unmodified_argmax())) {
+    AssignError(error_msg, "invalid greedy frontier selection");
+    return false;
+  }
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr) {
     // A wide copy verification: rows of at most seven at a time, each with
@@ -5534,7 +5618,7 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     return ok;
   }
   if (rows == 0 || rows > options_.max_logit_rows || rows > 7 ||
-      drafts.size() != rows || s_.mtp_ids == nullptr) {
+      drafts.size() + (next_anchor ? 1 : 0) != rows || s_.mtp_ids == nullptr) {
     AssignError(error_msg, "invalid greedy MTP verification request");
     return false;
   }
@@ -5587,8 +5671,20 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
         {reinterpret_cast<float*>(s_.mtp_scratch_ids),
          MtpCandidateWorkspaceSize(vocab)},
         stream_);
-    GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids, s_.mtp_argmax,
+    // The shared-verification gather writes the argmaxes straight into
+    // pinned host memory; the host copies them after the drain.
+    const bool direct = greedy_mapped_ != nullptr && !capturing_;
+    GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids,
+                           direct ? greedy_mapped_ : s_.mtp_argmax,
                            static_cast<std::uint32_t>(rows), vocab, stream_);
+    if (direct) {
+      if (!Check(hipStreamSynchronize(stream_), "greedy MTP verification",
+                 error_msg)) {
+        return false;
+      }
+      std::copy_n(greedy_host_, rows, predictions.data());
+      return true;
+    }
   }
   const bool copied = Check(
       hipMemcpyAsync(predictions.data(), s_.mtp_argmax,

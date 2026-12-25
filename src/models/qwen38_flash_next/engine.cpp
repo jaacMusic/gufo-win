@@ -498,6 +498,11 @@ bool Model::HasMtp() const noexcept {
   return device_->has_mtp();
 }
 
+void Model::LimitFrontierRows(std::uint32_t rows) noexcept {
+  if (executor_ != nullptr)
+    executor_->LimitFrontierRows(rows);
+}
+
 std::size_t Model::ExpandedQ8_0Tensors() const noexcept {
   std::size_t count = 0;
   for (const LayerWeights& layer : weights_->layers) {
@@ -578,7 +583,9 @@ Session::Session(std::shared_ptr<Model> model,
       // GUFO_WIDE_SPAN is the adaptive ceiling; unset (0) keeps the 8-row cap.
       copy_width_(WideCopySpan()),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
-  logits_.resize(model_->VocabSize());
+  if (session_->pinned_frontier() == nullptr)
+    host_logits_.resize(model_->VocabSize());
+  (void)MutableLogits();
   accept_table_.Seed(kMtpAcceptByTop, 32.0F);
 }
 
@@ -618,12 +625,22 @@ bool Session::EnsureFrontier(std::string* error_msg) const {
     return true;
   }
   frontier_pending_ = false;
-  return model_->executor_->FinishFrontier(logits_.data(), error_msg);
+  return model_->executor_->FinishFrontier(MutableLogits(), error_msg);
+}
+
+float* Session::MutableLogits() const noexcept {
+  frontier_argmax_.reset();
+  float* row = session_->pinned_frontier();
+  if (row == nullptr)
+    row = host_logits_.data();
+  logits_ = {row, static_cast<std::size_t>(model_->VocabSize())};
+  return row;
 }
 
 void Session::Reset() {
   (void)EnsureFrontier();
   valid_ = false;
+  frontier_argmax_.reset();
   session_->Reset();
   tokens_.clear();
   lookup_.Clear();
@@ -854,7 +871,7 @@ bool Session::RestorePayload(std::span<const std::uint8_t> payload,
   }
   lookup_.Restore(header.lookup);
   ForgetDraftVocab();
-  logits_ = std::move(logits);
+  std::copy_n(logits.data(), logits.size(), MutableLogits());
   anchor_candidates_valid_ = false;
   hidden_base_ = info.position - info.hidden_rows;
   draft_token_ = 0;
@@ -1174,7 +1191,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     const auto serial_before = pref ? pref->chunk_serial() : 0;
     const auto noted_before = npu::RequestChunksNoted();
 #endif
-    bool forwarded = exec.Forward(*session_, chunk, 1, logits_.data(), mode,
+    bool forwarded = exec.Forward(*session_, chunk, 1, MutableLogits(), mode,
                                   error_msg, /*verify_candidates=*/false, next);
     if (ttft_probe::On()) {
       double ple_ms = 0.0;
@@ -1202,8 +1219,8 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         std::string retry_error;
         forwarded = exec.RestoreNpuRetryBackup(*session_, &retry_error);
         forwarded =
-            forwarded && exec.Forward(*session_, chunk, 1, logits_.data(), mode,
-                                      &retry_error,
+            forwarded && exec.Forward(*session_, chunk, 1, MutableLogits(),
+                                      mode, &retry_error,
                                       /*verify_candidates=*/false, next);
         if (forwarded) {
           npu::Faults().gpu_retries.fetch_add(1, std::memory_order_relaxed);
@@ -1324,7 +1341,7 @@ bool Session::TeacherForce(std::span<const std::int32_t> tokens,
     return false;
   }
   const std::size_t pos0 = tokens_.size();
-  std::copy_n(rows->data() + (n - 1) * vocab, vocab, logits_.begin());
+  std::copy_n(rows->data() + (n - 1) * vocab, vocab, MutableLogits());
   tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
   if (D2Enabled() && mode != rocm::Executor::ForwardMode::kVerify)
     D2Commit(pos0, static_cast<std::uint32_t>(n));
@@ -1769,7 +1786,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // After a sampled MTP cycle logits_ is the kept verification row, whose
   // candidate list FinishDecode left behind: sample it without a full scan.
   std::optional<sampling::TokenId> fast_anchor;
-  if (anchor_candidates_valid_) {
+  // Greedy anchor reuse: FinishDecode already computed the model argmax of
+  // the kept frontier row; reuse it while the sampler takes unmodified
+  // argmaxes (no penalties, no pending draw, nothing suppressed).
+  if (frontier_argmax_ && sampler.CanUsePlainArgmax())
+    fast_anchor = *frontier_argmax_;
+  if (!fast_anchor && anchor_candidates_valid_) {
     anchor_candidates_valid_ = false;
     // A frontier row still in flight is the very row the verify graph
     // selected these candidates from (FinishDecode).
@@ -1891,8 +1913,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->width = width;
   pending->gated = true;
   // Let a solo greedy cycle keep probing past its first AR backoff while one
-  // draft still beats plain decoding (see MtpBackoff in Observe).
+  // draft still beats plain decoding (see MtpBackoff in Observe). The shared
+  // frontier is what makes the solo greedy route the fast path.
   if (!batch_drafts && occupancy <= 1 &&
+      session_->pinned_frontier() != nullptr &&
       sampler.config().can_use_unmodified_argmax())
     pending->backoff_mode = MtpBackoff::kSoloGreedy;
   pending->draft_confidence = draft_confidence_;
@@ -2041,12 +2065,17 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return true;
   }
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
+  // Shared greedy verification keeps the frontier rows in the session's
+  // pinned memory; a short chain also verifies the row past the last
+  // draft, whose argmax becomes the next cycle's anchor without a scan.
+  const bool shared = exec.SharedVerification(*session_);
+  const bool next_anchor = shared && k <= 3;
   // Wide copy chains propose up to the span minus the anchor, beyond the
   // neural draft cap; size the candidate buffer to the chain itself.
-  std::vector<rocm::ArgmaxCandidate> greedy(k - 1);
+  std::vector<rocm::ArgmaxCandidate> greedy(next_anchor ? k : k - 1);
   if (gpu_greedy &&
       !exec.GreedyMtpPredictions(greedy, sampler, std::span(chain).subspan(1),
-                                 error_msg)) {
+                                 error_msg, next_anchor)) {
     return false;
   }
   // Tuning::fast_sampling: sampled verification reads GPU-selected
@@ -2176,13 +2205,24 @@ bool Session::FinishDecode(const DecodeRequest& request,
   const bool defer_frontier =
       !gpu_verification && pending.rows_on_device && have_candidates;
   frontier_pending_ = false;
-  if (!exec.Rollback(
-          *session_, keep, error_msg,
-          gpu_verification || pending.rows_on_device ? logits_.data() : nullptr,
-          defer_frontier)) {
+  // The greedy/shared paths need the kept row on the host; the shared pass
+  // already wrote it into the pinned frontier, so Rollback skips the
+  // download there. MutableLogits() also clears any stale anchor reuse.
+  float* row =
+      gpu_verification || pending.rows_on_device ? MutableLogits() : nullptr;
+  if (!exec.Rollback(*session_, keep, error_msg, shared ? nullptr : row,
+                     defer_frontier)) {
     return false;
   }
   frontier_pending_ = defer_frontier;
+  if (shared && row != nullptr)
+    logits_ = {row + static_cast<std::size_t>(keep - 1) * vocab, vocab};
+  frontier_argmax_.reset();
+  if (session_->pinned_frontier() != nullptr && gpu_greedy && !result->stop &&
+      (keep < k || next_anchor) && sampler.CanUsePlainArgmax() &&
+      std::isfinite(greedy[keep - 1].value)) {
+    frontier_argmax_ = greedy[keep - 1].index;
+  }
   if (pending.d2) {
     // Calibrate on the observed drafts: those kept and the first rejected.
     auto& cal = sampled ? d2_cal_sampled_ : d2_cal_;
@@ -2199,7 +2239,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
     // Rows kept on the GPU: Rollback already wrote the frontier to logits_.
     if (!pending.rows_on_device) {
       std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
-                  logits_.begin());
+                  MutableLogits());
     }
     // The next PrepareDecode samples its anchor from this row's list.
     anchor_candidates_valid_ = have_candidates;
@@ -2322,7 +2362,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
       pending.speculative && !pending.gpu_verification && pending.sampled &&
       platform::PlatformTuning().fast_sampling && sampler.config().top_k > 0 &&
       !sampler.config().penalties_enabled();
-  float* logits = !pending.speculative ? logits_.data()
+  float* logits = !pending.speculative ? MutableLogits()
                   : pending.gpu_verification || pending.rows_on_device
                       ? nullptr
                       : verify_logits_.data();
@@ -2341,8 +2381,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
     }
   } else if (!model_->executor_->Forward(
                  *session_, pending.chain, pending.chain.size(), logits,
-                 pending.speculative ? rocm::Executor::ForwardMode::kVerify
-                                     : rocm::Executor::ForwardMode::kDecode,
+                 pending.speculative
+                     ? (pending.d2 || !sampler.CanUsePlainArgmax()
+                            ? rocm::Executor::ForwardMode::kVerify
+                            : rocm::Executor::ForwardMode::kVerifyShared)
+                     : rocm::Executor::ForwardMode::kDecode,
                  error_msg, pending.rows_on_device)) {
     return false;
   }
@@ -2667,7 +2710,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         continue;
       }
       session.anchor_candidates_valid_ = false;
-      float* logits = !p.speculative       ? session.logits_.data()
+      float* logits = !p.speculative       ? session.MutableLogits()
                       : p.gpu_verification ? nullptr
                                            : session.verify_logits_.data();
       try {
@@ -2740,7 +2783,8 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     }
     try {
       session.anchor_candidates_valid_ = false;
-      if (!exec.SelectBatchLogits(i, 1, session.logits_.data(), &outcome.error))
+      if (!exec.SelectBatchLogits(i, 1, session.MutableLogits(),
+                                  &outcome.error))
         continue;
       session.hidden_base_ = static_cast<std::uint32_t>(session.tokens_.size());
       session.tokens_.push_back(requests[i].token);
