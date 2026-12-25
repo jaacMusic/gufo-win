@@ -1361,6 +1361,7 @@ struct Session::PendingDecode {
   bool wide_cap{false};
   bool draft_subset{false};  ///< this cycle drafts through the subset head
   bool sampled_subset_cost{false};
+  MtpBackoff backoff_mode{MtpBackoff::kDefault};
   std::uint32_t policy_concurrency{0};
   /// ModelOptions::mtp_survival for this cycle (sampled, unplanned).
   bool survival{false};
@@ -1737,6 +1738,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->policy_concurrency = MtpPolicyConcurrency(
       sampler.config().uses_random_sampling(), sampler.config().seed >= 0,
       batch_drafts.has_value(), occupancy);
+  if (batch_drafts && !sampler.config().uses_random_sampling())
+    pending->backoff_mode = MtpBackoff::kPlannedGreedy;
   // Every chain ends after its first proposal below the gate (greedy: the
   // head's confidence, read back with each draft token in every path;
   // sampled: host-side q). An unplanned cycle drafts to its budget; a jointly
@@ -1887,6 +1890,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->draft = draft_token_;
   pending->width = width;
   pending->gated = true;
+  // Let a solo greedy cycle keep probing past its first AR backoff while one
+  // draft still beats plain decoding (see MtpBackoff in Observe).
+  if (!batch_drafts && occupancy <= 1 &&
+      sampler.config().can_use_unmodified_argmax())
+    pending->backoff_mode = MtpBackoff::kSoloGreedy;
   pending->draft_confidence = draft_confidence_;
   pending->base = base;
   pending->speculative = true;
@@ -1935,6 +1943,19 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     return true;
   }
   if (!defer_head) {
+    // After keeping only the anchor, probe once before extending a
+    // moderately confident chain again. Use the saved hidden-row count,
+    // not the transient argmax hint, so checkpoint replay prices it alike.
+    // Sparse verification still benefits from longer chains.
+    const bool dense_solo =
+        pending->backoff_mode == MtpBackoff::kSoloGreedy &&
+        base + pending->width <= model_->config().indexer_top_k;
+    if (dense_solo && pending->width > 2 &&
+        pending->draft_confidence >= kMtpGateProbability &&
+        pending->draft_confidence < 0.90F && KeptHiddenRows() == 1 &&
+        draft_length_.State().explored_depth != 0)
+      width = pending->width = 2;
+    const auto prompt_end = lookup_.Save().request_start;
     while (pending->chain.size() < width) {
       AppendDraft(*pending);
       if (request.stop_at_eos && model_->IsStopToken(pending->chain.back())) {
@@ -1957,6 +1978,15 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         break;
       }
       if (GateStops(*pending)) {
+        pending->width = pending->chain.size();
+        break;
+      }
+      // Still verify the conflicting proposal. Only skip the recursive
+      // predictions beyond it; strong drafts retain their normal width.
+      if (dense_solo && pending->chain.size() < pending->width &&
+          pending->draft_confidence < 0.95F && prompt_end <= base &&
+          MtpPromptConflict(std::span(tokens_).first(prompt_end),
+                            pending->chain)) {
         pending->width = pending->chain.size();
         break;
       }
@@ -2206,9 +2236,10 @@ bool Session::FinishDecode(const DecodeRequest& request,
   stats_.small_head_cycles += pending.draft_subset;
   // A target stop ends the request; it does not classify the remaining
   // proposals as failed predictions.
-  draft_length_.Observe(
-      observed, result->stop || mtp_all ? observed : mtp_drafts, base,
-      pending.policy_concurrency, pending.sampled_subset_cost);
+  draft_length_.Observe(observed,
+                        result->stop || mtp_all ? observed : mtp_drafts, base,
+                        pending.policy_concurrency, pending.sampled_subset_cost,
+                        pending.backoff_mode);
   // Same per-proposal evidence refines the online accept table. Bin each
   // proposal by its draft top-probability; every drafted MTP proposal up to
   // the kept prefix was accepted, the next one (if drafted) was rejected.
