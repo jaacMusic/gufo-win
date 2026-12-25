@@ -222,7 +222,7 @@ public:
   /// Drains the stream first; a no-op when nothing is allocated.
   void ReleaseNpuRetryBackup() const;
 
-  enum class ForwardMode { kDecode, kVerify, kPrefill };
+  enum class ForwardMode { kDecode, kVerify, kPrefill, kVerifyShared };
 
   /// Appends `tokens` (at most max_batch) to the session and returns the
   /// logits of the last `n_logits` tokens in `logits` (n_logits * vocab
@@ -291,6 +291,14 @@ public:
   /// Caps max_copy_rows() before any session is created, so the wide
   /// rollback rows fit beside the sessions.
   void LimitCopyRows(std::uint32_t rows) noexcept { copy_rows_cap_ = rows; }
+  /// Width of the shared (mapped pinned) verification frontier. Matches the
+  /// decode batch width, so one greedy kVerifyShared pass fills it exactly.
+  static constexpr std::uint32_t kMaxFrontierRows = 8;
+  /// Caps the frontier rows before any session is created. The mapped pinned
+  /// frontier is allocated only when a session's output head writes it.
+  void LimitFrontierRows(std::uint32_t rows) noexcept {
+    frontier_rows_cap_ = rows;
+  }
   /// Verifies one MTP session's chain of 1..max_copy_rows() rows as
   /// consecutive decode-route segments of at most kDecodeRows rows: shared
   /// projections span the whole chain through the batch route, every
@@ -925,6 +933,12 @@ private:
   /// Rows of the pending wide verification, or 0.
   mutable std::uint32_t wide_rows_{0};
   std::uint32_t copy_rows_cap_{kWideRows};
+  std::uint32_t frontier_rows_cap_{kMaxFrontierRows};
+  /// True on Strix Halo (gfx1151, wave32): the MTP fast paths below apply.
+  bool halo_wave32_{false};
+  /// halo_wave32_ and the model speculates: enables shared verification, the
+  /// mapped pinned frontier and the predictor embedding cache.
+  bool halo_mtp_{false};
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
   [[nodiscard]] std::size_t WideSegmentFloats() const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,

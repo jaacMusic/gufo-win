@@ -509,6 +509,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
+  {
+    // Strix Halo (gfx1151) runs wave32; the MTP fast paths (shared
+    // verification, mapped frontier, predictor embedding cache) apply there.
+    hipDeviceProp_t prop{};
+    const bool wave32 =
+        hipGetDeviceProperties(&prop, 0) == hipSuccess && prop.warpSize == 32 &&
+        std::string_view(prop.gcnArchName).starts_with("gfx1151");
+    e->halo_wave32_ = wave32;
+    e->halo_mtp_ = wave32 && e->speculative();
+  }
   if (!Check(hipStreamCreate(&e->primary_stream_), "hipStreamCreate",
              error_msg) ||
       !Check(hipStreamCreate(&e->alt_stream_), "hipStreamCreate", error_msg)) {
