@@ -40,6 +40,8 @@ __device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
 /// v_permlanex16 (16): a register move instead of an LDS crossbar round trip
 /// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
 /// every lane must be active, as the shuffle's callers already require.
+/// The fetch-inactive bit says the swap never reads the old value, so the
+/// compiler drops the register copy that used to precede it.
 __device__ __forceinline__ int XorLane(int v, int offset) {
 #if defined(__gfx1151__)
   switch (offset) {
@@ -52,7 +54,7 @@ __device__ __forceinline__ int XorLane(int v, int offset) {
     case 8:
       return __builtin_amdgcn_update_dpp(0, v, 0x168, 0xF, 0xF, false);
     case 16:
-      return __builtin_amdgcn_permlanex16(v, v, 0x76543210, 0xfedcba98, false,
+      return __builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, true,
                                           false);
   }
 #endif
@@ -350,12 +352,13 @@ __device__ __forceinline__ float4 Load4(const __half* p) {
 template<typename XnT>
 __global__ void HcMixEpilogueVec4Kernel(const XnT* xn, const float* gate,
                                         const float* inject_w, float* mixed,
-                                        float* inject, std::uint32_t hidden) {
+                                        float* inject, std::uint32_t hidden,
+                                        std::size_t xn_pad = 0) {
   constexpr std::uint32_t kStreams = 4;
   const std::uint32_t t = blockIdx.y;
   const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
-  const XnT* x = xn + static_cast<std::size_t>(t) * hc_dim;
+  const XnT* x = xn + static_cast<std::size_t>(t) * (hc_dim + xn_pad);
   float4 v[kStreams];
   float4 acc{0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
@@ -438,7 +441,8 @@ template<bool kMix = true>
 __global__ void HcMixEpilogueF16Kernel(const __half* xn, const float* gate,
                                        const float* inject_w, float* mixed,
                                        __half* mixed_half, void* mixed_q8,
-                                       float* inject, std::uint32_t hidden) {
+                                       float* inject, std::uint32_t hidden,
+                                       std::size_t xn_pad = 0) {
   constexpr std::uint32_t kStreams = 4;
   const std::uint32_t part = blockIdx.x;
   const std::uint32_t t = blockIdx.y;
@@ -467,7 +471,8 @@ __global__ void HcMixEpilogueF16Kernel(const __half* xn, const float* gate,
   for (std::uint32_t s = 0; s < kStreams; ++s) {
     const std::size_t idx = (static_cast<std::size_t>(t) * hc_dim) +
                             (static_cast<std::size_t>(s) * hidden) + i;
-    v[s] = live ? Load4(xn + idx) : float4{0.0F, 0.0F, 0.0F, 0.0F};
+    v[s] = live ? Load4(xn + idx + static_cast<std::size_t>(t) * xn_pad)
+                : float4{0.0F, 0.0F, 0.0F, 0.0F};
     if (kMix && live) {
       const float4 g = *reinterpret_cast<const float4*>(gate + idx);
       acc.x += v[s].x * SigmoidF(g.x);
@@ -693,13 +698,11 @@ __device__ __forceinline__ void HcInjectPart(
 /// four-code store. Rows of four streams up to 2,560 wide.
 template<typename XnT, bool kDefer = false, bool kInject = false,
          std::uint32_t kMaxChunks = 10, std::uint32_t kHalves = 1>
-__global__ void HcCombineVec4Kernel(float* res, const float* block_out,
-                                    const float* inject,
-                                    std::uint32_t inject_parts,
-                                    const float* gamma, XnT* xn, void* xn_q8,
-                                    std::uint32_t hidden, float eps,
-                                    float* defer_w, const float* inject_w,
-                                    float* inject_out, std::uint32_t n_tokens) {
+__global__ void HcCombineVec4Kernel(
+    float* res, const float* block_out, const float* inject,
+    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
+    std::uint32_t hidden, float eps, float* defer_w, const float* inject_w,
+    float* inject_out, std::uint32_t n_tokens, std::size_t xn_pad = 0) {
   constexpr std::uint32_t kStreams = 4;
   // kHalves tokens per block, one per 256-thread part, as in
   // HcCombineMoeF16Kernel: the parts share the gamma and inject reads.
@@ -802,7 +805,7 @@ __global__ void HcCombineVec4Kernel(float* res, const float* block_out,
       const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
       n = float4{v[c].x * sc * gm.x, v[c].y * sc * gm.y, v[c].z * sc * gm.z,
                  v[c].w * sc * gm.w};
-      XnT* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+      XnT* out = xn + (static_cast<std::size_t>(t) * (hc_dim + xn_pad)) + e;
       if constexpr (std::is_same_v<XnT, float>) {
         *reinterpret_cast<float4*>(out) = n;
       } else {
@@ -887,7 +890,8 @@ __global__ void HcCombineMoeF16Kernel(
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
-    const float* inject_w, float* inject_out, std::uint32_t n_tokens) {
+    const float* inject_w, float* inject_out, std::uint32_t n_tokens,
+    std::size_t xn_pad = 0, std::size_t expert_stride = 0) {
   constexpr std::uint32_t kStreams = 4;
   // kHalves tokens per block, one per 256-thread part: the parts read the
   // same gamma and inject weights at the same time, so all but the first
@@ -921,7 +925,9 @@ __global__ void HcCombineMoeF16Kernel(
   // The block output: sum of the weighted expert rows plus the gated shared
   // expert, per hidden chunk.
   const float g = SigmoidF(gate[static_cast<std::size_t>(t) * gate_stride]);
-  const __half* rows = expert_out + static_cast<std::size_t>(t) * used * hidden;
+  const __half* rows =
+      expert_out + static_cast<std::size_t>(t) * used *
+                       (expert_stride != 0 ? expert_stride : hidden);
   float4 v[kStreams][kMaxChunks];
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
@@ -937,7 +943,11 @@ __global__ void HcCombineMoeF16Kernel(
     if (i < limit) {
       for (std::uint32_t k = 0; k < used; ++k) {
         const float wk = weights[t * used + k];
-        const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+        const float4 e =
+            Load4(rows +
+                  static_cast<std::size_t>(k) *
+                      (expert_stride != 0 ? expert_stride : hidden) +
+                  i);
         b.x += wk * e.x;
         b.y += wk * e.y;
         b.z += wk * e.z;
@@ -1045,7 +1055,8 @@ __global__ void HcCombineMoeF16Kernel(
           n = float4{v[s][c].x * scale[s] * gm.x, v[s][c].y * scale[s] * gm.y,
                      v[s][c].z * scale[s] * gm.z, v[s][c].w * scale[s] * gm.w};
         }
-        __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+        __half* out =
+            xn + (static_cast<std::size_t>(t) * (hc_dim + xn_pad)) + e;
         const __half2 lo = __floats2half2_rn(n.x, n.y);
         const __half2 hi = __floats2half2_rn(n.z, n.w);
         *reinterpret_cast<__half2*>(out) = lo;
@@ -4085,22 +4096,22 @@ __global__ void MoeEpilogueKernel(const float* expert_out, const float* weights,
 /// `ExpertT` is float, or __half when the routed down projection wrote its
 /// rows as F16.
 template<typename ExpertT>
-__global__ void MoeEpilogueVec4Kernel(const ExpertT* expert_out,
-                                      const float* weights,
-                                      const float* shared_out,
-                                      const float* gate,
-                                      std::uint32_t gate_stride, float* out,
-                                      std::uint32_t k, std::uint32_t dim) {
+__global__ void MoeEpilogueVec4Kernel(
+    const ExpertT* expert_out, const float* weights, const float* shared_out,
+    const float* gate, std::uint32_t gate_stride, float* out, std::uint32_t k,
+    std::uint32_t dim, std::size_t expert_stride = 0) {
   const std::uint32_t t = blockIdx.y;
   const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (i >= dim) {
     return;
   }
+  const std::size_t estride = expert_stride != 0 ? expert_stride : dim;
   float4 acc{0.0F, 0.0F, 0.0F, 0.0F};
-  const ExpertT* rows = expert_out + static_cast<std::size_t>(t) * k * dim + i;
+  const ExpertT* rows =
+      expert_out + static_cast<std::size_t>(t) * k * estride + i;
   for (std::uint32_t s = 0; s < k; ++s) {
     const float w = weights[t * k + s];
-    const float4 v = Load4(rows + static_cast<std::size_t>(s) * dim);
+    const float4 v = Load4(rows + static_cast<std::size_t>(s) * estride);
     acc.x += w * v.x;
     acc.y += w * v.y;
     acc.z += w * v.z;
@@ -5634,7 +5645,9 @@ __launch_bounds__(256) __global__
                              const float* __restrict__ swiglu_gate,
                              float* __restrict__ out,
                              __half* __restrict__ out_half, std::size_t m,
-                             std::size_t k, const void* __restrict__ w_up) {
+                             std::size_t k, const void* __restrict__ w_up,
+                             std::size_t out_stride = 0) {
+  const std::size_t row_pitch = out_stride != 0 ? out_stride : m;
   static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
   static_assert(!kPair || BM == 128);
   static_assert(BN % 16 == 0 && BN / 16 <= 8);
@@ -6123,7 +6136,8 @@ __launch_bounds__(256) __global__
               asm volatile("" : "+v"(value));
               values[v] = __float2half(value);
             }
-            const auto offset = static_cast<std::size_t>(dst) * m + r_block + r;
+            const auto offset =
+                static_cast<std::size_t>(dst) * row_pitch + r_block + r;
             if (m % 2 == 0 && r_block + r + 1 < m_i) {
               *reinterpret_cast<__half2*>(out_half + offset) =
                   __halves2half2(values[0], values[1]);
@@ -6169,18 +6183,19 @@ __launch_bounds__(256) __global__
               float2 v =
                   *reinterpret_cast<const float2*>(scratch + tr * stride + row);
               const size_t o = size_t(dst) * m + r;
+              const size_t wo = size_t(dst) * row_pitch + r;
               if (swiglu_gate != nullptr) {
                 v.x *= SiluF(swiglu_gate[o]);
                 if (r + 1 < m)
                   v.y *= SiluF(swiglu_gate[o + 1]);
               }
               if (m % 2 == 0 && r + 1 < m)
-                *reinterpret_cast<__half2*>(out_half + o) =
+                *reinterpret_cast<__half2*>(out_half + wo) =
                     __floats2half2_rn(v.x, v.y);
               else {
-                out_half[o] = __float2half(v.x);
+                out_half[wo] = __float2half(v.x);
                 if (r + 1 < m)
-                  out_half[o + 1] = __float2half(v.y);
+                  out_half[wo + 1] = __float2half(v.y);
               }
             }
           }
@@ -6214,12 +6229,14 @@ __launch_bounds__(256) __global__
           if (dst >= 0) {
             const std::size_t o = (static_cast<std::size_t>(dst) * m) +
                                   static_cast<std::size_t>(r);
+            const std::size_t wo = static_cast<std::size_t>(dst) * row_pitch +
+                                   static_cast<std::size_t>(r);
             float v = tile_scratch[flat];
             if (out_half != nullptr) {
-              out_half[o] = __float2half(
+              out_half[wo] = __float2half(
                   swiglu_gate != nullptr ? v * SiluF(swiglu_gate[o]) : v);
             } else {
-              out[o] = v;
+              out[wo] = v;
             }
           }
         }
@@ -7074,17 +7091,18 @@ void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
                           const float* inject_w, float* mixed,
                           __half* mixed_half, void* mixed_q8, float* inject,
                           std::uint32_t n_tokens, std::uint32_t hidden,
-                          hipStream_t stream) {
+                          hipStream_t stream, std::size_t xn_pad) {
   if (hidden % 32 == 0) {
     hipLaunchKernelGGL((HcMixEpilogueF16Kernel<>),
                        dim3(HcInjectPartsVec4(hidden), n_tokens),
                        dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
-                       mixed_half, mixed_q8, inject, hidden);
+                       mixed_half, mixed_q8, inject, hidden, xn_pad);
     return;
   }
   hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<__half>,
                      dim3(HcInjectPartsVec4(hidden), n_tokens), dim3(kThreads),
-                     0, stream, xn, gate, inject_w, mixed, inject, hidden);
+                     0, stream, xn, gate, inject_w, mixed, inject, hidden,
+                     xn_pad);
   if (mixed_half != nullptr) {
     NarrowActivations(mixed, mixed_half, false,
                       static_cast<std::size_t>(n_tokens) * hidden, stream);
@@ -7177,7 +7195,8 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      std::uint32_t n_tokens, std::uint32_t hidden,
                      std::uint32_t streams, float eps, hipStream_t stream,
                      const float* prior_out, const float* prior_w,
-                     float* inject_out, const float* inject_w) {
+                     float* inject_out, const float* inject_w,
+                     std::size_t xn_pad, std::size_t expert_stride) {
   if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
       (gamma != nullptr && xn_q8 == nullptr) ||
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
@@ -7201,7 +7220,8 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                        dim3(kThreads * kHalves), 0, stream, res, expert_out,
                        weights, shared_out, gate, gate_stride, used, inject,
                        inject_parts, gamma, xn, xn_q8, hidden, eps, prior_out,
-                       prior_w, inject_w, inject_out, n_tokens);
+                       prior_w, inject_w, inject_out, n_tokens, xn_pad,
+                       expert_stride);
   };
   if (hidden <= 2 * 4 * kThreads) {
     launch.template operator()<2>();
@@ -7243,7 +7263,8 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t inject_parts, const float* gamma, __half* xn,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                   std::uint32_t streams, float eps, hipStream_t stream,
-                  float* defer_w, float* inject_out, const float* inject_w) {
+                  float* defer_w, float* inject_out, const float* inject_w,
+                  std::size_t xn_pad) {
   // F16 prefill keeps the same reduction even for a one-token tail.
   if (streams == 4 && hidden % 128 == 0 && hidden <= 2560) {
     // Inject-writing combines take token pairs (HcCombineVec4Kernel): the
@@ -7257,7 +7278,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
             (HcCombineVec4Kernel<__half, true, true, kMaxChunks, kPairs>),
             dim3((n_tokens + kPairs - 1) / kPairs), dim3(kThreads * kPairs), 0,
             stream, res, block_out, inject, inject_parts, gamma, xn, xn_q8,
-            hidden, eps, defer_w, inject_w, inject_out, n_tokens);
+            hidden, eps, defer_w, inject_w, inject_out, n_tokens, xn_pad);
         return true;
       }
       const auto combine =
@@ -7266,7 +7287,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
               : HcCombineVec4Kernel<__half, false, false, kMaxChunks>;
       hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
                          res, block_out, inject, inject_parts, gamma, xn, xn_q8,
-                         hidden, eps, defer_w, nullptr, nullptr, ~0U);
+                         hidden, eps, defer_w, nullptr, nullptr, ~0U, xn_pad);
       return defer_w != nullptr;
     };
     if (hidden <= 2 * 4 * kThreads) {
@@ -7481,7 +7502,8 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
                      const std::int32_t* pad_bounds,
                      const std::int32_t* rows_in, const std::int32_t* rows_out,
                      const float* swiglu_gate, float* out, __half* out_half,
-                     std::size_t m, std::size_t k, hipStream_t stream) {
+                     std::size_t m, std::size_t k, hipStream_t stream,
+                     std::size_t out_stride) {
   constexpr int kBM = 128;
   constexpr int kBK = 2;
   const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM), n_tiles);
@@ -7493,20 +7515,23 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
         hipLaunchKernelGGL(
             (RoutedF16GEMMKernel<WeightType::kQ4_K, kBM, BN, kBK>), grid,
             dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
-            rows_out, swiglu_gate, out, out_half, m, k, nullptr);
+            rows_out, swiglu_gate, out, out_half, m, k, nullptr,
+            out_stride != 0 ? out_stride : m);
         return true;
       }
     case WeightType::kQ5_1:
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_1, kBM, BN, kBK>),
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k, nullptr);
+                         out_half, m, k, nullptr,
+                         out_stride != 0 ? out_stride : m);
       return true;
     case WeightType::kQ8_0:
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ8_0, kBM, BN, kBK>),
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k, nullptr);
+                         out_half, m, k, nullptr,
+                         out_stride != 0 ? out_stride : m);
       return true;
     case WeightType::kQ5_K:
       // The Qwen4 artifact's routed down projection is Q5_K on 33 of 40
@@ -7515,13 +7540,15 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_K, kBM, BN, kBK>),
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k, nullptr);
+                         out_half, m, k, nullptr,
+                         out_stride != 0 ? out_stride : m);
       return true;
     case WeightType::kQ6_K:
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ6_K, kBM, BN, kBK>),
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k, nullptr);
+                         out_half, m, k, nullptr,
+                         out_stride != 0 ? out_stride : m);
       return true;
     default:
       return false;
@@ -7533,7 +7560,8 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
-                   std::size_t m, std::size_t k, hipStream_t stream) {
+                   std::size_t m, std::size_t k, hipStream_t stream,
+                   std::size_t out_stride) {
   const std::size_t block_elems =
       (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
        type == WeightType::kQ6_K)
@@ -7547,15 +7575,15 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
     case 16:
       return LaunchRoutedF16<16>(w, type, x, tiles, n_tiles, pad_bounds,
                                  rows_in, rows_out, swiglu_gate, out, out_half,
-                                 m, k, stream);
+                                 m, k, stream, out_stride);
     case 48:
       return LaunchRoutedF16<48>(w, type, x, tiles, n_tiles, pad_bounds,
                                  rows_in, rows_out, swiglu_gate, out, out_half,
-                                 m, k, stream);
+                                 m, k, stream, out_stride);
     case 64:
       return LaunchRoutedF16<64>(w, type, x, tiles, n_tiles, pad_bounds,
                                  rows_in, rows_out, swiglu_gate, out, out_half,
-                                 m, k, stream);
+                                 m, k, stream, out_stride);
     default:
       return false;
   }
@@ -7684,7 +7712,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const __half* xn = nullptr, __half* mixed_half = nullptr,
     void* mixed_q8 = nullptr, const float* conv_w = nullptr,
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
-    const unsigned row_tile_offset = 0, std::uint32_t conv_channels = 0) {
+    const unsigned row_tile_offset = 0, std::uint32_t conv_channels = 0,
+    std::size_t xn_pad = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -8103,7 +8132,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           for (unsigned stream = 0; stream < 4; ++stream) {
             const float* g = gates + stream * kPlane +
                              token_in_tile * kStreamStride + h_local;
-            const float4 v = Load4(xn + token * m + stream * hidden + h);
+            const float4 v =
+                Load4(xn + token * (m + xn_pad) + stream * hidden + h);
             // Preserve the separate mixer's F32 FMA rounding.
             value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
             value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
@@ -8302,8 +8332,8 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank,
-                  hipStream_t stream) {
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  std::size_t xn_pad) {
   if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 ||
       rank % 32 != 0 || up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
@@ -8316,17 +8346,19 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
     // order share its activation tile. Only the launch order changes.
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
+                       nullptr, {}, 0u, 0u, xn_pad);
   } else {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
+                       nullptr, {}, 0u, 0u, xn_pad);
   }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
     hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,
                        dim3(kThreads), 0, stream, xn, nullptr, inject_w,
-                       nullptr, nullptr, nullptr, inject, hidden);
+                       nullptr, nullptr, nullptr, inject, hidden, xn_pad);
   }
   return true;
 }
@@ -9457,11 +9489,12 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         const float* shared, const float* gate,
                         std::uint32_t gate_stride, float* out,
                         std::uint32_t n_tokens, std::uint32_t k,
-                        std::uint32_t dim, hipStream_t stream) {
+                        std::uint32_t dim, hipStream_t stream,
+                        std::size_t expert_stride) {
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<__half>,
                      dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
-                     dim);
+                     dim, expert_stride != 0 ? expert_stride : dim);
 }
 
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,

@@ -188,6 +188,13 @@ constexpr std::uint32_t kAttnSplits = 16;
 constexpr std::uint32_t kDenseF16MinRows = 2048;
 constexpr std::uint32_t kDenseF16MaxCols = 2560;
 
+/// Routed down_e rows are 128 halves apart beyond hidden when hidden is a
+/// whole 4 KiB: the combine gathers each token's expert rows and whole-KiB
+/// pitches collide (4.85 -> 4.46 ms at 4,096 tokens).
+inline std::size_t PaddedExpertStride(std::size_t hidden) noexcept {
+  return hidden % 2048 == 0 ? hidden + 128 : hidden;
+}
+
 /// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
 /// whose buckets pad to one or two 16-row tiles, the wide one when the
 /// mean bucket fills most of it (the weight dequantization is per tile).
@@ -614,7 +621,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
   s.res = f32(T * hc_dim);
   s.xn = f32(T * hc_dim);
-  s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
+  s.xn_half = Alloc<__half>(a, T * (hc_dim + XnHalfPad(c)), error_msg);
   s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
   s.lo = f32(T * c.hc_low_rank);
   s.lo_q8_1 = q8_1(c.hc_low_rank);
@@ -737,7 +744,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   cursor = stage;
   s.gate_e = take(slots * c.expert_ff);
   s.up_e = take(slots * c.expert_ff);
-  s.down_e = take(slots * hidden);
+  s.down_e = take(slots * PaddedExpertStride(hidden));
   s.shexp_gate = f32(T * c.shared_expert_ff);
   s.shexp_up = f32(T * c.shared_expert_ff);
   s.shexp_out = f32(T * hidden);
@@ -989,11 +996,11 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // layouts the same way, and capturing a graph this early slowed that
   // process's decode. Alternate the layouts and keep each one's fastest
   // pass; the first round grows the GEMM tier's arena and is not timed.
-  auto state =
-      std::tie(moe_pending_, defer_residual_, res_deferred_, shexp_half_ready_,
-               q8t_src_, q8t_rows_, q8t_cols_, half_src_, half_rows_,
-               half_cols_, half_bf16_, xn_half_, inject_parts_, inject_fused_,
-               q8_slot_, xn_q8_ready_, mixed_q8_ready_, pending_combine_);
+  auto state = std::tie(moe_pending_, defer_residual_, res_deferred_,
+                        shexp_half_ready_, q8t_src_, q8t_rows_, q8t_cols_,
+                        half_src_, half_rows_, half_cols_, half_bf16_, xn_half_,
+                        inject_parts_, inject_fused_, q8_slot_, expert_stride_,
+                        xn_q8_ready_, mixed_q8_ready_, pending_combine_);
   const auto saved = std::apply(
       [](const auto&... fields) { return std::make_tuple(fields...); }, state);
   double best[2] = {std::numeric_limits<double>::infinity(),
@@ -2258,7 +2265,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
             c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
             gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
             c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
-            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)) {
+            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
+            XnHalfPad(c), expert_stride_)) {
       inject_fused_ = fused_w;
       return;
     }
@@ -2269,7 +2277,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     MoeEpilogueVec4F16(down, s_.weights, s_.shexp_out,
                        s_.router + c.num_experts, c.num_experts + 1,
                        s_.block_out, n_tokens, c.num_experts_used,
-                       c.hidden_size, stream_);
+                       c.hidden_size, stream_, expert_stride_);
   }
   if (deferred) {
     // Only a fused MoE combine follows a deferring one; settle the update
@@ -2282,11 +2290,11 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    res_deferred_ =
-        HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
-                     s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-                     c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
-                     s_.inject, defer_now ? fused_inject : nullptr);
+    res_deferred_ = HcCombineF16(
+        res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half,
+        s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
+        defer_now ? s_.hc_defer_w : nullptr, s_.inject,
+        defer_now ? fused_inject : nullptr, XnHalfPad(c));
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
@@ -2489,7 +2497,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                         half_only || no_f32 ? nullptr : mixed,
                         static_cast<__half*>(s_.x_half),
                         half_only ? nullptr : s_.x_q8t, inject, n_tokens,
-                        c.hidden_size, c.hc_low_rank, stream_)) {
+                        c.hidden_size, c.hc_low_rank, stream_, XnHalfPad(c))) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }
@@ -2498,7 +2506,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                            fused_inject ? m.inject.f32() : nullptr, mixed,
                            extras ? static_cast<__half*>(s_.x_half) : nullptr,
                            extras ? s_.x_q8t : nullptr, inject, n_tokens,
-                           c.hidden_size, stream_);
+                           c.hidden_size, stream_, XnHalfPad(c));
     }
     if (extras) {
       half_src_ = mixed;
@@ -3627,6 +3635,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
+  expert_stride_ = c.hidden_size;
   if (!RouteHints(n_tokens, error_msg)) {
     return false;
   }
@@ -3692,6 +3701,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // Prefill takes the 64-token down tiles: they decode each expert's
     // weights over more rows, also where narrower tiles would be fewer.
     const bool wide_down = routed_64_tiles_ != 0;
+    expert_stride_ =
+        wide_down ? PaddedExpertStride(c.hidden_size) : c.hidden_size;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
     if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
@@ -3700,7 +3711,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                        wide_down ? 64 : routed_tile_rows_, s_.routed_bounds,
                        s_.rows_slot, s_.rows_slot, nullptr, nullptr,
                        reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                       c.expert_ff, stream_)) {
+                       c.expert_ff, stream_, expert_stride_)) {
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }
@@ -3728,7 +3739,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
                          c.num_experts + 1, out, n_tokens, used, c.hidden_size,
-                         stream_);
+                         stream_, expert_stride_);
     }
   } else if (MatrixRows(n_tokens)) {
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
@@ -4278,7 +4289,8 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
       {s_.inject,
        kParked * c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float)}};
   if (xn_half) {
-    parked.push_back({s_.xn_half, kParked * c.HcDim() * sizeof(__half)});
+    parked.push_back(
+        {s_.xn_half, kParked * (c.HcDim() + XnHalfPad(c)) * sizeof(__half)});
     parked.push_back({s_.xn_q8t, Q8TiledBytes(kParked, c.HcDim())});
   } else {
     parked.push_back({s_.xn, kParked * c.HcDim() * sizeof(float)});
@@ -4289,7 +4301,8 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   }
   if (hook_park_ == nullptr) {
     const std::size_t most =
-        kParked * (c.HcDim() * (sizeof(float) + sizeof(__half)) +
+        kParked * (c.HcDim() * sizeof(float) +
+                   (c.HcDim() + XnHalfPad(c)) * sizeof(__half) +
                    c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
                    c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
         Q8TiledBytes(kParked, c.HcDim());

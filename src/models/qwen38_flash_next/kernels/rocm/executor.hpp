@@ -34,6 +34,16 @@ class Executor;
 struct ArgmaxCandidate;
 struct SnapshotHeader;
 
+/// xn_half rows leave 128 halves per token so the mixer's four whole-4KiB
+/// streams land on separate L2 sets when the next mixer gathers 64 columns
+/// at a time (1.55 -> 1.21 ms at 4,096 tokens); only the widths whose
+/// combine fast path reads the pitched rows.
+inline std::size_t XnHalfPad(const Config& c) noexcept {
+  return c.hc_count == 4 && c.hidden_size % 128 == 0 && c.hidden_size <= 2560
+             ? 128
+             : 0;
+}
+
 /// Per-sequence state on the device: recurrent SSM state, KV and indexer
 /// caches, PLE conv history, plus the host-side n-gram window. A
 /// speculative forward additionally keeps per-token snapshots of every
@@ -1085,6 +1095,9 @@ private:
   /// s_.inject, so the following HcMix skips its inject pass.
   mutable const float* inject_fused_{nullptr};
   mutable unsigned q8_slot_{0};
+  /// Half elements per routed down_e row the pending MoeExperts staged:
+  /// hidden, or hidden + 128 when the wide F16 down GEMM padded its rows.
+  mutable std::size_t expert_stride_{0};
   /// Producer-written Q8_1 rows (see ReadyQ8): source, rows and width.
   struct ReadyRows {
     const float* src{nullptr};

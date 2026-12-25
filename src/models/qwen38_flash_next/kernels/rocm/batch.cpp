@@ -64,7 +64,7 @@ Executor::Scratch Executor::RowScratch(const Scratch& b,
   s.tokens += r;
   s.res += r * c.HcDim();
   s.xn += r * c.HcDim();
-  s.xn_half += r * c.HcDim();
+  s.xn_half += r * (c.HcDim() + XnHalfPad(c));
   s.lo += r * c.hc_low_rank;
   s.hc_gate += r * c.HcDim();
   s.mixed += r * c.hidden_size;

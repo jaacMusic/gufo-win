@@ -183,13 +183,15 @@ struct ggml_hip_unroll<1> {
 // wave. On gfx1151 this is a DPP row_xmask (offsets below 16) or
 // v_permlanex16 (16): a register move, not a round trip through the LDS
 // crossbar (ds_bpermute). Only the transport differs, so sums stay bitwise.
+// The fetch-inactive bit says the swap never reads the old value, so the
+// compiler drops the register copy that used to precede it.
 template<int offset>
 static __device__ __forceinline__ int xor_lane(int x) {
 #if defined(__gfx1151__)
     if constexpr (offset < 16) {
         return __builtin_amdgcn_update_dpp(0, x, 0x160 | offset, 0xF, 0xF, false);
     } else if constexpr (offset == 16) {
-        return __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false);
+        return __builtin_amdgcn_permlanex16(0, x, 0x76543210, 0xfedcba98, true, false);
     }
 #endif
     return __shfl_xor(x, offset, WARP_SIZE);

@@ -29,7 +29,11 @@ planar Q8_0 screen, #2274+#2275 DFlash2 trunk head) is ranked in
 [REVIEW-20261224.md](REVIEW-20261224.md), and three cheap fixes were
 grep-verified absent and queued first (#2237 ordered reductions, #2227 dense
 WMMA register staging, #2328 qwen27b FP16-every-pass); the next-session
-checklist is [PERF-ACTIONS-20261224.md](PERF-ACTIONS-20261224.md). The
+checklist is [PERF-ACTIONS-20261224.md](PERF-ACTIONS-20261224.md). The same
+day, the new repo LocalMaxxer/LocalMaxxer (Rust+Vulkan, 8 GB-GPU expert
+tiering) got its first review: closed with no portable items, every mechanism
+targets the discrete-VRAM regime this fork does not have — see
+[REVIEW-20261224b.md](REVIEW-20261224b.md). The
 2026-12-18 sweep adds
 two gufo candidates, see [REVIEW-20261218.md](REVIEW-20261218.md): ~~#2140
 Part A `6cbe6cda`~~ and ~~#2088 slice (2) `0a419a2f`~~ **both ported and kept
@@ -3923,6 +3927,34 @@ Follow-ups: slice 4 (upstream frontier tests, e.g. `mtp_frontier_test`), and
 the mmq fused-MoE / GDN z-tail / attention-gate sub-clusters stay deferred
 (2C plan scope table). A/B binaries preserved at
 `build\release\gufo-port.exe` / `build\release\gufo-base.exe`.
+
+## #2426 B1 — xn/expert row pitches + fetch-inactive permlanex16 (2026-12-25)
+
+Upstream `3b20d0aa` (#2426) first slice is ported and kept. Tranche A: the
+XorLane `permlanex16` swap now sets the fetch-inactive bit (`(0, v, ...)`
+instead of `(v, v, ...)`), so the compiler drops the pre-swap register copy
+(`kernels.hip.cpp`, `mmq/common.hpp`). Tranche B1 (pitch pair only): the
+mixer's `xn_half` norm rows leave 128 halves per token (`XnHalfPad`, hc 4 /
+hidden %128 / hidden <= 2560) and the routed `down_e` expert rows use
+`hidden + 128` when hidden is a whole 4 KiB (`PaddedExpertStride`), across
+kernel indexing, scratch/arena sizing, the calibration save tuple
+(`expert_stride_`), the stage-hook park sizes and `batch.cpp` RowScratch.
+
+Not ported yet from #2426: `x_half` HalfStride + `mixed_half` pitch + the
+blaslt padded-row guard (B2 — only if B1 keeps), the RegW GEMM family and
+W8A8 magic-accumulate rewrites (tranche C), and the in-place routed gate/up
+expert-order rows (tranche D).
+
+Validation: the qwen38 ops gates (9/9) and `mtp_sampling` green; `session
+test` full-model run all-green except the `CheckBatchedSessions` snapshot-
+blob mismatch at i=1, which reproduces byte-identically on HEAD `b25c4ef38`
+(rebuilt-and-run + bisect + stash prove it pre-exists the port).
+Interleaved A/B vs `gufo-port.exe` (HEAD `b25c4ef38`),
+`bench -p 2048 -n 128 -r 2 --speculative mtp --draft-tokens 6 -t 0.7 -s 1234`
+on UD-Q4_K_XL: pp2048 port 3003.58±41.45 / 3000.62±32.37 vs base
+2891.14±27.22 / 2954.90±35.37 — **+2.7%, ordered in both pairs**; tg128
+70.11±0.39 / 70.40±0.02 vs 69.03±1.67 / 70.08±0.09 — parity. Kept on the
+prefill win; decode unchanged as upstream claims.
 
 
 
