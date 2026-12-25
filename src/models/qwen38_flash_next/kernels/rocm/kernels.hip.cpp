@@ -9471,6 +9471,34 @@ void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                      base, alt, row, dst, width);
 }
 
+/// Fused MtpHidden row-select + RMS-norm (groups = 1) over kMtpHiddenNormDim.
+/// Reproduces RmsNormKernel's strided sum, BlockSum<true> reduction and
+/// rsqrtf scaling bit for bit so the MTP predictor sees the same hidden input
+/// it would after MtpHidden + RmsNormRows, minus the intermediate copy.
+__global__ void MtpHiddenNormKernel(const float* base, const float* alt,
+                                    const std::int32_t* row, const float* gamma,
+                                    float* dst, float eps) {
+  __shared__ float shared[32];
+  const std::uint32_t t = blockIdx.x;
+  constexpr std::uint32_t dim = kMtpHiddenNormDim;
+  const float* src = *row < 0 ? alt + t * dim : base + (*row + t) * dim;
+  float* out = dst + t * dim;
+  float ss = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x)
+    ss += src[i] * src[i];
+  ss = BlockSum<true>(ss, shared);
+  const float scale = rsqrtf(ss / dim + eps);
+  for (std::uint32_t i = threadIdx.x; i < dim; i += blockDim.x)
+    out[i] = src[i] * scale * gamma[i];
+}
+
+void MtpHiddenNorm(const float* base, const float* alt, const std::int32_t* row,
+                   const float* gamma, float* dst, std::uint32_t n_tokens,
+                   float eps, hipStream_t stream) {
+  hipLaunchKernelGGL(MtpHiddenNormKernel, dim3(n_tokens), dim3(kThreads), 0,
+                     stream, base, alt, row, gamma, dst, eps);
+}
+
 void MtpAddEmbedding(const float* embedding, float* residual,
                      std::uint32_t n_tokens, std::uint32_t hidden,
                      std::uint32_t streams, hipStream_t stream) {

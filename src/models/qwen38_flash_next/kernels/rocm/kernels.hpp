@@ -686,6 +686,19 @@ void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                float* dst, std::uint32_t n_tokens, std::uint32_t width,
                hipStream_t stream);
 
+/// Width of the MTP hidden row the fused norm below covers (hc_dim = hc_count
+/// * hidden for the HC trunk). gfx1151 Qwen4-35B-A3B: 4 * 2048 = 8192.
+inline constexpr std::uint32_t kMtpHiddenNormDim = 8192;
+
+/// dst[t] = RmsNorm(*row < 0 ? alt[t] : base[*row + t], gamma) over
+/// kMtpHiddenNormDim floats, gamma indexed from 0 (groups = 1). Fuses MtpHidden
+/// row-select with the RMS-norm the MTP predictor applies to its hidden input;
+/// bit-identical to MtpHidden followed by RmsNormRows(..., groups=1) but skips
+/// the intermediate copy. Reads `row` on the device every launch (graph-safe).
+void MtpHiddenNorm(const float* base, const float* alt, const std::int32_t* row,
+                   const float* gamma, float* dst, std::uint32_t n_tokens,
+                   float eps, hipStream_t stream);
+
 /// Add the projected embedding once to each projected hidden branch.
 void MtpAddEmbedding(const float* embedding, float* residual,
                      std::uint32_t n_tokens, std::uint32_t hidden,
