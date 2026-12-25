@@ -115,6 +115,50 @@ void CheckLengthController() {
           "conditional acceptance by depth was collapsed to one probability");
 }
 
+void CheckPromptConflict() {
+  constexpr std::array<std::int32_t, 4> chain{7, 11, 12, 13};
+  constexpr std::array<std::int32_t, 6> prompt{11, 12, 10, 11, 12, 10};
+  Require(qfn::MtpPromptConflict(prompt, chain),
+          "unanimous conflicting continuations were ignored");
+  Require(!qfn::MtpPromptConflict(prompt, std::span(chain).last(3)),
+          "prompt conflict used the verified anchor as a draft");
+  auto changed = prompt;
+  changed.back() = 14;
+  Require(!qfn::MtpPromptConflict(changed, chain),
+          "ambiguous continuations shortened the chain");
+  changed[2] = changed[5] = 13;
+  Require(!qfn::MtpPromptConflict(changed, chain),
+          "a matching continuation shortened the chain");
+  Require(!qfn::MtpPromptConflict(std::span(prompt).first(2), chain),
+          "an incomplete prompt match crossed into the answer");
+  std::array<std::int32_t, 513> history{11, 12, 10};
+  Require(qfn::MtpPromptConflict(std::span(history).first(512), chain) &&
+              !qfn::MtpPromptConflict(history, chain),
+          "conflict search did not respect the prompt tail");
+}
+
+void CheckSoloGreedyRecovery() {
+  qfn::MtpLengthController solo(7), sampled(7);
+  constexpr auto mode = qfn::MtpBackoff::kSoloGreedy;
+  // A brief run of missed anchors makes the EWMA dip below break-even.
+  for (int i = 0; i < 3; ++i) {
+    solo.Observe(0, 1, 150, 1, false, mode);
+    sampled.Observe(0, 1, 150, 1);
+  }
+  Require(solo.Choose(1, 150) == 1 && sampled.Choose(1, 150) == 0,
+          "solo greedy paused too soon or changed seeded sampling");
+  qfn::MtpLengthController resumed(7);
+  Require(resumed.Restore(solo.State()), "solo probe restore failed");
+  resumed.Observe(3, 3, 151, 1, false, mode);
+  Require(resumed.Choose(7, 154) > 1, "accepted probe did not recover");
+  for (int i = 0; i < 2; ++i)
+    solo.Observe(0, 1, 151 + i, 1, false, mode);
+  Require(solo.Choose(7, 153) == 0, "persistent misses never backed off");
+  for (int i = 0; i < 16; ++i)
+    solo.ObserveArToken();
+  Require(solo.Choose(1, 169) == 1, "solo backoff did not expire");
+}
+
 void CheckOccupancyOverride() {
   // About half of the first drafts are accepted: one draft pays for itself at
   // the C1 cost row but not at C8, where a lone request would fall back to AR.
@@ -586,6 +630,8 @@ int main() {
     CheckVerificationBoundaries();
     CheckRelaxedAcceptance();
     CheckLengthController();
+    CheckPromptConflict();
+    CheckSoloGreedyRecovery();
     CheckOccupancyOverride();
     CheckPolicyConcurrency();
     CheckCalibratedCosts();
