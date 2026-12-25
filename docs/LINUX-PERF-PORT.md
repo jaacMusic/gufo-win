@@ -3866,4 +3866,63 @@ read — check mikealanni overlap first). Cache cluster (#2432/#2479) is
 evaluate-only against the fork's continuation-v3 identity; #2353 stays N/A
 (no state page pool). All other rows closed as in prior sweeps.
 
+## 2C slice 3 — shared pinned frontier for greedy MTP verification (2026-12-25)
+
+Slice 3 of the #2290 MTP verify/decode cluster is ported (slices 1-2 landed
+earlier as `798734e3e` halo foundation and `c614ff11a` fused MTP hidden-norm;
+this is `64630354b`). Greedy verify passes now write the target logit rows
+straight into the session's mapped pinned frontier (`kVerifyShared`), so a
+cycle needs neither the 1 MB frontier download nor a host-side anchor rescan.
+
+Fork adaptations (upstream hunks whose infrastructure the fork never had are
+dropped):
+
+- `rocm::Session` owns `pinned_frontier_`/`mapped_frontier_`
+  (`hipHostMallocMapped|Coherent`), allocated in `CreateSession` when
+  `halo_mtp_` (gfx1151 + MTP), hidden 2048 / vocab 248320 and the output head
+  is a plain `[vocab][hidden]` matrix; rows =
+  `min(kVecBatch, max_speculative, frontier_rows_cap)`, counted in
+  `SessionBytes`. A one-row fallback keeps the host pointer only (never
+  shared).
+- `GreedyMtpPredictions` gains `next_anchor` (verifies the row past the last
+  draft, width <= 3) and a direct gather into executor-pinned
+  `greedy_host_`/`greedy_mapped_`; the fork's wide-recursion and penalty
+  branches are untouched. `Rollback` gains a direct-download branch that
+  starts only when the remaining operation is the drain.
+- Engine: `logits_` is a span over the frontier (heap `host_logits_`
+  fallback off-Halo), written only through `MutableLogits()`, which also
+  invalidates `frontier_argmax_` — the kept row's model argmax, reused by
+  `PrepareDecode` while the sampler takes unmodified argmaxes. This closes
+  the fork's greedy-cycle full-rescan gap. Sampled cycles keep the fork's
+  `anchor_candidates_`/`EnsureFrontier`/deferred-frontier paths as they are.
+- Dropped from upstream: predictor embedding cache (separate unported work),
+  screened-logit args (fork has none), `DynamicYarn`/grammar guards,
+  prefetch-disable tweak.
+
+Validation (against `build\release\gufo-base.exe`, the pre-slice-1 binary):
+
+1. `qwen38_flash_next.mtp_sampling`, `mtp_ops` and the rest of the qwen38
+   ctest suite: green.
+2. Greedy identity: 96-token lighthouse story (`-t 0 -s 42`, MTP draft 6,
+   prompt-lookup) byte-identical; sampled A/B (`-t 0.7 -s 42`) byte-identical.
+3. Interleaved A/B (base->port->port->base, one sitting; `bench -p 2048 -n
+   128 -r 2 --speculative mtp --draft-tokens 6 --seed 1234`), Qwen4
+   UD-Q4_K_XL:
+   - protocol temperature 0.7 (sampled path, untouched by the slice): tg128
+     base 70.38±0.11 / 70.35±0.12 vs port 70.31±0.02 / 69.95±0.18 — parity
+     within noise.
+   - extra greedy temperature 0: tg128 base 97.97±0.85 / 97.70±0.84 vs port
+     97.28±0.32 / 97.07±0.77 — **port ~0.7% under, ordered in both pairs**.
+     The shared path trades the download + rescan for Dense/argmax-gather
+     traffic through host-mapped memory that is not GPU-LLC-cached like the
+     old device scratch; at width <= 7 that is slightly net-negative on
+     tg128. Kept: the slice's stated win is the rescan gap (identity-proven)
+     and the protocol bench shows parity.
+
+Follow-ups: slice 4 (upstream frontier tests, e.g. `mtp_frontier_test`), and
+the mmq fused-MoE / GDN z-tail / attention-gate sub-clusters stay deferred
+(2C plan scope table). A/B binaries preserved at
+`build\release\gufo-port.exe` / `build\release\gufo-base.exe`.
+
+
 
