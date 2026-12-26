@@ -243,6 +243,24 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                 "DFlash2 drafter");
     return nullptr;
   }
+  if (options.lptune_strength > 0.0F) {
+    if (options.lptune_model_path.empty()) {
+      AssignError(error_msg, "LPTune strength requires a model path");
+      return nullptr;
+    }
+    if (options.timed_routing || !options.mtp_model_path.empty() ||
+        !options.dflash_model_path.empty() ||
+        !options.loop_adapter_path.empty()) {
+      AssignError(error_msg,
+                  "LPTune v1 requires speculative decoding, timed routing "
+                  "and the loop adapter off");
+      return nullptr;
+    }
+    LptuneWeights lptune;
+    if (!LoadLptuneWeights(options.lptune_model_path, &lptune, error_msg))
+      return nullptr;
+    m->lptune_weights_ = std::move(lptune);
+  }
   m->options_ = options;
   m->reader_ = core::GgufReader::OpenFile(model_path, error_msg);
   if (!m->reader_) {
@@ -642,6 +660,7 @@ void Session::Reset() {
   valid_ = false;
   frontier_argmax_.reset();
   session_->Reset();
+  lptune_applied_ = false;
   tokens_.clear();
   lookup_.Clear();
   ForgetDraftVocab();
@@ -1284,6 +1303,17 @@ bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg,
   valid_ = false;
   const bool ok = Feed(prompt.subspan(common), error_msg, true, next);
   valid_ = ok;
+  if (ok && model_->options_.lptune_strength > 0.0F && !lptune_applied_ &&
+      model_->lptune_weights_) {
+    // LPTune: one-shot GDN state edit after prefill, before the first decode
+    // token is processed. Once per conversation; Session::Reset clears the
+    // guard so a divergent restart re-edits the fresh state.
+    if (!model_->executor_->ApplyLptune(*session_, *model_->lptune_weights_,
+                                        model_->options_.lptune_strength,
+                                        error_msg))
+      return false;
+    lptune_applied_ = true;
+  }
   return ok;
 }
 

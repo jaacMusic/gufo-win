@@ -750,6 +750,8 @@ void PrintServeHelp(std::string_view program_name,
     std::string loop_adapter_path;
     std::uint32_t loop_passes = 0;
     bool loop_prompt_split = false;
+    std::string lptune_model_path;
+    std::string lptune_strength = "0";
     std::uint32_t prefill_batch_tokens = 0;
     std::size_t max_pending_requests = 16;
     std::size_t max_pending_requests_per_client = 4;
@@ -868,6 +870,14 @@ void PrintServeHelp(std::string_view program_name,
                      "Qwen3.8-Flash-Next: looped recurrent-depth overlay "
                      "(ckpt_final.safetensors)",
                      "Speculative", &loop_adapter_path);
+    parser.AddOption("", "--lptune-model", "PATH",
+                     "Qwen4-35B-A3B: LPTune adapter safetensors "
+                     "(latentport/LPTune-Qwen4-35b-Efficient)",
+                     "LPTune", &lptune_model_path);
+    parser.AddOption("", "--lptune-strength", "F",
+                     "LPTune recurrent-state edit strength (0 = off, "
+                     "1 = LatentPort default)",
+                     "LPTune", &lptune_strength);
     parser.AddOption(
         "", "--loop-passes", "N",
         "Loops through the recurrent core (0 = checkpoint default)",
@@ -1293,6 +1303,8 @@ int RunServe(std::span<const char* const> args) {
     std::string loop_adapter_path;
     std::uint32_t loop_passes = 0;
     bool loop_prompt_split = false;
+    std::string lptune_model_path;
+    std::string lptune_strength = "0";
     std::uint32_t prefill_batch_tokens = 0;
     std::size_t max_pending_requests = 16;
     std::size_t max_pending_requests_per_client = 4;
@@ -1406,6 +1418,14 @@ int RunServe(std::span<const char* const> args) {
                          "Qwen3.8-Flash-Next: looped recurrent-depth overlay "
                          "(ckpt_final.safetensors)",
                          "Speculative", &loop_adapter_path);
+    llm_parser.AddOption("", "--lptune-model", "PATH",
+                         "Qwen4-35B-A3B: LPTune adapter safetensors "
+                         "(latentport/LPTune-Qwen4-35b-Efficient)",
+                         "LPTune", &lptune_model_path);
+    llm_parser.AddOption("", "--lptune-strength", "F",
+                         "LPTune recurrent-state edit strength (0 = off, "
+                         "1 = LatentPort default)",
+                         "LPTune", &lptune_strength);
     llm_parser.AddOption(
         "", "--loop-passes", "N",
         "Loops through the recurrent core (0 = checkpoint default)",
@@ -1558,6 +1578,28 @@ int RunServe(std::span<const char* const> args) {
                    "--dflash-model and --min-draft-tokens 1\n";
       return 2;
     }
+    float lptune_strength_value = 0.0F;
+    try {
+      lptune_strength_value = std::stof(lptune_strength);
+    } catch (const std::exception&) {
+      std::cerr << "Error: --lptune-strength requires a number\n";
+      return 2;
+    }
+    if (!(lptune_strength_value >= 0.0F) || lptune_strength_value > 1e30F) {
+      std::cerr << "Error: --lptune-strength requires a finite value >= 0\n";
+      return 2;
+    }
+    if (lptune_strength_value > 0.0F) {
+      if (lptune_model_path.empty()) {
+        std::cerr << "Error: --lptune-strength requires --lptune-model\n";
+        return 2;
+      }
+      if (!cache_disk_directory.empty()) {
+        std::cerr << "Error: LPTune edits live state and must not persist; "
+                     "remove --cache-disk\n";
+        return 2;
+      }
+    }
     if (speculative_config.backend == server::TextSpeculativeBackend::kTimed) {
       speculative_config.draft_model_path = mtp_model_path;
       speculative_config.timed_other_draft_path = dflash_model_path;
@@ -1640,7 +1682,8 @@ int RunServe(std::span<const char* const> args) {
                            .model_artifact_fingerprint = {},
                        },
                        vision_model_path, loop_adapter_path, loop_passes,
-                       loop_prompt_split)) {
+                       loop_prompt_split, lptune_model_path,
+                       lptune_strength_value)) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";
       return 1;
     }

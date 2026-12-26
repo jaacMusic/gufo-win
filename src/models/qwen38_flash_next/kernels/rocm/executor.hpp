@@ -24,6 +24,7 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/lptune.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/npu_retry.hpp"
@@ -538,6 +539,12 @@ public:
     ple_wait_ms_ = 0.0;
     ple_waits_ = 0;
   }
+
+  /// One-shot LPTune edit of a session's live GDN recurrent state. Layers
+  /// without state (the 10 full-attention trunk layers) are skipped;
+  /// strength <= 0 or NaN is an exact no-op.
+  bool ApplyLptune(Session& s, const LptuneWeights& weights, float strength,
+                   std::string* error_msg) const;
 
 private:
   Executor() = default;

@@ -2845,6 +2845,48 @@ void Executor::MarkPhase(std::uint32_t phase, std::uint32_t rows) const {
   }
 }
 
+bool Executor::ApplyLptune(Session& s, const LptuneWeights& weights,
+                           float strength, std::string* error_msg) const {
+  if (!(strength > 0.0F))
+    return true;  // 0 or NaN: exact no-op
+  if (hipStreamSynchronize(stream_) != hipSuccess) {
+    if (error_msg != nullptr)
+      *error_msg = "LPTune: stream sync failed";
+    return false;
+  }
+  // shortcut: host round-trip edit (~120 MB per request on unified memory);
+  // upgrade to an on-device kernel if per-turn latency ever matters.
+  constexpr std::size_t kStateElems = 32 * 128 * 128;
+  std::vector<float> scratch(kStateElems);
+  for (std::size_t il = 0; il < s.linear_.size(); ++il) {
+    Session::LinearState& ls = s.linear_[il];
+    if (ls.state == nullptr)
+      continue;  // not a GDN layer
+    const int a = LptuneAdapterIndex(static_cast<int>(il));
+    if (a < 0 ||
+        static_cast<std::size_t>(a) * kStateElems > weights.bias.size()) {
+      if (error_msg != nullptr)
+        *error_msg = "LPTune: adapter index " + std::to_string(a) +
+                     " out of range for trunk layer " + std::to_string(il);
+      return false;
+    }
+    if (hipMemcpy(scratch.data(), ls.state, kStateElems * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      if (error_msg != nullptr)
+        *error_msg = "LPTune: state download failed";
+      return false;
+    }
+    ApplyLptuneEdit(weights, a, strength, scratch.data());
+    if (hipMemcpy(ls.state, scratch.data(), kStateElems * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      if (error_msg != nullptr)
+        *error_msg = "LPTune: state upload failed";
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                const float* x, float* out,
                                std::uint32_t n_tokens, bool speculative,

@@ -22,6 +22,7 @@
 #include "src/models/qwen38_flash_next/dflash2.hpp"
 #include "src/models/qwen38_flash_next/dflash2_policy.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
+#include "src/models/qwen38_flash_next/lptune.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -114,6 +115,13 @@ struct ModelOptions {
   /// Loop4-HC v3.0 prompt split: prefill keeps the stock single-pass
   /// caches, the loop passes run on decode tokens only.
   bool loop_prompt_split = false;
+  /// LPTune adapter safetensors (latentport/LPTune-Qwen4-35b-Efficient);
+  /// empty leaves the GDN state untouched. Requires speculative decoding,
+  /// timed routing and the loop adapter off (LatentPort configure()).
+  std::string lptune_model_path;
+  /// One-shot recurrent-state edit strength; 0 (default) keeps outputs
+  /// bit-identical. >0 requires lptune_model_path.
+  float lptune_strength = 0.0F;
 };
 
 class Session;
@@ -191,6 +199,9 @@ private:
   std::unique_ptr<MtpWeights> mtp_weights_;
   /// The DFlash2 drafter; it reads the trunk's own embedding and head.
   std::unique_ptr<Dflash2> dflash_;
+  /// LPTune adapter weights (host-resident); engaged only when
+  /// ModelOptions::lptune_strength > 0.
+  std::optional<LptuneWeights> lptune_weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
@@ -409,6 +420,9 @@ private:
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
+  /// LPTune one-shot edit applied to this session's GDN state; Reset()
+  /// re-arms it, Sync continuations keep the edited state.
+  bool lptune_applied_{false};
   /// Snapshot lineage: only this session's own rows are bit-identical to the
   /// copy it saved. Epoch changes whenever the engine rewrites them.
   std::uint64_t id_{0};
