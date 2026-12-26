@@ -53,6 +53,11 @@ param(
   # Loop4-HC prompt split (gufo --loop-prompt-split): stock pass-0 prefill,
   # loop only on generated tokens.
   [switch]$LoopPromptSplit,
+  # LPTune recurrent-state edit (gufo --lptune-model/--lptune-strength):
+  # latentport/LPTune adapter safetensors; 0 = off (byte-identical to no
+  # flag). Console-settable via its Lptune strength field.
+  [string]$LptuneModel = "",
+  [ValidateRange(0, 100)] [double]$LptuneStrength = 0,
   # Draft tokens per step for speculative decoding (gufo --draft-tokens).
   # 0 = the launcher's own per-family defaults (6/7/3). Console-settable.
   [ValidateRange(0, 64)] [int]$DraftTokens = 0
@@ -393,6 +398,13 @@ function New-Plan($o, $f) {
       $labels += "loop-split"
     }
     $labels += "loop"
+  }
+  if ($LptuneStrength -gt 0) {
+    if (-not $LptuneModel) { throw "lptune strength needs -LptuneModel (adapter safetensors path)" }
+    if (-not (Test-Path -LiteralPath $LptuneModel)) { throw "lptune model not found: $LptuneModel" }
+    if ($exeHelp -notmatch '--lptune-model') { throw "this gufo.exe has no --lptune-model (rebuild gufo-win)" }
+    $llm += @("--lptune-model", $LptuneModel, "--lptune-strength", $LptuneStrength.ToString($invariant))
+    $labels += "lptune"
   }
   if ($f.Lan) {
     $key = Read-Host "  API key clients must send (Enter = none: anyone on the network can use the server)"
