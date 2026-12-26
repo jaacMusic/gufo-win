@@ -214,18 +214,26 @@ eval-corpus gate remains the precondition for default-on use. The
 launcher now forwards speculation with LPTune and keeps refusing the
 disk-cache combination (gufo rejects that one).
 
-### Benefit-side proxy (2026-12-26): no local savings signal
+### Benefit-side proxies (2026-12-26): no robust local savings signal
 
 The -37% token claim comes from a 28-issue coding-agent evaluation we
 cannot reproduce here (agent harness + automated issue tests). As a
-directional proxy, a paired token-length A/B ran 8 self-written coding
-prompts (greedy, `--think off`, max 1024 tokens, off vs strength 1, one
-server arm each): 4873 vs 4876 total tokens (+0.1%), 3 of 8 prompts
-shorter, 2 prompts hit the cap in both arms (censored, cannot show
-savings). Reference-panel caveat: their savings are largest at Low
-thinking (-63.8%) while their Off row still shows -34.1%, so thinking
-level alone does not explain the null; n=8 easy prompts with no grading is
-the main limitation. This is a null on the proxy, not a refutation of the
-panel — but it means the benefit side is unverified on our stack. The
-eval-corpus gate remains the precondition for default use; nothing beyond
-the opt-in flags is justified.
+directional proxy, paired token-length A/Bs ran 8 self-written coding
+prompts (greedy, off vs strength 1, one server arm each, total
+completion_tokens) at three thinking levels:
+
+| cell | cap | total tokens off -> s1 | delta | shorter |
+|------|-----|------------------------|-------|---------|
+| --think off | 1024 | 4873 -> 4876 | +0.1% | 3/8 |
+| --think on --reasoning-effort low | 2048 | 8330 -> 8689 | +4.3% | 3/8 |
+| --think on --reasoning-effort xhigh | 4096 | 17265 -> 16149 | -6.5% | 3/8 |
+
+Censoring: prompts at the cap in either arm cannot show savings (2 capped
+at xhigh, 1 at low, 2 at off). Per-prompt spread is wide (-34% to +18% at
+xhigh), n=8, no grading: noise-level evidence, not a validated benefit.
+The reference panel predicts savings at every level (Off -34.1%, Low
+-63.8%, XHigh -30.7%); none reproduces robustly on our stack's single-turn
+workload. Single-turn completion length also cannot capture the agentic
+compounding the real eval measures. Conclusion: the benefit side stays
+unverified locally; the eval-corpus gate remains the precondition for
+default use; nothing beyond the opt-in flags is justified.
