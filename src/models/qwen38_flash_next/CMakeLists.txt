@@ -5,6 +5,7 @@ add_library(gufo_qwen38_flash_next STATIC
   dflash2_metadata.cpp
   loop_adapter.cpp
   loop4hc.cpp
+  lptune.cpp
   ngram.cpp
   weights.cpp)
 

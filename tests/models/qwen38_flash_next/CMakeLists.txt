@@ -24,6 +24,7 @@ add_qwen38_flash_next_test(dflash2_metadata gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(dflash2_policy gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(copy_width gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(timed_router gufo_qwen38_flash_next "cpu")
+add_qwen38_flash_next_test(lptune gufo_qwen38_flash_next "cpu")
 
 add_executable(qwen38_flash_next_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen38_flash_next_reference_probe PRIVATE
