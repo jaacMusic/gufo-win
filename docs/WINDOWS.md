@@ -44,6 +44,31 @@ estimate and any missing draft or vision file (with the download command);
 and runtime traps such as a busy port, a server that is already running, or
 `GUFO_*` switches left in the shell.
 
+## Patch, rebuild, test, restart
+
+`tools\windows\rebuild-verify.ps1` is the engine's self-update loop, for when
+the source has been patched and the running engine must pick the change up:
+it stops every gufo process (the binary is locked while it runs and the
+weights do not fit twice in the carve), rebuilds through `build.ps1`, then
+validates the fresh binary — `diagnose --section gpu` must report
+`Compatibility Verdict: [supported]`, and a `bench` of the served model must
+produce numbers — and brings serve back up on **every** exit path, success or
+failure, so the box is never left without its engine.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\windows\rebuild-verify.ps1
+powershell -ExecutionPolicy Bypass -File tools\windows\rebuild-verify.ps1 -Tests           # + check-pr contract suite
+powershell -ExecutionPolicy Bypass -File tools\windows\rebuild-verify.ps1 -Preset gpu-test  # assert build
+powershell -ExecutionPolicy Bypass -File tools\windows\rebuild-verify.ps1 -SkipBench         # stop + build only
+```
+
+Native tools are captured with `$ErrorActionPreference` relaxed around them,
+because Windows PowerShell turns any stderr from an exe into a terminating
+error under `Stop` (gufo logs progress such as `decode Q4_1 copies` to stderr).
+Validated end to end on 2026-12-26: stop -> incremental rebuild -> diagnose
+ok -> bench (Qwen4-35B-A3B UD-Q4_K_XL: pp2048 3371.8, tg128 63.4 tok/s) ->
+serve restarted, `GET /health` 200.
+
 ## Starting a server
 
 `start.cmd` (repository root, or the prebuilt folder) is the quick launcher:
