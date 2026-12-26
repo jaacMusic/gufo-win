@@ -237,3 +237,33 @@ workload. Single-turn completion length also cannot capture the agentic
 compounding the real eval measures. Conclusion: the benefit side stays
 unverified locally; the eval-corpus gate remains the precondition for
 default use; nothing beyond the opt-in flags is justified.
+
+### Where the reference savings actually live (evaluation.csv, 2026-12-26)
+
+The reference publishes per-issue results (28 GitHub issues x effort
+levels, 100 rows). Re-analyzing that CSV locally reproduces the README
+panel exactly (off -34.1%, low -63.8%, high -39.0%, xhigh -30.7%) and
+locates the benefit by native run size:
+
+| native run size | rows | median token delta | reduced |
+|---|---|---|---|
+| <1k tokens | 19 | **+10.9%** | 9/19 |
+| 1k-5k | 28 | -46.3% | 24/28 |
+| 5k-20k | 31 | -50.7% | 27/31 |
+| >20k | 22 | -38.4% | 17/22 |
+
+Pass churn is real but net-neutral: 7 issues fixed (0->1), 6 broken
+(1->0), across the panel (63 -> 64 passes). The biggest wins are long
+agentic runs (issue-04 high 32306 -> 1166 tokens with the pass kept;
+issue-25 off 20105 -> 1301 over 58 calls); the biggest losses are short
+single-shot tasks in the off bucket (issue-22 off 339 -> 3460 on one
+call). This explains the local null result: the 8-prompt single-turn
+proxy sits mostly in the <1k bucket where LPTune adds overhead; only the
+xhigh cell routinely exceeded 1k-token runs, and its -6.5% is
+directionally consistent.
+
+Usage guidance for gufo users: enable LPTune for long multi-step agentic
+coding work (native runs above roughly 1k tokens), and leave it off for
+short single-shot tasks, where it measurably costs tokens. The
+eval-corpus gate for default-on remains, but the opt-in recommendation
+is now workload-shaped, not blanket.
