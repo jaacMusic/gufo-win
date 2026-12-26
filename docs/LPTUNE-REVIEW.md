@@ -116,3 +116,39 @@ quality loss beyond noise.
 
 License: adapter Apache-2.0 → portable with attribution; the base model keeps
 its own terms.
+
+## Implementation (2026-12-25/26)
+
+Landed as `dfa4bd569` (loader, converter, host edit + unit test),
+`aec4d58e5` (`--lptune-model` / `--lptune-strength` flags and the one-shot
+edit), `674c12c9a` (`fetch-lptune.ps1` + `lptune_probe.py`). Unpushed as of
+2026-12-26. `--lptune-strength` defaults to 0, and a strength-0 run is
+byte-identical to flag-off.
+
+The apply point moved from the review sketch. The timed-router tap sits
+inside `Session::PrepareDecode`, which only the speculative path reaches
+(via `Session::DecodeStep`); plain serve decode advances through
+`Session::Evaluate` and never calls it — an unconditional probe fprintf at
+the top of `PrepareDecode` produced zero lines across all probe arms. The
+edit now applies at the **end of `Session::Sync`**, after the successful
+prefill `Feed` and before the first decode token is processed: the real
+prefill→decode boundary. The once-per-conversation guard `lptune_applied_`
+is re-armed by `Session::Reset()`, so continuations keep the edited state
+and a divergent restart re-edits fresh state ("same live cache across
+turns, clean cache per conversation").
+
+Validation on Qwen4-35B-A3B UD-Q4_K_XL (greedy, temp 0): strength-0
+reproduces the flag-off completions byte for byte; strength-1 diverges on
+both prompts (first difference at char 24 and char 52; 158 vs 153 tokens on
+the stop prompt) with throughput unchanged (~62 tok/s — the host round-trip
+is ~120 MB per request on unified memory). The unit test checks the
+conversion bit-exact against the adapter layout and the edit against the
+reference formula to within 1 ulp (max_diff 1.19e-07).
+
+v1 constraints as planned: strength > 0 refuses speculative/timed routing,
+the loop adapter and `--cache-disk`; `Executor::ApplyLptune` is a host
+round-trip (D2H → `ApplyLptuneEdit` → H2D) with a shortcut comment in the
+code; and because the RMS norm reads state before any chain flush, a pending
+GDN chain ring would compute the norm on slightly stale values (the
+additive part commutes) — accepted for v1, documented. The eval-corpus gate
+above remains the precondition for anything beyond opt-in use.
