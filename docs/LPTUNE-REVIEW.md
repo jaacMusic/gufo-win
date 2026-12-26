@@ -150,5 +150,33 @@ the loop adapter and `--cache-disk`; `Executor::ApplyLptune` is a host
 round-trip (D2H → `ApplyLptuneEdit` → H2D) with a shortcut comment in the
 code; and because the RMS norm reads state before any chain flush, a pending
 GDN chain ring would compute the norm on slightly stale values (the
-additive part commutes) — accepted for v1, documented. The eval-corpus gate
-above remains the precondition for anything beyond opt-in use.
+additive part commutes) — accepted for v1, fixed 2026-12-26 (see below).
+The eval-corpus gate above remains the precondition for anything beyond
+opt-in use.
+
+## Re-validation and fixes (2026-12-26)
+
+Re-reviewed against the reference formula and runtime, and the adapter
+artifact (SHA256 matches HF SHA256SUMS — no re-upload). Decisions: keep the
+host round-trip edit (one-shot per conversation, throughput unchanged, so
+an on-device kernel is not justified yet — the code's shortcut comment
+stands) and keep refusing speculation under LPTune (matches the reference
+runtime; enabling it needs measurement, not assumption). Three gaps fixed:
+
+1. `Executor::ApplyLptune` now calls `MaterializeGdn` before the D2H
+   round-trip, so the RMS norm always reads fully materialized state — this
+   closes the one-token-prompt-delta stale-norm edge case above. No-op when
+   the ring is empty, which is the normal case.
+2. The launcher no longer emits `--cache-disk` or the MTP/DFlash2 spec
+   block alongside `--lptune-strength > 0`; the standard entry point
+   previously produced a plan gufo refuses to load. It prints a note
+   instead, and the engine error message names MTP/DFlash2 explicitly.
+3. Re-validation after the fixes: probe PASS — strength-0 byte-identical
+   to flag-off; strength-1 differs on both prompts (first difference at
+   char 24 and char 52); ~60-62 tok/s in all three arms. Unit test PASS
+   (max_diff 1.19e-07), `check-format.py` PASS.
+
+Unrelated pre-existing breakage noted while building: the full gpu-test
+tree fails on `tests/models/qwen/hip/ssm_ops_test.cpp`, stale against the
+`ssm.hpp` state-I/O refactor in `63fb49ab6`. `gufo.exe` and the LPTune
+test target build and pass.

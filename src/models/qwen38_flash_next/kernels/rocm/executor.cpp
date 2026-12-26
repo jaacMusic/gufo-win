@@ -2849,6 +2849,10 @@ bool Executor::ApplyLptune(Session& s, const LptuneWeights& weights,
                            float strength, std::string* error_msg) const {
   if (!(strength > 0.0F))
     return true;  // 0 or NaN: exact no-op
+  // A one-token prompt pass keeps its update row in the ring; replay it first
+  // so the edit sees the fully materialized state (same arithmetic the next
+  // pass would run). No-op when the ring is empty, i.e. the normal case.
+  MaterializeGdn(s);
   if (hipStreamSynchronize(stream_) != hipSuccess) {
     if (error_msg != nullptr)
       *error_msg = "LPTune: stream sync failed";

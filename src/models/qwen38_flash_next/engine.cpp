@@ -252,8 +252,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
         !options.dflash_model_path.empty() ||
         !options.loop_adapter_path.empty()) {
       AssignError(error_msg,
-                  "LPTune v1 requires speculative decoding, timed routing "
-                  "and the loop adapter off");
+                  "LPTune v1 requires MTP/DFlash2, timed routing and the "
+                  "loop adapter to be off");
       return nullptr;
     }
     LptuneWeights lptune;

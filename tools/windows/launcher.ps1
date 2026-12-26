@@ -351,10 +351,13 @@ function New-Plan($o, $f) {
   if ($script:ReasoningEffort -and $exeHelp -match '--reasoning-effort') { $llm += @("--reasoning-effort", $script:ReasoningEffort) }
   if ($MaxPendingPerClient) { $llm += @("--max-pending-per-client", "$MaxPendingPerClient") }
   if ($PrefillChunk) { $llm += @("--prefill-chunk", "$PrefillChunk") }
-  if ($CacheDiskDir -and $exeHelp -match '--cache-disk ') { $llm += @("--cache-disk", $CacheDiskDir) }
+  # LPTune v1 edits live state once per conversation: gufo refuses the
+  # combination with speculative decoding and the disk cache, so neither is
+  # emitted (the note in the lptune block below says so).
+  if ($CacheDiskDir -and $exeHelp -match '--cache-disk ' -and $LptuneStrength -le 0) { $llm += @("--cache-disk", $CacheDiskDir) }
   $vars = [ordered]@{}
   $labels = @()
-  if ($f.Spec -and $o.DraftKind) {
+  if ($f.Spec -and $o.DraftKind -and $LptuneStrength -le 0) {
     $dt = if ($script:DraftTokens) { "$script:DraftTokens" }   # else per-family defaults below
     $rest = @()
     switch ($family) {
@@ -403,6 +406,9 @@ function New-Plan($o, $f) {
     if (-not $LptuneModel) { throw "lptune strength needs -LptuneModel (adapter safetensors path)" }
     if (-not (Test-Path -LiteralPath $LptuneModel)) { throw "lptune model not found: $LptuneModel" }
     if ($exeHelp -notmatch '--lptune-model') { throw "this gufo.exe has no --lptune-model (rebuild gufo-win)" }
+    if ($f.Spec -or $CacheDiskDir) {
+      Write-Host "  note: LPTune runs without speculation or the disk cache (gufo rejects the combination)" -ForegroundColor Yellow
+    }
     $llm += @("--lptune-model", $LptuneModel, "--lptune-strength", $LptuneStrength.ToString($invariant))
     $labels += "lptune"
   }
