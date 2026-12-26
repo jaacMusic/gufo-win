@@ -213,3 +213,19 @@ the edited trajectory is marginally longer (158 vs 153 tokens), so the
 eval-corpus gate remains the precondition for default-on use. The
 launcher now forwards speculation with LPTune and keeps refusing the
 disk-cache combination (gufo rejects that one).
+
+### Benefit-side proxy (2026-12-26): no local savings signal
+
+The -37% token claim comes from a 28-issue coding-agent evaluation we
+cannot reproduce here (agent harness + automated issue tests). As a
+directional proxy, a paired token-length A/B ran 8 self-written coding
+prompts (greedy, `--think off`, max 1024 tokens, off vs strength 1, one
+server arm each): 4873 vs 4876 total tokens (+0.1%), 3 of 8 prompts
+shorter, 2 prompts hit the cap in both arms (censored, cannot show
+savings). Reference-panel caveat: their savings are largest at Low
+thinking (-63.8%) while their Off row still shows -34.1%, so thinking
+level alone does not explain the null; n=8 easy prompts with no grading is
+the main limitation. This is a null on the proxy, not a refutation of the
+panel — but it means the benefit side is unverified on our stack. The
+eval-corpus gate remains the precondition for default use; nothing beyond
+the opt-in flags is justified.
