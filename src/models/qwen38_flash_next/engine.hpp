@@ -116,8 +116,10 @@ struct ModelOptions {
   /// caches, the loop passes run on decode tokens only.
   bool loop_prompt_split = false;
   /// LPTune adapter safetensors (latentport/LPTune-Qwen4-35b-Efficient);
-  /// empty leaves the GDN state untouched. Requires speculative decoding,
-  /// timed routing and the loop adapter off (LatentPort configure()).
+  /// empty leaves the GDN state untouched. MTP/DFlash2 speculation may
+  /// coexist (the edit touches target state only); timed routing and the
+  /// loop adapter must be off (pending measurement; the LatentPort
+  /// reference forbids speculation outright).
   std::string lptune_model_path;
   /// One-shot recurrent-state edit strength; 0 (default) keeps outputs
   /// bit-identical. >0 requires lptune_model_path.

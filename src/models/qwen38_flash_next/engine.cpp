@@ -248,12 +248,13 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       AssignError(error_msg, "LPTune strength requires a model path");
       return nullptr;
     }
-    if (options.timed_routing || !options.mtp_model_path.empty() ||
-        !options.dflash_model_path.empty() ||
-        !options.loop_adapter_path.empty()) {
+    // MTP/DFlash2 drafters coexist with the one-shot target-state edit:
+    // the edit touches target state only, before the first decode step.
+    // Timed routing and the loop adapter stay off pending measurement.
+    if (options.timed_routing || !options.loop_adapter_path.empty()) {
       AssignError(error_msg,
-                  "LPTune v1 requires MTP/DFlash2, timed routing and the "
-                  "loop adapter to be off");
+                  "LPTune v1 requires timed routing and the loop adapter "
+                  "to be off");
       return nullptr;
     }
     LptuneWeights lptune;

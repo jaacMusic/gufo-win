@@ -180,3 +180,36 @@ Unrelated pre-existing breakage noted while building: the full gpu-test
 tree fails on `tests/models/qwen/hip/ssm_ops_test.cpp`, stale against the
 `ssm.hpp` state-I/O refactor in `63fb49ab6`. `gufo.exe` and the LPTune
 test target build and pass.
+
+## LPTune x MTP/DFlash2 combination (2026-12-26)
+
+The v1 rejection of speculative decoding was a conservative gate, not a
+discovered incompatibility — this review already said the edit touches
+target state only and the verifier stays consistent. Measured now: the
+engine allows MTP/DFlash2 with `--lptune-strength > 0` (timed routing and
+the loop adapter stay off), and `lptune_probe.py --with-spec` adds
+mtp-off/mtp-s1 and df-off/df-s1 arms (launcher defaults: MTP drafts 6,
+DFlash2 drafts 7/min 1; Qwen4-35B-A3B UD-Q4_K_XL with MTP-Q5_K /
+DFlash2-Q8_0, greedy, 2 prompts x 512 max tokens). Acceptance is
+accepted/drafted from the response usage fields.
+
+| arm        | acceptance       | avg tok/s |
+|------------|------------------|-----------|
+| off        | —                | 61.3      |
+| mtp-off    | 63.6% (351/552)  | 88.6      |
+| mtp-s1     | 59.3% (326/550)  | 79.7      |
+| df-off     | 43.4% (301/694)  | 69.1      |
+| df-s1      | 42.1% (285/677)  | 66.7      |
+
+Gates: the edit applies under both drafters (completions differ from the
+off arms at the same chars 24/52), and the edited trajectory is identical
+across spec arms (512/158 tokens), i.e. the verifier stays consistent —
+the edit reaches the target state exactly once, before the first decode
+step. The acceptance shift is real but modest (-4.3pp MTP, -1.3pp
+DFlash2); the combined arms still run well above the no-spec baseline.
+Whether the combination is a net win depends on LPTune's token reduction
+on the eval corpus (-37% claim, not yet run here) — on these two prompts
+the edited trajectory is marginally longer (158 vs 153 tokens), so the
+eval-corpus gate remains the precondition for default-on use. The
+launcher now forwards speculation with LPTune and keeps refusing the
+disk-cache combination (gufo rejects that one).

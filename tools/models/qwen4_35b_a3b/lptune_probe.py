@@ -14,7 +14,11 @@ Two gates:
 Token counts and tok/s are reported for the delta; quality is out of scope
 here (see docs/LPTUNE-REVIEW.md for the eval proposal).
 
-Usage: python lptune_probe.py   (run fetch-lptune.ps1 first)
+--with-spec adds four speculative arms (MTP and DFlash2, each off vs
+strength 1) and reports per-request draft acceptance from the response
+usage -- the review's "acceptance shift under MTP/DFlash2" measurement.
+
+Usage: python lptune_probe.py [--with-spec]   (run fetch-lptune.ps1 first)
 """
 import json
 import os
@@ -29,6 +33,15 @@ MODEL = os.path.join(
     _HOME, r"models\qwen4-35b-a3b\UD-Q4_K_XL"
            r"\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
 LPTUNE = os.path.join(_HOME, r"models\lptune\lptune.safetensors")
+MTP = os.path.join(
+    _HOME, r"models\qwen4-35b-a3b\MTP\mtp-Qwen4-35B-A3B-Q5_K.gguf")
+DFLASH = os.path.join(
+    _HOME, r"models\qwen4-35b-a3b\DFLASH\dflash2-Qwen4-35B-A3B-Q8_0.gguf")
+# Launcher a3b-family defaults: MTP drafts 6; DFlash2 drafts 7, min 1.
+MTP_ARGS = ["--speculative", "mtp", "--mtp-model", MTP,
+            "--draft-tokens", "6"]
+DF_ARGS = ["--speculative", "dflash2", "--dflash-model", DFLASH,
+           "--draft-tokens", "7", "--min-draft-tokens", "1"]
 PORT = 8098
 MAX_TOKENS = 512
 
@@ -70,7 +83,9 @@ def wait_ready(proc: subprocess.Popen) -> bool:
     return False
 
 
-def run_arm(name: str, extra_args: list, completions: dict) -> bool:
+def run_arm(name: str, extra_args: list, completions: dict,
+            draft_stats: dict | None = None,
+            rates: dict | None = None) -> bool:
     cmd = [
         GUFO, "serve", "--host", "127.0.0.1", "--port", str(PORT),
         "--sessions", "1", "--max-request-bytes", "134217728", "llm",
@@ -101,6 +116,16 @@ def run_arm(name: str, extra_args: list, completions: dict) -> bool:
             pt = usage.get("prompt_tokens", 0)
             ct = usage.get("completion_tokens", 0)
             tps = ct / dt if dt else 0.0
+            drafted = usage.get("draft_tokens", 0) or 0
+            accepted = usage.get("draft_tokens_accepted", 0) or 0
+            if not drafted:
+                timings = resp.get("timings", {}) or {}
+                drafted = timings.get("draft_n", 0) or 0
+                accepted = timings.get("draft_n_accepted", 0) or 0
+            if draft_stats is not None:
+                draft_stats[i] = (drafted, accepted)
+            if rates is not None:
+                rates[i] = tps
             print(f"{i:>2} {pt:>10} {ct:>4} {tps:>7.1f}", flush=True)
             completions[i] = resp["choices"][0]["message"]["content"]
         return True
@@ -124,6 +149,12 @@ def main() -> int:
     if not os.path.exists(LPTUNE):
         print(f"missing {LPTUNE} -- run fetch-lptune.ps1 first", flush=True)
         return 1
+    with_spec = "--with-spec" in sys.argv[1:]
+    if with_spec:
+        for path in (MTP, DFLASH):
+            if not os.path.exists(path):
+                print(f"missing {path}", flush=True)
+                return 1
 
     off: dict = {}
     s0: dict = {}
@@ -153,6 +184,52 @@ def main() -> int:
     print(f"strength-1 edit applied (differs from off): "
           f"{'PASS' if applied else 'FAIL'}", flush=True)
 
+    spec_ok = True
+    if with_spec:
+        spec_arms = []
+        for fam, args in (("mtp", MTP_ARGS), ("df", DF_ARGS)):
+            base: dict = {}
+            edited: dict = {}
+            base_stats: dict = {}
+            edited_stats: dict = {}
+            base_rates: dict = {}
+            edited_rates: dict = {}
+            ok = (
+                run_arm(f"{fam}-off", args, base, base_stats, base_rates)
+                and run_arm(
+                    f"{fam}-s1",
+                    args + ["--lptune-model", LPTUNE,
+                            "--lptune-strength", "1"],
+                    edited, edited_stats, edited_rates))
+            spec_arms.append((fam, base, edited, base_stats, edited_stats,
+                              base_rates, edited_rates, ok))
+
+        print("\n=== spec gates ===", flush=True)
+        for (fam, base, edited, base_stats, edited_stats,
+                base_rates, edited_rates, ok) in spec_arms:
+            differs = ok
+            for i in range(len(PROMPTS)):
+                a, b = base.get(i, ""), edited.get(i, "")
+                d = a != b and bool(b)
+                differs = differs and d
+                first = next((k for k in range(min(len(a), len(b)))
+                              if a[k] != b[k]), min(len(a), len(b)))
+                print(f"{fam} prompt={i}: "
+                      f"{'DIFFERS' if d else 'IDENTICAL'} "
+                      f"(first diff at char {first})", flush=True)
+            print(f"{fam}: edit applied under speculation: "
+                  f"{'PASS' if differs else 'FAIL'}", flush=True)
+            spec_ok = spec_ok and differs
+            for label, stats, rts in (("off", base_stats, base_rates),
+                                      ("s1", edited_stats, edited_rates)):
+                drafted = sum(v[0] for v in stats.values())
+                accepted = sum(v[1] for v in stats.values())
+                acc = 100.0 * accepted / drafted if drafted else float("nan")
+                tps = sum(rts.values()) / len(rts) if rts else float("nan")
+                print(f"  {fam}-{label}: acceptance {acc:.1f}% "
+                      f"({accepted}/{drafted}), {tps:.1f} tok/s avg",
+                      flush=True)
+
     log_path = os.path.join(os.environ["TEMP"], "lptune-probe-server-s1.log")
     try:
         with open(log_path, "r", errors="replace") as f:
@@ -164,7 +241,7 @@ def main() -> int:
     except OSError:
         pass
 
-    verdict = inv and applied
+    verdict = inv and applied and spec_ok
     print(f"\n=== verdict: {'PASS' if verdict else 'FAIL'} ===", flush=True)
     return 0 if verdict else 1
 
