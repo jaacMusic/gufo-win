@@ -21,7 +21,7 @@ MODEL = os.path.join(
 MTP = os.path.join(
     _HOME, r"models\qwen4-35b-a3b\MTP\mtp-Qwen4-35B-A3B-Q5_K.gguf")
 DF2 = os.path.join(
-    _HOME, r"models\qwen4-35b-a3b-dflash2"
+    _HOME, r"models\qwen4-35b-a3b\DFLASH"
            r"\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf")
 ARM = (sys.argv[1] if len(sys.argv) > 1 else "mtp").lower()
 PORT = 8098

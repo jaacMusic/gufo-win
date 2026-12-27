@@ -14,7 +14,7 @@ Run with the build directory and the HIP/vcpkg runtime roots on PATH
   python tools/models/qwen4_35b_a3b/dflash2_check.py `
       --binary build/gpu-test/gufo.exe `
       --model "$env:USERPROFILE\models\qwen4-35b-a3b\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" `
-      --dflash-model "$env:USERPROFILE\models\qwen4-35b-a3b-dflash2\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+      --dflash-model "$env:USERPROFILE\models\qwen4-35b-a3b\DFLASH\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
 
 Exit code 0 means every greedy pair matched exactly.
 """

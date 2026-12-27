@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Continue'
 $env:PATH = (Resolve-Path 'build\gpu-test').Path + ';C:\TheRock\build\bin;C:\vcpkg\installed\x64-windows\bin;' + $env:PATH
 $gufo = (Resolve-Path 'build\gpu-test\gufo.exe').Path
 $M = "$env:USERPROFILE\models\qwen4-35b-a3b\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-$D = "$env:USERPROFILE\models\qwen4-35b-a3b-dflash2\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+$D = "$env:USERPROFILE\models\qwen4-35b-a3b\DFLASH\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
 $MT = "$env:USERPROFILE\models\qwen4-35b-a3b\MTP\mtp-Qwen4-35B-A3B-Q5_K.gguf"
 $S = '--temperature 1.0 --top-p 0.95 --top-k 20 --seed 42'
 
