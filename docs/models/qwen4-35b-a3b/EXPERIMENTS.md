@@ -2,6 +2,45 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## 2026-12-27 session: baseline re-confirmation and depth sweep (no engine change)
+
+The release binary predated the 12-24/25 MTP frontier cluster and the 12-26
+#2602 port, so it was rebuilt at `96c9ce4a2` (29/29, linked) and the retained
+protocol re-measured (`-p 2048 -n 128 -r 2 --temperature 0`, greedy, Q5_K
+sidecar). MTP pp2048 2969.6 ± 7.0 reproduces the retained 2971.3 ± 33.0; AR
+3073.7 ± 5.2 / 63.1 ± 0.3 sit within the documented ~2% session spread. MTP
+tg128 94.9 ± 0.5 is +19% over the retained 79.8 ± 4.1 — the delta is the
+already-landed MTP cluster, consistent with the 12-23 gpu-test d0 rows
+(88.9-92.3). Nothing new landed; the rebuild confirms binary matches commits.
+Numbers in [BENCHMARKS](BENCHMARKS.md).
+
+Depth sweep (`-p 512 -n 128 -d 4096 -r 1`, release binary): MTP 172.2,
+DFlash2 186.9, AR 58.5 tg128. DFlash2 leads by 8.5% at depth, matching the
+12-23 gpu-test gap (+9-11%); the ranking survived the MTP cluster, so
+depth-adaptive drafter selection stays the top backlog item (larger engine
+change — drafters are exclusive at load — not attempted in a 2 h window).
+Repeated-filler depth inflates absolute acceptance; only the cross-arm
+comparison is decision-grade.
+
+Decisions on the standing candidates:
+
+- **Wide-span cap unlock** (`kDecodeRows`/`max_speculative` + Crucible's
+  +4-per-accept ramp): NO-GO this session. Measured +5-8% only on pure
+  verbatim-copy workloads, neutral otherwise, and the Stage-2 handoff
+  reserved it for an explicit user GO. Stays opt-in via `GUFO_WIDE_SPAN`.
+- **Profiler-directed kernel work**: not possible — no rocprofv3 anywhere on
+  this host (searched `C:\TheRock`). Shotgun kernel edits would violate the
+  evidence-first rule; skipped.
+- **Upstream ledger ports**: unchanged from the 2026-12-26 verdict
+  (#2585/#2586/#2588 infeasible against this fork).
+
+Tooling fix: the DFlash2 drafter weights moved from
+`%USERPROFILE%\models\qwen4-35b-a3b-dflash2\` to
+`%USERPROFILE%\models\qwen4-35b-a3b\DFLASH\` (a Q8_0 variant was added
+alongside the Q4_K_M used here). The DFlash2 depth arm first failed on the
+stale path; updated the three scripts that defaulted it (`spec_depth_probe.py`,
+`dflash2_check.py` docstring, `dflash2_battery.ps1`).
+
 ## Crucible speculative-decoding transfer study
 
 2026-12-23. Studied `jaedync/crucible-strix-halo` (Apache-2.0, native

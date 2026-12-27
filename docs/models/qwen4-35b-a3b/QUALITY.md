@@ -77,6 +77,22 @@ cached locally), so runtime compatibility was not re-qualified. The old profile
 is covered by `qwen38_flash_next_config_test`, and no old-profile value or
 fallback was removed.
 
+## Release-binary gates (2026-12-27)
+
+The `build/release` binary rebuilt at `96c9ce4a2` (the previous binary
+predated the 12-24/25 MTP cluster and the 12-26 #2602 port) was
+re-qualified before any measurement run:
+
+| Check | Scope | Result |
+| --- | --- | --- |
+| MTP losslessness spot-check | AR vs MTP `gufo prompt`, greedy, 3 gate prompts (chat-short, math, list) | 3/3 byte-identical |
+| `dflash2_check.py` | 9 greedy prompts (chat-short, code, math, list, technical, translate, code-complete, long-ctx, reasoning), AR vs DFlash2 Q4_K_M on the rebuilt binary | 9/9 matched; 3/3 sampled runs coherent |
+
+The DFlash2 drafter weights moved to
+`%USERPROFILE%\models\qwen4-35b-a3b\DFLASH\`; the gate scripts were updated
+to the new path. These are equivalence gates, not independent quality
+evidence — the "Not checked" list above still stands.
+
 ## Next qualification
 
 1. Recognize the Qwen4 chat template and test reasoning effort, thinking-off,

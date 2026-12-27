@@ -144,6 +144,40 @@ speculative acceptance).
 
 At depth 0 MTP leads; at depth 4096 DFlash2 leads by about 9-11%.
 
+## Baseline re-confirmation on the rebuilt release (2026-12-27)
+
+`build/release/gufo.exe` rebuilt at `96c9ce4a2` (the previous binary predated
+the 12-24/25 MTP cluster and the 12-26 #2602 port). Same protocol as the
+retained baseline (`-p 2048 -n 128 -r 2 --temperature 0`, greedy, `Q5_K` MTP
+sidecar, two-shard `UD-Q4_K_XL`):
+
+| Arm | pp2048 | tg128 | Load |
+| --- | --- | --- | --- |
+| MTP | 2969.6 ± 7.0 | 94.9 ± 0.5 | 10.7 s |
+| AR | 3073.7 ± 5.2 | 63.1 ± 0.3 | 10.5 s |
+
+MTP pp2048 reproduces the 12-18 re-landed 2971.3 ± 33.0; the AR rows and both
+tg rates are within the ~2% session spread of the retained numbers (2995.7 ±
+52.5 / 61.9 ± 1.3). MTP tg128 94.9 is +19% over the retained 79.8 ± 4.1: the
+delta is the already-landed 12-24/25 MTP frontier cluster plus #2602,
+consistent with the 12-23 gpu-test d0 rows (88.9-92.3 at `-n 32/64`).
+
+Depth sweep, `-p 512 -n 128 -d 4096 -r 1`, greedy, same binary:
+
+| Arm | pp512 @ d4096 | tg128 @ d4096 | Load |
+| --- | --- | --- | --- |
+| MTP | 2326.6 | 172.2 | 16.2 s |
+| DFlash2 | 2340.1 | 186.9 | 11.5 s |
+| AR | 2445.5 | 58.5 | 10.9 s |
+
+DFlash2 leads MTP by 8.5% at depth on the current build, matching the 12-23
+gpu-test gap (+9-11%); the ranking survived the MTP cluster. Repeated-filler
+depth inflates absolute acceptance (the filler, not the model — see the note
+above); only the cross-arm comparison is decision-grade. The DFlash2 drafter
+now lives at `%USERPROFILE%\models\qwen4-35b-a3b\DFLASH\` (moved from
+`qwen4-35b-a3b-dflash2\`; a Q8_0 variant was added alongside the Q4_K_M used
+here).
+
 ## Smoke run
 
 | Path | Metric | Value |
