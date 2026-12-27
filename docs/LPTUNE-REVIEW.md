@@ -125,6 +125,14 @@ edit), `674c12c9a` (`fetch-lptune.ps1` + `lptune_probe.py`). Unpushed as of
 2026-12-26. `--lptune-strength` defaults to 0, and a strength-0 run is
 byte-identical to flag-off.
 
+Paired bench + restart tooling lives in
+[tools/models/qwen4_35b_a3b/README.md](../tools/models/qwen4_35b_a3b/README.md)
+(`lptune_ab.py` greedy A/B against a running server, `restart_lptune.py`
+restart at a chosen strength). Local A/B on 2026-12-26/27 (greedy, spec=off,
+xhigh): LPTune strength 1 vs 0 is token-neutral (15,179 vs 15,399 completion
+tokens) and quality-preserving (3/3 deterministic checks pass on both arms),
+consistent with the benefit concentrating in long agentic runs.
+
 The apply point moved from the review sketch. The timed-router tap sits
 inside `Session::PrepareDecode`, which only the speculative path reaches
 (via `Session::DecodeStep`); plain serve decode advances through
