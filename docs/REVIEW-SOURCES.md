@@ -29,6 +29,7 @@ commit or date reviewed; the dated review doc keeps the findings.
 | `kingjones30/superroc` | <https://github.com/kingjones30/superroc> | Same-hardware engine (gfx1151); Gufo v0.19.0 fork; ROCmFP4, draft stack, Glimmer fast paths | [SUPERROC-REVIEW.md](SUPERROC-REVIEW.md) | `a382cd80` (2026-12-21) |
 | `LocalMaxxer/LocalMaxxer` | <https://github.com/LocalMaxxer/LocalMaxxer> | Rust+Vulkan Qwen4-35B-A3B engine for 8 GB discrete GPUs; expert tiering + Turbo drafter | [REVIEW-20261224b.md](REVIEW-20261224b.md) | `a46fd44` (2026-12-24; re-verified 2026-12-25, closed — no port) |
 | `LatentPort/latentport` | <https://github.com/LatentPort/latentport> | LPTune token-efficiency adapter for Qwen4-35B-A3B (one-shot GDN recurrent-state edit; HF `latentport/LPTune-Qwen4-35b-Efficient`, Apache-2.0) | [LPTUNE-REVIEW.md](LPTUNE-REVIEW.md) | `lptune-v1.4.0` docs @ main (2026-12-25) |
+| `joshuaswarren/neuralsplice` | <https://github.com/joshuaswarren/neuralsplice> | Inference compositor above engines (not an engine); draft-control policy, MoE verify-cost model, receipts discipline | [NEURALSPLICE-REVIEW.md](NEURALSPLICE-REVIEW.md) | `45d9f36` (2026-12-27) |
 
 [REVIEW-20261215.md](REVIEW-20261215.md) swept every row above (the bubo,
 qwenllama and radiance rows had no new commits);
