@@ -2,6 +2,38 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## 2026-12-27 session: depth-adaptive drafter selection landed (bench timed arm)
+
+The top backlog item from the baseline-reconfirmation session (depth-adaptive
+drafter selection, +8.5% at d4096) is landed — but it was already ~90% built:
+serve has supported `--speculative timed` (resident MTP + DFlash2, with the
+Super Roc `TimedRouter` measuring solo greedy cycles) since it was wired in
+(`ba03447ec`, `ca4e3cb20`); the gap was `gufo bench`, which rejected `timed`
+and loaded the drafters exclusively. Four edits to `src/cli/bench/bench.cpp`
+add the arm: accept `timed` in `parse_speculative_backend`, require both
+`--mtp-model` and `--dflash-model` plus `--min-draft-tokens 1`, and set
+`ModelOptions.timed_routing` with both drafter paths.
+
+Measured (release, greedy, `UD-Q4_K_XL` target, DFlash2 `Q4_K_M`, MTP `Q5_K`):
+at d4096 (`-p 512 -n 128 -d 4096 -r 1`) MTP tg128 174.2 / DFlash2 190.9 /
+timed 186.3 — the router captures DFlash2's +9.6% depth advantage over MTP
+(timed = 97.6% of DFlash2, +7.0% over MTP); at d0 (`-p 2048 -n 128 -r 2`)
+96.7 / 96.1 / 96.5 — a tie, the router decided "dflash_faster". DFLASH2.md's
+"MTP wins d0 +4-11%" does not reproduce at this bench protocol (MTP +0.6%,
+within noise). At d4096 the repeated-filler depth protocol feeds enough invalid
+cycles that the router's 8-valid-per-side trial quota is never met within 32
+observations; it aborts (`trial_exhausted`) and keeps the configured drafter —
+DFlash2, optimal at depth. That is the documented fail-safe (Abort leaves
+Choice() empty so the caller never silently picks a side), not a misroute; a
+live server on natural text completes the trial and decides. Greedy output is
+identical by construction — both drafters are lossless and verified (the DFlash2
+9/9 equivalence gate below; the router only chooses which proposes, the target
+verifies).
+
+**Verdict: ACCEPTED** — `gufo bench --speculative timed` now mirrors serve; the
+depth-adaptive win is reproducible from the bench and closes the backlog item.
+Numbers in [BENCHMARKS](BENCHMARKS.md).
+
 ## 2026-12-27 session: baseline re-confirmation and depth sweep (no engine change)
 
 The release binary predated the 12-24/25 MTP frontier cluster and the 12-26

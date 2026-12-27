@@ -195,7 +195,8 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
     speculative_explicit = true;
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dspark" || value == "dflash2" || value == "mtp" ||
+               value == "timed") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -205,7 +206,7 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
     return true;
   };
   parser.AddCustomOption("", "--speculative", "MODE",
-                         "Draft backend: dflash2, mtp, dspark, or off",
+                         "Draft backend: dflash2, mtp, dspark, timed, or off",
                          "Speculative", parse_speculative_backend);
   parser.AddCustomOption("", "--spec-mode", "MODE",
                          "Speculative mode: off, or target to keep the MTP "
@@ -1080,9 +1081,10 @@ int RunQwen38FlashNextBenchmark(
           : std::max<std::size_t>(base_context, 32768);
   const bool mtp = options.speculative_backend == "mtp";
   const bool dflash2 = options.speculative_backend == "dflash2";
-  if (!options.speculative_backend.empty() && !mtp && !dflash2) {
+  const bool timed = options.speculative_backend == "timed";
+  if (!options.speculative_backend.empty() && !mtp && !dflash2 && !timed) {
     std::cerr << "Error: Qwen3.8-Flash-Next supports only --speculative mtp, "
-                 "dflash2 or off\n";
+                 "dflash2, timed or off\n";
     return 1;
   }
   if (mtp && options.mtp_model_path.empty()) {
@@ -1091,6 +1093,16 @@ int RunQwen38FlashNextBenchmark(
   }
   if (dflash2 && options.dflash_model_path.empty()) {
     std::cerr << "Error: --speculative dflash2 requires --dflash-model\n";
+    return 1;
+  }
+  if (timed &&
+      (options.mtp_model_path.empty() || options.dflash_model_path.empty())) {
+    std::cerr << "Error: --speculative timed requires --mtp-model and "
+                 "--dflash-model\n";
+    return 1;
+  }
+  if (timed && options.min_draft_tokens != 1) {
+    std::cerr << "Error: --speculative timed requires --min-draft-tokens 1\n";
     return 1;
   }
   if (options.concurrency != std::vector<std::size_t>{1}) {
@@ -1112,8 +1124,10 @@ int RunQwen38FlashNextBenchmark(
       options.model_path,
       qfn::ModelOptions{
           .max_context = static_cast<std::uint32_t>(required_context),
-          .mtp_model_path = mtp ? options.mtp_model_path : "",
-          .dflash_model_path = dflash2 ? options.dflash_model_path : "",
+          .mtp_model_path = (mtp || timed) ? options.mtp_model_path : "",
+          .dflash_model_path =
+              (dflash2 || timed) ? options.dflash_model_path : "",
+          .timed_routing = timed,
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .mtp_drafting = options.spec_mode != "target",
           .loop_adapter_path = options.loop_adapter_path,

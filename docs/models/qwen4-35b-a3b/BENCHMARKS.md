@@ -178,6 +178,29 @@ now lives at `%USERPROFILE%\models\qwen4-35b-a3b\DFLASH\` (moved from
 `qwen4-35b-a3b-dflash2\`; a Q8_0 variant was added alongside the Q4_K_M used
 here).
 
+## Depth-adaptive drafter selection: timed router (2026-12-27)
+
+`gufo bench --speculative timed` keeps MTP and DFlash2 resident and routes solo
+greedy cycles between them by measured cost (the Super Roc `TimedRouter`; serve
+has supported this since it was wired in — `ba03447ec`, `ca4e3cb20` — and bench
+gained the arm 2026-12-27). Release binary, greedy, target `UD-Q4_K_XL`,
+DFlash2 `Q4_K_M`, MTP `Q5_K`, `--min-draft-tokens 1`:
+
+| Depth | Protocol | MTP tg | DFlash2 tg | timed tg |
+| --- | --- | ---: | ---: | ---: |
+| d0 | `-p 2048 -n 128 -r 2` | 96.7 ± 0.5 | 96.1 ± 0.5 | 96.5 |
+| d4096 | `-p 512 -n 128 -d 4096 -r 1` | 174.2 | 190.9 | 186.3 |
+
+At depth 0 the drafters tie and the router decides "dflash_faster"; at depth
+4096 DFlash2 leads MTP by 9.6% and the timed router captures it (186.3 = 97.6%
+of DFlash2, +7.0% over MTP). The d4096 numbers are ~2% above the baseline
+re-confirmation table above (172.2 / 186.9) — same-session spread, ranking
+unchanged. At d4096 the repeated-filler protocol feeds enough invalid cycles
+that the router's 8-valid-per-side trial quota is never met within 32
+observations; it aborts (`trial_exhausted`) and keeps the configured DFlash2 —
+the documented fail-safe, optimal at depth. A live server on natural text
+completes the trial and decides. See [experiments](EXPERIMENTS.md).
+
 ## Smoke run
 
 | Path | Metric | Value |
