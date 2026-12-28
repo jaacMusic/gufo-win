@@ -137,7 +137,8 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
     speculative_explicit = true;
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dspark" || value == "dflash2" || value == "mtp" ||
+               value == "timed") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -148,7 +149,7 @@ static void RegisterTextOptions(ArgParser& parser, PromptOptions& opt,
   };
   parser.AddCustomOption(
       "", "--speculative", "MODE",
-      "Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, or off",
+      "Draft backend: dspark (DeepSeek V4 Flash), dflash2, mtp, timed, or off",
       "Speculative", parse_speculative_backend);
   parser.AddCustomOption(
       "", "--spec-mode", "MODE",
@@ -695,12 +696,14 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
   std::string error;
   if (opt.force_cpu ||
       (!opt.speculative_backend.empty() && opt.speculative_backend != "mtp" &&
-       opt.speculative_backend != "dflash2") ||
+       opt.speculative_backend != "dflash2" &&
+       opt.speculative_backend != "timed") ||
       ((opt.speculative_backend == "mtp" ||
-        opt.speculative_backend == "dflash2") &&
+        opt.speculative_backend == "dflash2" ||
+        opt.speculative_backend == "timed") &&
        opt.min_draft_tokens != 1)) {
-    std::cerr << "Flash-Next requires ROCm and supports MTP or DFlash2 with "
-                 "--min-draft-tokens 1\n";
+    std::cerr << "Flash-Next requires ROCm and supports MTP, DFlash2, or timed "
+                 "drafter routing with --min-draft-tokens 1\n";
     return nullptr;
   }
   if (opt.use_chat_template &&
@@ -712,10 +715,15 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
       opt.model_path,
       {
           .max_context = kDefaultContext,
-          .mtp_model_path =
-              opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
-          .dflash_model_path =
-              opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
+          .mtp_model_path = (opt.speculative_backend == "mtp" ||
+                             opt.speculative_backend == "timed")
+                                ? opt.mtp_model_path
+                                : "",
+          .dflash_model_path = (opt.speculative_backend == "dflash2" ||
+                                opt.speculative_backend == "timed")
+                                   ? opt.dflash_model_path
+                                   : "",
+          .timed_routing = opt.speculative_backend == "timed",
           .max_draft_tokens = opt.draft_tokens,
           .vision_model_path = opt.vision_model_path,
           .mtp_drafting = opt.spec_mode != "target",

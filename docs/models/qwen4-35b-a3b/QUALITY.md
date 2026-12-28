@@ -87,11 +87,16 @@ re-qualified before any measurement run:
 | --- | --- | --- |
 | MTP losslessness spot-check | AR vs MTP `gufo prompt`, greedy, 3 gate prompts (chat-short, math, list) | 3/3 byte-identical |
 | `dflash2_check.py` | 9 greedy prompts (chat-short, code, math, list, technical, translate, code-complete, long-ctx, reasoning), AR vs DFlash2 Q4_K_M on the rebuilt binary | 9/9 matched; 3/3 sampled runs coherent |
+| `dflash2_check.py --mtp-model` (timed) | 9 greedy prompts, AR vs `--speculative timed` (resident MTP + DFlash2, TimedRouter) on the prompt-CLI-timed rebuild | 9/9 byte-identical |
 
 The DFlash2 drafter weights moved to
 `%USERPROFILE%\models\qwen4-35b-a3b\DFLASH\`; the gate scripts were updated
-to the new path. These are equivalence gates, not independent quality
-evidence — the "Not checked" list above still stands.
+to the new path. The timed row exercises the new prompt-CLI `--speculative
+timed` path; the router only chooses which lossless drafter proposes and the
+target verifies each draft, so greedy output is identical to AR by
+construction — the gate confirms it empirically and covers the integration
+serve and bench had not text-diffed. These are equivalence gates, not
+independent quality evidence — the "Not checked" list above still stands.
 
 ## Next qualification
 

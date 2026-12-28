@@ -58,12 +58,15 @@ SAMPLED_CASES = [
 
 
 def run_prompt(binary, model, prompt, max_tokens, think, dflash=None,
-               temperature=0.0, seed=None, extra=()):
+               temperature=0.0, seed=None, extra=(), mtp=None):
     cmd = [binary, "prompt", "-m", model, "-p", prompt,
            "-n", str(max_tokens), "-t", str(temperature), "--think", think]
     if seed is not None:
         cmd += ["-s", str(seed)]
-    if dflash:
+    if mtp:
+        cmd += ["--speculative", "timed", "--mtp-model", mtp,
+                "--dflash-model", dflash, "--min-draft-tokens", "1", *extra]
+    elif dflash:
         cmd += ["--speculative", "dflash2", "--dflash-model", dflash, *extra]
     else:
         cmd += ["--speculative", "off"]
@@ -84,6 +87,10 @@ def main():
     ap.add_argument("--binary", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--dflash-model", required=True)
+    ap.add_argument("--mtp-model", default=None,
+                    help="MTP sidecar GGUF; when set, gates the timed "
+                         "dual-drafter router (--speculative timed) for the "
+                         "greedy equivalence arm")
     ap.add_argument("--draft-tokens", type=int, default=None,
                     help="pass --draft-tokens N to the DFlash2 arm")
     ap.add_argument("--draft-policy", choices=("fixed", "adaptive"),
@@ -104,7 +111,8 @@ def main():
     for name, prompt, n, think in GREEDY_CASES:
         ar = run_prompt(args.binary, args.model, prompt, n, think)
         df = run_prompt(args.binary, args.model, prompt, n, think,
-                        dflash=args.dflash_model, extra=extra)
+                        dflash=args.dflash_model, extra=extra,
+                        mtp=args.mtp_model)
         if ar["rc"] != 0 or df["rc"] != 0:
             failures.append((name, f"rc ar={ar['rc']} df={df['rc']}"))
             print(f"{name:<14}  ERROR ar_rc={ar['rc']} df_rc={df['rc']}")
