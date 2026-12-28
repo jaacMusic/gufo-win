@@ -83,6 +83,23 @@ int main() {
     REQUIRE(!Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4).counted);
   }
 
+  // Sampled cycles count like greedy ones (the console's default sampling
+  // must still let the router trial, decide and watch).
+  {
+    qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 2}};
+    for (int i = 0; i < 2; ++i) {
+      REQUIRE(Feed(router, qfn::TimedRoute::kMtp, 500, 5, 4).counted);
+      REQUIRE(Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4).counted);
+    }
+    REQUIRE(router.Decided());
+    REQUIRE(router.Choice() == qfn::TimedRoute::kMtp);
+    REQUIRE(std::string_view(router.DecisionReason()) == "mtp_faster");
+    // Post-decision watch fills the same 12-cycle window.
+    for (int i = 0; i < 23; ++i)
+      REQUIRE(!Feed(router, qfn::TimedRoute::kMtp, 1500, 5, 4).retrial_now);
+    REQUIRE(Feed(router, qfn::TimedRoute::kMtp, 1500, 5, 4).retrial_now);
+  }
+
   // A clearly cheaper side wins on aggregate elapsed per accepted draft.
   {
     qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 2}};
@@ -150,10 +167,6 @@ int main() {
     REQUIRE(Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4, flags).invalid ==
             qfn::TimedInvalid::kNotSpeculative);
     flags = Greedy();
-    flags.sampled = true;
-    REQUIRE(Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4, flags).invalid ==
-            qfn::TimedInvalid::kSampled);
-    flags = Greedy();
     flags.copy = true;
     REQUIRE(Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4, flags).invalid ==
             qfn::TimedInvalid::kCopy);
@@ -173,7 +186,7 @@ int main() {
             qfn::TimedInvalid::kBadCounts);
     REQUIRE(router.Aggregate(qfn::TimedRoute::kMtp).cycles == 0);
     REQUIRE(router.Aggregate(qfn::TimedRoute::kDFlash).cycles == 0);
-    REQUIRE(router.Aggregate(qfn::TimedRoute::kMtp).invalid == 3);
+    REQUIRE(router.Aggregate(qfn::TimedRoute::kMtp).invalid == 2);
     REQUIRE(router.Aggregate(qfn::TimedRoute::kDFlash).invalid == 6);
     REQUIRE(router.AnySamples());
     REQUIRE(router.InTrial());
@@ -201,14 +214,14 @@ int main() {
   {
     qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 2}};
     qfn::TimedSampleFlags flags = Greedy();
-    flags.sampled = true;
+    flags.copy = true;
     qfn::TimedRouter::Observation last{};
     for (int i = 0; i < 32; ++i) {
       last =
           Feed(router, i % 2 ? qfn::TimedRoute::kDFlash : qfn::TimedRoute::kMtp,
                1000, 5, 4, flags);
     }
-    REQUIRE(last.invalid == qfn::TimedInvalid::kSampled);
+    REQUIRE(last.invalid == qfn::TimedInvalid::kCopy);
     REQUIRE(last.aborted_now);
     REQUIRE(router.Aborted());
     REQUIRE(!router.Choice().has_value());
@@ -257,23 +270,91 @@ int main() {
     REQUIRE(router.NextRoute() == qfn::TimedRoute::kMtp);
   }
 
-  // NeedsTrial watches disjoint 12-cycle windows only while DFlash leads;
-  // a window that slips past the MTP aggregate plus band re-opens the trial.
+  // After a decision the locked route is watched in disjoint 12-cycle valid
+  // windows; a slipped window re-opens the trial only after the cooldown.
   {
     qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 2}};
-    REQUIRE(!router.NeedsTrial(1000, 5));  // undecided: nothing to watch
+    REQUIRE(!router.LockedRoute().has_value());
     for (int i = 0; i < 2; ++i) {
       Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4);
       Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4);
     }
     REQUIRE(router.Choice() == qfn::TimedRoute::kDFlash);
+    REQUIRE(router.LockedRoute() == qfn::TimedRoute::kDFlash);
+    // First 12-cycle window is parity with MTP: no slip.
+    for (int i = 0; i < 12; ++i)
+      REQUIRE(!Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4).retrial_now);
+    // Second window slips and ends exactly at the 24-cycle cooldown.
     for (int i = 0; i < 11; ++i)
-      REQUIRE(!router.NeedsTrial(1000, 5));  // window incomplete
-    REQUIRE(!router.NeedsTrial(1000, 5));    // 12th: parity with MTP
+      REQUIRE(!Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4).retrial_now);
+    REQUIRE(Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4).retrial_now);
+  }
+
+  // The cooldown gates re-decisions: slip windows inside it are discarded.
+  {
+    qfn::TimedRouter router{
+        qfn::TimedRouter::Config{.trial_cycles = 2, .cooldown_cycles = 30}};
+    for (int i = 0; i < 2; ++i) {
+      Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4);
+      Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4);
+    }
+    REQUIRE(router.Choice() == qfn::TimedRoute::kDFlash);
+    // Windows end at cycles 12, 24 and 36; only the last is past cooldown.
+    for (int i = 0; i < 35; ++i)
+      REQUIRE(!Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4).retrial_now);
+    REQUIRE(Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4).retrial_now);
+  }
+
+  // Watch reads only valid cycles of the locked route; other routes and
+  // flagged cycles fill no window but still step the cooldown clock.
+  {
+    qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 2}};
+    for (int i = 0; i < 2; ++i) {
+      Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4);
+      Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4);
+    }
+    qfn::TimedSampleFlags copy = Greedy();
+    copy.copy = true;
+    for (int i = 0; i < 12; ++i)
+      REQUIRE(!Feed(router, qfn::TimedRoute::kMtp, 2000, 5, 4).retrial_now);
+    for (int i = 0; i < 12; ++i)
+      REQUIRE(!Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4, copy)
+                   .retrial_now);
+    // 24 post-decision steps have passed but no valid window has completed.
     for (int i = 0; i < 11; ++i)
-      REQUIRE(!router.NeedsTrial(2000, 5));
-    REQUIRE(router.NeedsTrial(2000, 5));  // slipped past MTP plus band
-    REQUIRE(!router.NeedsTrial(1, 0));    // zero rows are never watched
+      REQUIRE(!Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4).retrial_now);
+    REQUIRE(Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4).retrial_now);
+  }
+
+  // The watch is symmetric: an MTP lock re-measures when MTP later slips
+  // past DFlash's stored aggregate.
+  {
+    qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 2}};
+    for (int i = 0; i < 2; ++i) {
+      Feed(router, qfn::TimedRoute::kMtp, 500, 5, 4);
+      Feed(router, qfn::TimedRoute::kDFlash, 1000, 5, 4);
+    }
+    REQUIRE(router.Choice() == qfn::TimedRoute::kMtp);
+    REQUIRE(router.LockedRoute() == qfn::TimedRoute::kMtp);
+    for (int i = 0; i < 23; ++i)
+      REQUIRE(!Feed(router, qfn::TimedRoute::kMtp, 2000, 5, 4).retrial_now);
+    REQUIRE(Feed(router, qfn::TimedRoute::kMtp, 2000, 5, 4).retrial_now);
+  }
+
+  // The last lock persists across a new trial and an aborted re-trial.
+  {
+    qfn::TimedRouter router{qfn::TimedRouter::Config{.trial_cycles = 1}};
+    Feed(router, qfn::TimedRoute::kMtp, 1000, 5, 4);
+    Feed(router, qfn::TimedRoute::kDFlash, 2000, 5, 4);
+    REQUIRE(router.Choice() == qfn::TimedRoute::kMtp);
+    router.Reset();
+    REQUIRE(router.InTrial());
+    REQUIRE(!router.Choice().has_value());
+    REQUIRE(router.LockedRoute() == qfn::TimedRoute::kMtp);
+    REQUIRE(router.NextRoute() == qfn::TimedRoute::kMtp);
+    router.Abort("trial_exhausted");
+    REQUIRE(!router.Choice().has_value());
+    REQUIRE(router.LockedRoute() == qfn::TimedRoute::kMtp);
   }
 
   if (g_fail != 0) {

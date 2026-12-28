@@ -1755,7 +1755,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const bool timed = timed_router_.has_value() && !batch_drafts.has_value();
   TimedRoute route = D2Enabled() ? TimedRoute::kDFlash : TimedRoute::kMtp;
   if (timed) {
-    if (const auto next = timed_router_->NextRoute())
+    auto next = timed_router_->NextRoute();
+    if (!next)
+      next = timed_router_->LockedRoute();
+    if (next)
       route = *next;
     pending->timed_start = std::chrono::steady_clock::now();
   }
@@ -2343,7 +2346,6 @@ bool Session::FinishDecode(const DecodeRequest& request,
         pending.d2 ? TimedRoute::kDFlash : TimedRoute::kMtp;
     TimedSampleFlags flags;
     flags.speculative = pending.speculative;
-    flags.sampled = pending.sampled;
     flags.copy = pending.lookup != 0;
     flags.stopped = result->stop;
     flags.partial = keep >= request.max_tokens;
@@ -2351,16 +2353,16 @@ bool Session::FinishDecode(const DecodeRequest& request,
         timed_router_->Observe(route, elapsed_ns, keep, keep - 1, flags);
     if (obs.aborted_now) {
       server::Logger::Warn(
-          "draft",
-          "timed drafter routing gave up; keeping the configured drafter");
+          "draft", "timed drafter routing gave up; keeping the locked route");
     } else if (obs.decided_now) {
       server::Logger::Info("draft",
                            std::string("timed drafter routing decided: ") +
                                timed_router_->DecisionReason());
-    } else if (obs.counted && timed_router_->Decided() &&
-               route == TimedRoute::kDFlash &&
-               timed_router_->NeedsTrial(elapsed_ns, keep)) {
-      // DFlash lost its edge on this text; re-measure both sides.
+    } else if (obs.retrial_now) {
+      // The locked side slipped past the measured band after the cooldown;
+      // re-measure both sides (the lock persists if this trial aborts).
+      server::Logger::Info(
+          "draft", "timed drafter routing re-measuring: locked side slipped");
       timed_router_->Reset();
     }
   }
