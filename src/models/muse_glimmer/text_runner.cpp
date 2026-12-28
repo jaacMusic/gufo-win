@@ -98,6 +98,8 @@ public:
 
   void AddPosition(std::uint32_t tokens) noexcept { position_ += tokens; }
 
+  void set_position(std::uint32_t pos) noexcept { position_ = pos; }
+
   /// Logits() row that samples the next token (verify scores several rows).
   std::size_t logits_row_{0};
   bool chat_{false};
@@ -524,50 +526,28 @@ private:
     if (snap == nullptr || snap->owner != m_.get() || snap->tokens.empty())
       throw std::invalid_argument("snapshot does not belong to this model");
     auto& s = Require(state);
-    const bool rows_valid = s.tokens == snap->tokens;
     std::string error;
-    if (rows_valid) {
-      // The pooled state still holds exactly the snapshot's prefix: write the
-      // captured rows back instead of replaying the trunk.
-      if (!m_->runtime->LoadState(
-              snap->state, static_cast<std::uint32_t>(snap->tokens.size()),
-              &error)) {
-        s.Invalidate();
-        throw std::runtime_error("Muse-Glimmer snapshot restore: " + error);
-      }
-      if (m_->dflash != nullptr) {
-        if (!snap->drafter.empty() &&
-            !m_->dflash->LoadRing(snap->drafter, &error)) {
-          s.Invalidate();
-          throw std::runtime_error("Muse-Glimmer snapshot ring: " + error);
-        }
-        m_->dflash->injected = snap->injected;
-      }
-      m_->runtime->RestoreLogits(snap->logits_row, snap->logits);
-      s.logits_row_ = snap->logits_row;
-      s.chat_ = snap->chat;
-      s.channel_ = snap->channel;
-      s.header_ = snap->header;
-      return;
+    // Unconditional: LoadState rebuilds the KV valid region from the position
+    // argument alone, fully replacing a state a prior turn left advanced. The
+    // old diverged-state replay re-prefilled the whole snapshot on every hit.
+    if (!m_->runtime->LoadState(
+            snap->state, static_cast<std::uint32_t>(snap->tokens.size()),
+            &error)) {
+      s.Invalidate();
+      throw std::runtime_error("Muse-Glimmer snapshot restore: " + error);
     }
-    // The state diverged: replay the snapshot's tokens through the trunk.
-    // Forward is deterministic, so KV, taps and the draft ring come back
-    // exact and the final chunk leaves the frontier logits in the mirror.
-    s.Invalidate();
-    for (std::size_t off = 0; off < snap->tokens.size(); off += kPrefillChunk) {
-      const std::size_t n =
-          std::min<std::size_t>(kPrefillChunk, snap->tokens.size() - off);
-      if (!m_->runtime->Forward(snap->tokens.data() + off, n, s.position(),
-                                &error)) {
+    if (m_->dflash != nullptr) {
+      if (!snap->drafter.empty() &&
+          !m_->dflash->LoadRing(snap->drafter, &error)) {
         s.Invalidate();
-        throw std::runtime_error("Muse-Glimmer snapshot replay: " + error);
+        throw std::runtime_error("Muse-Glimmer snapshot ring: " + error);
       }
-      s.AddPosition(static_cast<std::uint32_t>(n));
-      s.tokens.insert(s.tokens.end(), snap->tokens.begin() + off,
-                      snap->tokens.begin() + off + n);
-      Inject(s, n);
+      m_->dflash->injected = snap->injected;
     }
-    s.logits_row_ = 0;
+    m_->runtime->RestoreLogits(snap->logits_row, snap->logits);
+    s.tokens = snap->tokens;
+    s.set_position(static_cast<std::uint32_t>(snap->tokens.size()));
+    s.logits_row_ = snap->logits_row;
     s.chat_ = snap->chat;
     s.channel_ = snap->channel;
     s.header_ = snap->header;

@@ -66,6 +66,40 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
 - Prefill: chunk 1024 + WMMA attention to n≥2 + tail routing captured most of
   the easy win; chunk 2048 blocked by per-session state admission budget.
 
+- **Dispatch map (verified from source 2026-12-28 — closes the "unadopted small-batch
+  tile" question):** `hip::LaunchBatchedQuantGEMMPreQuantized`
+  (src/models/qwen/hip/kernels/prefill_quant_gemm.hip:1532) → for Q4_K →
+  `LaunchKQuantWmmaGEMMTyped` (:1440). batch≤8: BN=32 `<128,32,4,8,1>` (BN=16
+  `<128,16,4,8,1>` if m<3k). 9≤batch≤32 && m≥1024: BN=32 `<128,32,4,8,1>` = SMALL_8x1
+  ← the verify path (opt-e6 `e78ef6c61` +19-28% decode; warp layout 4x2→8x1 via E9
+  `e9da6a763` +4%). batch≥96 && (≤128 || >192): 128×128 `<128,128,2,4,2>` (E10
+  `37a90bc47`, the 129–192 prompt tails). else: mid 128×64 `<128,64,4,8,1>`.
+  `TryLaunchQuantPrefillWave64` (prefill_quant_wave64.hip:6) needs batch≥96 → does NOT
+  intercept small batches. **Verify batches (5–17) ALREADY run SMALL_8x1; the small-batch
+  tile lever is exhausted.** The 12-21 `results_b17.txt` "SMALL_4x2 −34% vs PROD"
+  compared against a pre-opt-e6 PROD; the current verify-GEMM floor ≈115–120 ms is
+  consistent with the documented 115 ms figure.
+
+### Continuation-cache restore REPLAYS instead of LoadState (discovered 2026-12-28)
+
+- The snapshot-restore path takes the SLOW `RestoreOrFork` branch (text_runner.cpp ~:553,
+  "state diverged") on every repeated prompt: replays ALL snapshot tokens through
+  `Runtime::Forward` = full prefill recompute. The FAST branch (~:529; bulk `LoadState` +
+  `LoadRing` + `RestoreLogits`, <1 s for ~344 MB KV) requires `rows_valid = (s.tokens ==
+  snap->tokens)`, but the pooled state's token history has advanced past the prefill-
+  checkpoint snapshot, so it is never true. `SaveState`/`LoadState` (runtime.cpp ~:778/~:826)
+  are plain bulk `hipMemcpyAsync` over the KV valid region (SWA ring-wrap split ≤2 blocks).
+- Evidence: `cache_restore_ms` ≈ full prefill for repeated prompts (3232-tok: hit-restore
+  8130–8180 ms ≈ miss 7729–8194 ms; 201-tok chat: hit 650 ms ≈ miss 642 ms; slope ~2.47
+  ms/token = prefill rate both). Server reports `cache=memory`/`cached_tokens=N` while
+  recomputing. E5 verified only live-hit multi-turn reuse (turn-2 prefills 26/249) and never
+  measured this path, so the replay cost went unseen since 12-21.
+- Impact: ~10–100× TTFT overhead on repeated/conversational prompts; NO effect on decode
+  tok/s or cold prefill. muse_ab tps excludes TTFT, so headline metrics are unaffected.
+- Durable lesson: a cache that reports a hit while recomputing is worse than no cache —
+  verify restore ACTUALLY restores (measure `cache_restore_ms` vs a bulk-copy floor), not
+  just output identity. Fix + validation plan: NEXT_RUN_BACKLOG **T0** (execution-ready).
+
 ## AMD runtime notes
 
 - TheRock clang++ HIP at C:\TheRock\build; DLL roots C:\TheRock\build\bin and

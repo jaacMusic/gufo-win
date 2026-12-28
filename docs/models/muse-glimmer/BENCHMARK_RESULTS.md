@@ -17,6 +17,26 @@ conditions. Logs and raw JSON stay in `%TEMP%\opencode\` (muse_* files).
 - Rig: `%TEMP%\opencode\muse_ab.py` (3-round A/B), `muse_depth.py`, `muse_greedy_fix.py`
   (4-probe greedy SHA gate). One engine at a time; nothing else on the GPU.
 
+## Session 2026-12-28 baseline re-validation (tag s1base, dirty-tree binary)
+
+Conditions: `build/release/gufo.exe` built 2026-12-28 00:56 from HEAD `d1a5377f9` + user
+uncommitted qwen4/qwen38 WIP (Muse engine code identical to `37a90bc47`). Server tag s1base,
+port 8901, same model/drafter/flags as above. Greedy SHA gate `muse_greedy_fix.py s1gate 128`
+= 4/4 match vs muse_greedy_final.json (correctness preserved). `muse_ab.py 3 s1base`
+(3 rounds, log `muse_ab_s1base.log`, JSON `muse_ab_s1base.json`):
+
+| cell | 37a90bc47 record | 12-21 s0base | **12-28 s1base (median / best)** |
+|---|---|---|---|
+| prefill 3.2K (pp tok/s) | 396.0 | 390.7 / 409.1 | **389.7 / 409.6** |
+| decode-greedy 256 (tg) | 20.9 | 20.4 / 22.9 | **20.3 / 22.8** |
+| effort-low 512 | 36.5 | 36.1 | **37.4** |
+| effort-xhigh 512 | 32.0 | 31.7 | **31.4** |
+| prod-sampling 256 | 33.4 | 34.2 | **34.5** |
+
+Baseline is sound and reproducible across sessions/builds (within noise). Server-log draft
+acceptance: greedy-4k 20.9%, effort-low 40.9%, effort-xhigh 32.2%, prod-sampling 33.1%.
+No experiments run this session (investigation only) — see CURRENT_STATE.md / NEXT_RUN_BACKLOG T0.
+
 ## Session baseline (2026-12-21, build HEAD 53d491a76, Muse code == 37a90bc47)
 
 `muse_ab.py 3 s0base` (3 rounds, log `muse_ab_s0base.log`). Greedy SHA gate

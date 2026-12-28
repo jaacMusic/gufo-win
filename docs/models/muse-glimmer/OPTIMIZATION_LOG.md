@@ -12,6 +12,35 @@ One section per completed experiment, newest first. Template:
 - Decision: SUCCESS (kept, new baseline) / FAILURE (reverted) / NO MEANINGFUL
   IMPROVEMENT (reverted).
 
+## Session 2026-12-28 — investigation only (no code changes)
+
+- **Baseline re-validated (tag s1base):** current dirty-tree binary (built 12-28 00:56,
+  HEAD `d1a5377f9` + user qwen4/qwen38 WIP; Muse code == `37a90bc47`). Greedy SHA gate
+  `muse_greedy_fix.py s1gate 128` = 4/4 match vs muse_greedy_final.json → behaviorally
+  identical to known-good. `muse_ab.py 3 s1base` medians: prefill 389.7, decode-greedy 20.3,
+  effort-low 37.4, effort-xhigh 31.4, prod-sampling 34.5 — reproduces the documented baseline
+  (decode ~20.9, prefill ~390). See BENCHMARK_RESULTS.md.
+- **Dispatch map confirmed (no lever):** read `LaunchBatchedQuantGEMMPreQuantized` source →
+  verify batches (5–17) ALREADY dispatch SMALL_8x1 `<128,32,4,8,1>` (opt-e6 `e78ef6c61` /
+  E9 `e9da6a763`). The 12-21 "SMALL tile −34%" sweep compared against a pre-opt-e6 PROD.
+  Small-batch tile geometry is exhausted; current verify-GEMM floor ≈115–120 ms matches the
+  documented 115 ms. No contained (<2 h) decode lever exists; T2/T3 kernel surgery (8–15 h)
+  remains the only identified path.
+- **DISCOVERY — continuation cache REPLAYS instead of restoring:** every repeated/conversational
+  prompt pays full prefill cost because `RestoreOrFork`'s fast path (bulk `LoadState`+`LoadRing`
+  +`RestoreLogits`, <1 s for ~344 MB) is gated behind `rows_valid = (s.tokens == snap->tokens)`,
+  which is never true (the pooled state's token history advanced past the prefill-checkpoint
+  snapshot), so the slow replay-always path runs. Evidence: `cache_restore_ms` ≈ prefill (3232-tok:
+  hit-restore 8130 ms ≈ miss 8194 ms; 201-tok chat: hit 650 ms ≈ miss 642 ms; slope ~2.47 ms/tok
+  = prefill rate). ~10–100× TTFT overhead; NO tok/s effect. Present since E5 but unmeasured (E5
+  only validated live-hit multi-turn reuse). NOT fixed this session — correctness-critical serving
+  change with taps/drafter/scheduler subtleties + tight context budget; queued as NEXT_RUN_BACKLOG
+  **T0**, execution-ready (fix options A/B/C + 3-gate validation plan). Full diagnosis:
+  OPTIMIZATION_KNOWLEDGE "Continuation-cache restore REPLAYS" + CURRENT_STATE.
+- Decision: no code change → nothing to keep/revert. Machine left at known-good dirty-tree HEAD.
+  Durable lesson: a cache hit must be validated by measuring restore latency vs a bulk-copy floor,
+  not just output identity (E5 checked only live-hit reuse, so the replay cost stayed hidden).
+
 ## Prior mission (E1–E10, commit 37a90bc47)
 
 Full record in EXPERIMENTS.md. Kept: E2 WMMA GQA-16 prefill attention, E3 chunk
