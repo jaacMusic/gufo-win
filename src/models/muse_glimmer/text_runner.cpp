@@ -530,9 +530,9 @@ private:
     // Unconditional: LoadState rebuilds the KV valid region from the position
     // argument alone, fully replacing a state a prior turn left advanced. The
     // old diverged-state replay re-prefilled the whole snapshot on every hit.
-    if (!m_->runtime->LoadState(
-            snap->state, static_cast<std::uint32_t>(snap->tokens.size()),
-            &error)) {
+    if (!m_->runtime->LoadState(snap->state,
+                                static_cast<std::uint32_t>(snap->tokens.size()),
+                                &error)) {
       s.Invalidate();
       throw std::runtime_error("Muse-Glimmer snapshot restore: " + error);
     }
