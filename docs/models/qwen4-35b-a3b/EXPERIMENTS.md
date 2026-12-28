@@ -2,6 +2,28 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## 2026-12-27 session: verify-cost model re-fit (NeuralSplice item 2)
+
+NeuralSplice review item 2 — "the cheapest high-value item" — closed. The
+probe sweeps AR and MTP at K∈{1,2,4,7} under the survival policy and reads
+the server usage counters (C/D/A) per cell; the fit is least squares of
+per-arm mean step ratio against measured rows. Result: **0.880 + 0.215 ×
+rows** (max residual 0.073) vs NeuralSplice's consumer-card 0.54 + 0.46 ×
+rows — rows are ~2.1× cheaper here (unified memory amortizes the verify
+pass), fixed overhead higher. Survival width saturates near 1.7 measured
+and emitted near 2.0 tokens/step, so prose speedup is acceptance-bound near
+1.42×: row cost is not the constraint, drafter acceptance is. Review verdict
+band 0.2≤b<0.4 → judge each draft item against its measured acceptance;
+items 1/3/4 have more headroom here than on their hardware, but the MTP
+head's acceptance caps the ceiling. AR baseline intact (63.2/62.1/61.4 vs
+recorded 63.1±0.3). No engine code changed — the increment cannot regress
+serving.
+
+**Verdict: ACCEPTED** — item 2 closed; next per the review order is the
+item-3 delta (arbitration cooldown/persistence over TimedRouter), which this
+fit frames: cheap rows make per-round policy wins cheaper to buy. Numbers in
+[BENCHMARKS](BENCHMARKS.md).
+
 ## 2026-12-27 session: depth-adaptive drafter selection landed (bench timed arm)
 
 The top backlog item from the baseline-reconfirmation session (depth-adaptive

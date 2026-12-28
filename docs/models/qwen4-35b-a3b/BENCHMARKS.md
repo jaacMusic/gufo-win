@@ -201,6 +201,43 @@ observations; it aborts (`trial_exhausted`) and keeps the configured DFlash2 —
 the documented fail-safe, optimal at depth. A live server on natural text
 completes the trial and decides. See [experiments](EXPERIMENTS.md).
 
+## Verify-cost curve re-fit (2026-12-27)
+
+NeuralSplice review item 2
+([NEURALSPLICE-REVIEW.md](../../NEURALSPLICE-REVIEW.md)): re-fit the
+round-cost curve from our own gfx1151 receipts.
+`tools/models/qwen4_35b_a3b/verify_cost_probe.py` sweeps AR and MTP at
+K∈{1,2,4,7} under the survival policy (3 prompts × {TTFT, 512 tokens} per
+arm, reading the server usage counters C/D/A); `verify_cost_fit.py` fits
+least squares of per-arm mean step ratio against measured rows
+(`--self-test` recovers a synthetic 0.5 + 0.3×rows fit). Receipts:
+`%TEMP%\opencode\verify-cost-20261227-222350\` (receipts.json + server
+logs).
+
+| Arm | Rows | Ratio | Pred | Emit/step | Acc % | Speedup |
+| --- | --- | --- | --- | --- | --- | --- |
+| AR | — | 1.000 | — | 1.000 | — | 1.000 |
+| mtp-k1 | 2.00 | 1.284 | 1.309 | 1.707 | 70.9 | 1.330 |
+| mtp-k2 | 2.45 | 1.479 | 1.406 | 1.930 | 64.1 | 1.305 |
+| mtp-k4 | 2.67 | 1.441 | 1.454 | 2.017 | 60.6 | 1.399 |
+| mtp-k7 | 2.70 | 1.424 | 1.459 | 2.019 | 60.0 | 1.418 |
+
+Fit: **ratio = 0.880 + 0.215 × rows**, max residual 0.073 (the k2 arm is
+the noisiest; its 1.305 speedup below k1's 1.330 is within that residual);
+plain step 15.65 ms. The AR baseline is intact (63.2/62.1/61.4 tok/s vs
+recorded 63.1±0.3).
+
+Versus NeuralSplice's consumer-card fit (0.54 + 0.46 × rows): our rows are
+~2.1× cheaper — unified memory amortizes the verify pass as the review
+predicted — while our fixed overhead is higher (0.88 vs 0.54). The
+practical ceiling on natural prose is acceptance-bound, not row-cost-bound:
+survival width saturates near 1.7 measured (k4 ≈ k7) and emitted near 2.02
+tokens/step, acceptance decaying 70.9%→60.0% with width, which caps the
+speedup near 1.42×. Items 1/3/4 (cost-aware depth, arbitration, draft
+budget) have more headroom on this machine than on theirs, but no draft
+policy lifts prose serving past the MTP head's acceptance. See
+[experiments](EXPERIMENTS.md).
+
 ## Smoke run
 
 | Path | Metric | Value |
