@@ -78,7 +78,8 @@ function Stop-ProcessTree($p) {
 }
 
 function Bar($done, $total) {
-  $n = [int](30 * [math]::Min($done, $total) / $total)
+  # Both as double: an Int32 progress value beside an Int64 size makes Min pick its Int32 overload.
+  $n = [int](30 * [math]::Min([double]$done, [double]$total) / $total)
   Write-Host ('#' * $n) -ForegroundColor Green -NoNewline
   Write-Host ((('-' * (30 - $n)) + ' ')) -ForegroundColor DarkGray -NoNewline
 }
