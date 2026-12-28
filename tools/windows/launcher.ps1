@@ -43,8 +43,10 @@ param(
   [switch]$MtpInModel,
   # Draft scheme for this launch: "" = the launcher's own choice (MTP for
   # Qwen4, DFlash2 where the family has one); "dflash" = the model's DFlash2
-  # drafter sidecar (Qwen4-35B-A3B). Console-settable via its Draft field.
-  [ValidateSet("", "mtp", "dflash")]
+  # drafter sidecar (Qwen4-35B-A3B); "timed" = route solo greedy cycles between
+  # both resident drafters (serve --speculative timed). Console-settable via
+  # its Draft field.
+  [ValidateSet("", "mtp", "dflash", "timed")]
   [string]$DraftSel = "",
   # Looped recurrent-depth adapter (gufo --loop-adapter): ckpt_final.safetensors
   # with its JSON sidecar beside it. 0 passes = the checkpoint's num_passes.
@@ -182,14 +184,24 @@ if ($Model) {
 function Get-Option($Target) {
   $info = Get-GufoFamilyInfo $Target.Family
   $info.ServedName = Get-GufoServedName $Target
-  $draft = $null; $draftKind = ""
+  $draft = $null; $draftKind = ""; $timedDflash = $null
   switch ($Target.Family) {
     "fn" { $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "MTP" } }
     "27b" { $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "DFlash2" } }
     "muse" { $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1; if ($draft) { $draftKind = "DFlash2" } }
     "a3b" {
       if ($Target.Arch -eq "qwen4exp") {
-        if ($DraftSel -eq "dflash") {
+        if ($DraftSel -eq "timed") {
+          # Timed drafter routing keeps both drafters resident (--speculative
+          # timed): the MTP sidecar plus the DFlash2 companion.
+          $draft = @(Get-GufoCompanions $Target $all "mtp" | ForEach-Object { $_.Record }) | Select-Object -First 1
+          $timedDflash = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1
+          if (-not $draft -or -not $timedDflash) {
+            Write-Host "timed routing needs both drafters for $($Target.Name): an MTP\ sidecar and a DFLASH\ DFlash2 GGUF" -ForegroundColor Red
+            exit 1
+          }
+          $draftKind = "timed"
+        } elseif ($DraftSel -eq "dflash") {
           # Qwen4-35B-A3B also runs DFlash2 drafters (the console's Draft
           # field); the drafter is a companion GGUF like Muse's.
           $draft = @(Get-GufoCompanions $Target $all "dflash" | ForEach-Object { $_.Record }) | Select-Object -First 1
@@ -224,7 +236,7 @@ function Get-Option($Target) {
     if ((Get-GufoFit (Get-GufoMemoryEstimate $Target $candidate 1 $draft) $memory) -ne "fits" -and $candidate -ne $contexts[0]) { break }
     $context = $candidate
   }
-  [pscustomobject]@{ Target = $Target; Info = $info; Draft = $draft; DraftKind = $draftKind; DraftSelf = $false; Vision = $vision
+  [pscustomobject]@{ Target = $Target; Info = $info; Draft = $draft; DraftKind = $draftKind; TimedDflash = $timedDflash; DraftSelf = $false; Vision = $vision
     Contexts = $contexts; Context = $context; Key = "$($Target.Family)|$($Target.FileName)" }
 }
 
@@ -233,6 +245,7 @@ $options = @($targets | ForEach-Object { Get-Option $_ })
 # The console pins the draft head: the model's own MTP\ sidecar, or a file the
 # user browsed when that folder is empty. Override discovery for this launch.
 if ($MtpModel) {
+  if ($DraftSel -eq "timed") { Write-Host "-MtpModel and -DraftSel timed are mutually exclusive" -ForegroundColor Red; exit 1 }
   if (-not (Test-Path -LiteralPath $MtpModel -PathType Leaf)) {
     Write-Host "draft head not found: $MtpModel" -ForegroundColor Red; exit 1
   }
@@ -251,7 +264,7 @@ if ($MtpModel) {
 # trunk file itself (a3b/qwen4exp), so name the trunk as the head. fn has none.
 if ($MtpInModel) {
   if ($MtpModel) { Write-Host "-MtpInModel and -MtpModel are mutually exclusive" -ForegroundColor Red; exit 1 }
-  if ($DraftSel -eq "dflash") { Write-Host "-MtpInModel and -DraftSel dflash are mutually exclusive" -ForegroundColor Red; exit 1 }
+  if ($DraftSel -in @("dflash", "timed")) { Write-Host "-MtpInModel and -DraftSel $DraftSel are mutually exclusive" -ForegroundColor Red; exit 1 }
   foreach ($o in $options) {
     if ($o.Target.Family -ne "a3b" -or -not $o.Target.HasMtp) {
       Write-Host "no in-model MTP layers: $($o.Target.Name) needs an MTP sidecar" -ForegroundColor Red; exit 1
@@ -273,7 +286,8 @@ function Show-Models {
     $tags = @()
     if ($o.DraftKind) { $tags += $o.DraftKind }
     if ($o.Vision) { $tags += "vision" }
-    $need = Get-GufoMemoryEstimate $o.Target $o.Context 1 $o.Draft
+    $draftEst = if ($o.TimedDflash) { [pscustomobject]@{ Bytes = [int64]$o.Draft.Bytes + [int64]$o.TimedDflash.Bytes } } else { $o.Draft }
+    $need = Get-GufoMemoryEstimate $o.Target $o.Context 1 $draftEst
     $fit = Get-GufoFit $need $memory
     $color = if ($fit -eq "fits") { "White" } else { "Yellow" }
     Write-Host ("  {0}  {1,-26} {2,-12} {3,9}  {4,-14} {5}" -f ($i + 1), $o.Target.Name, $o.Target.Quant,
@@ -315,8 +329,11 @@ function Show-Features($o, $f) {
   Write-Host ""
   $box = { param($on, $available) if (-not $available) { "[-]" } elseif ($on) { "[x]" } else { "[ ]" } }
   $spec = [bool]$o.DraftKind; $rides = $spec -and $f.Spec; $family = $o.Target.Family
+  $draftLabel = if ($o.DraftKind -eq "timed") { "timed: $($o.Draft.FileName) + $($o.TimedDflash.FileName)" }
+    elseif ($spec) { "$($o.DraftKind)$(if ($o.Draft) { ': ' + $o.Draft.FileName })" }
+    else { "no draft found: $($o.Info.DraftDownload)" }
   $rows = @(
-    @("1", (& $box $f.Spec $spec), "Speculative decoding", $(if ($spec) { "$($o.DraftKind)$(if ($o.Draft) { ': ' + $o.Draft.FileName })" } else { "no draft found: $($o.Info.DraftDownload)" }), $spec),
+    @("1", (& $box $f.Spec $spec), "Speculative decoding", $draftLabel, $spec),
     @("2", (& $box $f.Lookup ($rides -and $family -ne "muse")), "Prompt lookup", "drafts copied from the context; big win on code edits", ($rides -and $family -ne "muse")),
     @("3", (& $box $f.Survival ($rides -and $family -notin @("27b", "muse"))), "Survival stopping", "stop a draft chain once it is unlikely to be accepted", ($rides -and $family -notin @("27b", "muse"))),
     @("4", (& $box $f.Vocab ($rides -and $family -notin @("27b", "muse"))), "Latin draft vocabulary", "RECOMMENDED for English: ~5% faster, output identical", ($rides -and $family -notin @("27b", "muse"))),
@@ -328,7 +345,8 @@ function Show-Features($o, $f) {
     $color = if (-not $r[4]) { "DarkGray" } elseif ($r[0] -eq "4" -and -not $f.Vocab) { "Yellow" } else { "White" }
     Write-Host ("  {0} {1} {2,-24} {3}" -f $r[0], $r[1], $r[2], $r[3]) -ForegroundColor $color
   }
-  $need = Get-GufoMemoryEstimate $o.Target ([int]$f.Context) 1 $(if ($f.Spec) { $o.Draft } else { $null })
+  $draftEst = if ($f.Spec) { if ($o.TimedDflash) { [pscustomobject]@{ Bytes = [int64]$o.Draft.Bytes + [int64]$o.TimedDflash.Bytes } } else { $o.Draft } } else { $null }
+  $need = Get-GufoMemoryEstimate $o.Target ([int]$f.Context) 1 $draftEst
   Write-Host ""
   Write-Host ("  ~{0} of GPU memory: {1}" -f (Format-GufoGiB $need), (Get-GufoFit $need $memory)) -ForegroundColor DarkGray
   Write-Host "  Enter = start   B = back   D = show the command   Q = quit" -ForegroundColor DarkGray
@@ -373,7 +391,11 @@ function New-Plan($o, $f) {
         $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path, "--draft-tokens", $(if ($dt) { $dt } else { "15" }))
       }
       "a3b" {
-        if ($o.DraftKind -eq "MTP") {
+        if ($o.DraftKind -eq "timed") {
+          $llm += @("--speculative", "timed", "--mtp-model", $o.Draft.Path, "--dflash-model", $o.TimedDflash.Path, "--min-draft-tokens", "1")
+          if ($dt -and $exeHelp -match '--draft-tokens') { $llm += @("--draft-tokens", $dt) }
+        }
+        elseif ($o.DraftKind -eq "MTP") {
           $llm += @("--speculative", "mtp", "--draft-tokens", $(if ($dt) { $dt } else { "6" }))
           if ($o.DraftSelf) { $llm += @("--mtp-model", $o.Target.Path) }
           elseif ($o.Draft) { $llm += @("--mtp-model", $o.Draft.Path) }
