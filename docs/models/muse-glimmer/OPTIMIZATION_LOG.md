@@ -12,6 +12,94 @@ One section per completed experiment, newest first. Template:
 - Decision: SUCCESS (kept, new baseline) / FAILURE (reverted) / NO MEANINGFUL
   IMPROVEMENT (reverted).
 
+## Session 2026-12-28 (later still) — EXP-3 decode-GEMM re-profile + batch 9–16 tile fix — SUCCESS (kept)
+
+- Date: 2026-12-28 ~14:30. Targeted bottleneck: the documented "134 GB/s effective
+  verify GEMM (15.4 GB / 115–120 ms)" gap, which was an ESTIMATE, never measured;
+  re-profile before committing to the 8–15 h T2/T3 kernel surgery.
+- Method (measurement only, reverted): temporary `hipEventRecord` instrumentation in
+  `Runtime::Forward` (2+52×12+5 = 631 events; `GUFO_PROF=1` env-gated, prints one
+  window-total line per verify Forward) and in `DecodeStep` (`GUFO_ROUND`: draft /
+  verify / accept wall times). Built into `build/release/gufo.exe`, ran
+  `muse_ab.py 2 rprof2` against it (733 verify rounds logged; greedy SHA gate
+  4/4 vs `muse_greedy_final.json` → instrumented binary behavior-identical).
+  Log: `%TEMP%\opencode\muse_serve_rprof2.err.log`. Instrumentation reverted before
+  the shipped change. The report loop's own `hipEventElapsedTime` queries + log
+  writes add ~40 ms/round HOST time (profiled `muse_ab` tok/s deflated 18–22% vs
+  baseline); GPU window times are unaffected.
+- Head-attribution quirk (documented so nobody misreads it): the event recorded
+  right after the head `KRmsNorm32` is timestamped after the head GEMM, so the
+  `head` window reads ~0.06 ms while the head GEMM's ~5.5 ms lands in the `hnorm`
+  window (`hpre→h0`). Verified by adding a probe mark before the norm (`hgap` 0.02
+  ms, i.e. the pre-mark is right at layer 52's end). Report `head` = `hnorm+head`
+  (= hpre→h1: norm+quant+head GEMM); all 624 layer windows look sane and sum
+  exactly with `gpu_ms`.
+- Medians by verify row count (sum of per-window medians; bucket GB = Q4_K
+  weights read: proj 1.695 (q,k,v,gate), aout 0.797, ffn_gu 7.775, ffn_down 3.888,
+  head 0.756; total 14.911 GB):
+
+  | rows (rounds) | GEMM ms | GB/s | proj | aout | ffn_gu | ffn_down | head | non-GEMM | verify GPU |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 16 (544, full width) | 143.0 | **104.3** | 38.25 (44.3) | 7.62 (104.6) | 57.76 (134.6) | 33.85 (114.9) | 5.54 (136.5) | 9.4 | 152.4 |
+  | 5 (144, prose shrunk) | 118.9 | **125.4** | 25.31 (66.9) | 5.58 (142.8) | 56.22 (138.3) | 26.45 (147.0) | 5.36 (141.2) | 8.8 | 127.7 |
+  | 1 (11, plain GEMV) | 79.8 | **186.8** | 10.95 (154.8) | 5.81 (137.4) | 38.68 (201.0) | 20.82 (186.7) | 3.55 (213.2) | 9.3 | 89.1 |
+
+  (rows 8: 118.2 ms / 126 GB/s; rows 9: 133.5 ms / 112 GB/s; rows 10–15 ≈ rows 16.)
+  Round anatomy (medians): rows 16 = draft 21.4 + verify GPU 152.4 + accept 0.5
+  ≈ 175 ms; rows 5 = draft 18.3 + verify 127.7 + accept 0.3 ≈ 147 ms; rows 1 =
+  verify 89.1. Launch gap host−GPU ≈ 0.3 ms (not the problem); non-GEMM GPU 9.4 ms
+  total (6%: softcap 1.22, attn 1.19, kv 1.95, addn 2.49, norm+quant 0.62, swiglu
+  0.70, rope 0.33, embed+d2h 0.34). **GEMM is 94% of verify; draft is ~12% of the
+  round.**
+- Findings:
+  1. Real full-width verify GEMM is WORSE than the estimate: 143 ms / 104 GB/s
+     (not 115–120 ms / 134 GB/s). The 134 figure coincidentally matched the
+     row-5 shrunk path (125 GB/s) and the ffn_gu/head buckets (135–137).
+  2. Same matrices through the rows=1 GEMV kernel stream at 187–213 GB/s
+     (`Q8KBlockGEMVKernel_2Rows`, 128 threads, launch_bounds(…,4), no smem) vs
+     ≤141 GB/s through the batched Q4_K WMMA kernel (`<128,…>` 256 threads,
+     launch_bounds(…,1), ~40 KB smem staging, Q4_K dequant + int8 WMMA) — the
+     kernel path itself leaves ~1.4–1.5× vs the ~240 GB/s hw ceiling.
+  3. **Dispatch bug found (fixable in one line):** `LaunchKQuantWmmaGEMMTyped`
+     used the 16-token tile (BN=16) only for `batch<=8` at `m<3k`; batches 9–16
+     fell into the `9≤batch≤32` branch and ran BN=32 with its second 16-token
+     half EMPTY. Natural experiment rows 5 vs 16: proj 66.9→44.3 GB/s, aout
+     142.8→104.6, ffn_down 147.0→114.9 while ffn_gu (BN=32 in both, m=19968≥3k)
+     stays 138→135.
+- Fix (kept): `if (batch <= 8)` → `if (batch <= 16)` in the first branch of
+  `LaunchKQuantWmmaGEMMTyped` (`src/models/qwen/hip/kernels/prefill_quant_gemm.hip`)
+  + comment. Batches 9–16 with m<3k now take the same 16-token tile as batch≤8
+  (m≥3k stays BN=32; `TryLaunchQuantPrefillWave64` untouched). Shared dispatcher:
+  also applies to qwen4-35b-a3b verify; tile choice is numerically neutral.
+- Gates: greedy SHA `muse_greedy_fix.py dfix1 128` = **4/4 match** vs
+  `muse_greedy_final.json` (bit-identical). `muse_ab.py 3 dfix1` (clean build,
+  same server flags) vs `s1base` baseline:
+
+  | cell | s1base med | dfix1 med | Δ |
+  |---|---|---|---|
+  | decode-greedy 256 | 20.3 | **22.2** | +9.4% |
+  | effort-low 512 | 37.4 | **41.8** | +11.8% |
+  | effort-xhigh 512 | 31.4 | **35.3** | +12.4% |
+  | prod-sampling 256 | 34.5 | **46.9** | +36% (acceptance-confounded) |
+  | prefill 3.2K (cold, log) | 389.7 | 399–412 (3 cold prefills in log) | unchanged |
+
+  decode-greedy gains at the margin because its acceptance (21.3%) pushes the
+  adaptive EMA over 0.20 so it switches to full width for part of the 256 tokens.
+  prod-sampling varies with sampling acceptance (33.1% → 39.3–47.3%) — discount it.
+  The `muse_ab.py` prefill cell now reads ~17k tok/s: since the T0 fix, a prompt
+  already in the session cache restores in ~30 ms (`prefill_tokens=0`), and the
+  greedy gate primed the same prompts; use the cold prefills from the same log.
+- Remaining headroom after the fix: rows-16 GEMM ≈ 121 ms (143.0 − 22.1 saved on
+  proj/aout/ffn_down) → ~124 GB/s effective; ffn_gu (57.8 ms @ 135 GB/s) and head
+  (5.5 @ 137) still run the BN=32 tile, and ALL buckets still stream at 135–147
+  GB/s vs GEMV's 187–213 and hw ~240. That structural kernel gap is the T4
+  `w4a8_blocked` port (or an equivalent low-occupancy-cost Q4_K kernel); T3
+  pre-dequant would raise bytes too. T2 tree-verify premise is unchanged: verify
+  is weight-stream-bound and row count is nearly free above the shrunk width
+  (rows 9–16 now cheaper still).
+- Decision: **SUCCESS — KEPT** (dispatch fix + this record). Details in
+  BENCHMARK_RESULTS.md EXP-3 and OPTIMIZATION_KNOWLEDGE.
+
 ## Session 2026-12-28 (later) — T0 continuation-cache LoadState restore — SUCCESS (kept)
 
 - Date: 2026-12-28. Targeted bottleneck: TTFT on repeated/conversational prompts

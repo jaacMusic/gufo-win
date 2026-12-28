@@ -11,8 +11,12 @@ cold 397 ms ≈ 14× on repeated/conversational prompts; `cache_restore_ms` 18.7
 pure `LoadState` bulk copy (~0.11–0.15 ms/token vs the old ~2.47 ms/token full-prefill
 replay); `prefill_tokens=0`; cold greedy SHA 4/4; restored output byte-identical; draft
 acceptance preserved. Does NOT change decode tok/s or cold-prefill tok/s** — a TTFT/UX
-win, not a headline tok/s lever. **No longer a backlog item.** Next priorities: decode-GEMM
-re-profile (134 → ~200 GB/s), then T2 tree-verify / T3 W4A8.
+win, not a headline tok/s lever. **No longer a backlog item.** (Side effect: cached
+prompts now make the `muse_ab.py` prefill cell a ~30 ms cache hit — see EXP-3.)
+Decode-GEMM re-profile is DONE (EXP-3 below, batch 9–16 dispatch fix kept).
+Next priorities: **T4 blocked-W4A8 kernel port** (the remaining verified gap:
+104–147 GB/s GEMM vs 187–213 GEMV vs ~240 hw) or **T2 tree-verify** (highest
+accepted-tokens lever; 8–15 h kernel surgery); T3 re-evaluate first.
 
 **Fix shipped:** `RestoreOrFork` (text_runner.cpp) now restores UNCONDITIONALLY —
 `LoadState(snap->state, snap->tokens.size())` + `LoadRing` + `RestoreLogits`, then
@@ -110,6 +114,24 @@ which is exactly why `rows_valid` never fired — so option (i) shipped: the new
 `State::set_position` setter. `Invalidate()`/`runtime->Reset()` stay off the restore path;
 `LoadState` still writes into live KV buffers.
 
+## T0.5 / EXP-3 — Decode-GEMM re-profile + batch 9–16 tile fix — DONE (2026-12-28, kept)
+
+**Direct profile (temporary hipEvent instrumentation, reverted) replaced the old
+"134 GB/s" estimate.** Full width (rows=16): verify GPU 152.4 ms = GEMM 143.0 ms
+(14.911 GB → **104 GB/s**) + non-GEMM 9.4 ms; shrunk rows=5: verify 127.7 ms
+(GEMM 118.9 → 125 GB/s); rows=1 GEMV: 89.1 ms (GEMM 79.8 → 187 GB/s). GEMM is 94%
+of verify; launch gap only ~0.3 ms; draft ~21 ms/round. Per-bucket rows=16: proj
+44 GB/s (k/v m=256 = 2 CTAs — worst), aout 105, ffn_gu 135, ffn_down 115, head 137.
+**Found + fixed:** `LaunchKQuantWmmaGEMMTyped` used BN=16 only for batch≤8; batches
+9–16 ran BN=32 with an empty second tile half (1.3–1.5× slower per weight byte on
+m<3k shapes). One-line fix: `batch <= 8` → `batch <= 16`. Greedy SHA 4/4. Clean
+`muse_ab.py 3 dfix1` vs s1base: decode-greedy 20.3→22.2 (+9.4%), effort-low
+37.4→41.8 (+11.8%), effort-xhigh 31.4→35.3 (+12.4%), prod 34.5→46.9 (acceptance-
+confounded); cold prefill unchanged (~400). Full text: OPTIMIZATION_LOG EXP-3,
+BENCHMARK_RESULTS EXP-3. **Done — no further action.** What remains is kernel
+throughput: the batched Q4_K WMMA kernel streams at ~135–147 GB/s vs the rows=1
+GEMV kernel's 187–213 and hw ~240 → T4/T2 below.
+
 ## T1 — Establish fresh session baseline — COMPLETE (2026-12-21)
 
 - Current build (HEAD 53d491a76, Muse code == 37a90bc47) reproduces the recorded
@@ -146,6 +168,15 @@ the tree path actually ACTIVATES (worker transitions / acceptance histogram).
 **Why not done:** needs trunk ancestor-mask attention + per-row-depth RoPE + KV
 compaction across SWA-ring/global pools. No tree infra exists in gufo. ~8–15 h
 kernel effort; do NOT sacrifice the linear path.
+
+**EXP-3 measured input (2026-12-28):** full-width verify is 152 ms GPU (GEMM 143 ms,
+104 GB/s) post-fix ≈130 ms (proj/aout/ffn_down 22–34% faster); rows=5 shrunk verify
+is 128 ms; draft ~21 ms. Rows 1→16 cost only ~1.6× in GEMM time (weight-stream bound
+for a 16-row tile), so a tree that fits the same 16 rows per verify pass pays ~the
+same verify as full-width linear and keeps the extra accepted tokens — but the
+draft+verify round is ~175 ms, so the tree must raise accepted tokens/round enough to
+beat that. The marginal cost of a row below 16 is near zero only while m<3k tiles run
+the 16-token tile (EXP-3 dispatch); ≥17 rows step up to the 32-token tile.
 
 **EXP-1 caveat (this session):** verify row count is NOT free at low acceptance —
 forcing full width (16 rows) on prose regressed decode-greedy -3.9%. The tree fits
@@ -234,10 +265,17 @@ via Exponential-Race, exact ZE / monotone MZE +15-35%).
 
 ## T3 — Q4_K→Q8_0 load-time pre-dequant — PROMISING-UNINVESTIGATED
 
-- Opportunity: +9–15% e2e est (E1 GEMM ceiling +12–20%).
+- Opportunity: +9–15% e2e est (E1 GEMM ceiling +12–20%), **pre-EXP-3 estimate**.
 - Files: runtime.cpp weight load path; quality study required.
 - Obstacles: +~13 GiB resident; requant error; load time.
-- Next action: confirm headroom in OS-visible/GPU carve; prototype dequant-on-load.
+- **Re-check after EXP-3 (2026-12-28):** Q8_0 doubles weight bytes (14.9 → 29.8 GB
+  per verify round). Post-fix verify GEMM is ~121 ms at rows=16 and the current WMMA
+  kernel only streamed 135–147 GB/s — a Q8_0 pre-dequant path must stream ≥ ~246 GB/s
+  to break even on bytes (near the 240 GB/s hw ceiling) before any dequant-compute
+  savings, plus +13 GiB resident and a quality gate. Do NOT start with this unless
+  the Q8_0 batched GEMM is first micro-benched at ≥240 GB/s.
+- Next action: micro-bench the existing Q8_0 batched WMMA/GEMM at rows=16 on the
+  verify shapes; only then decide.
 
 ## T4 — W4A8 runtime dispatch — SUPERSEDED (fq4 dispatch inert; see idea #3)
 
@@ -248,6 +286,13 @@ via Exponential-Race, exact ZE / monotone MZE +15-35%).
   22.5 TMAC/s ≈82% ceiling, per-256-group `sum_256` sidecar) — see
   UNCONVENTIONAL_IDEAS idea #3 / OPTIMIZATION_KNOWLEDGE. Large kernel port, needs a
   quality gate (W4A8 alters FP rounding).
+- **Confirmed as the direct remaining lever by EXP-3 (2026-12-28):** current
+  batched Q4_K WMMA kernel streams at 135–147 GB/s (ffn_gu 135, head 137, ffn_down
+  115, aout 105, proj 44 — the last two small-m at 32/52 CTAs); the rows=1 GEMV
+  kernel hits 187–213 GB/s on the same matrices and hw ceiling is ~240. Kernel
+  surgery (or a low-occupancy-cost Q4_K batch kernel) is the 121 ms → ~70–85 ms
+  verify-GEMM path at full width (~+15–25% decode). GEMV's launch config is a known-good
+  reference (128 threads, launch_bounds(…,4), no smem staging).
 - Next action: if pursued, scope the `w4a8_blocked` port for verify GEMM shapes;
   benchmark vs current Q8_1 batched GEMM at n≤17 before integrating.
 

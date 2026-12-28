@@ -59,6 +59,54 @@ on decode/prefill, interleaved A/B when drift is suspected).
 
 ## Experiment measurements (newest first)
 
+### EXP-3 decode-GEMM re-profile + batch 9–16 tile dispatch — SUCCESS (kept), 2026-12-28
+
+Binary: `build/release/gufo.exe` rebuilt 2026-12-28 from HEAD `ef10eebff` + the one-line
+dispatch edit in `src/models/qwen/hip/kernels/prefill_quant_gemm.hip` (`LaunchKQuantWmmaGEMMTyped`:
+`if (batch <= 8)` → `if (batch <= 16)`, so batches 9–16 with m<3k take the 16-token tile
+instead of BN=32 with an empty tile half).
+
+Profile (measurement-only, temporary `GUFO_PROF`/`GUFO_ROUND` hipEvent instrumentation in
+`Runtime::Forward` + `DecodeStep`, reverted before the fix; log
+`%TEMP%\opencode\muse_serve_rprof2.err.log`, 733 verify rounds; greedy SHA 4/4 while
+instrumented). Medians (ms, sum of window medians; per-bucket GB/s in parentheses):
+bucket weights (GB) = proj 1.695 (q,k,v,gate), aout 0.797, ffn_gu 7.775, ffn_down 3.888,
+head 0.756 → 14.911 total.
+
+| rows (rounds) | verify GPU | GEMM | eff GB/s | proj | aout | ffn_gu | ffn_down | head | non-GEMM |
+|---|---|---|---|---|---|---|---|---|---|
+| 16 full width (544) | 152.4 | 143.0 | 104.3 | 38.25 (44) | 7.62 (105) | 57.76 (135) | 33.85 (115) | 5.54 (137) | 9.4 |
+| 5 prose shrunk (144) | 127.7 | 118.9 | 125.4 | 25.31 (67) | 5.58 (143) | 56.22 (138) | 26.45 (147) | 5.36 (141) | 8.8 |
+| 1 plain GEMV (11) | 89.1 | 79.8 | 186.8 | 10.95 (155) | 5.81 (137) | 38.68 (201) | 20.82 (187) | 3.55 (213) | 9.3 |
+
+Round (rows=16): draft 21.4 + verify 152.4 + accept 0.5 ≈ 175 ms. Non-GEMM at rows=16:
+softcap 1.22, attn 1.19, kv 1.95, addn 2.49, norm+quant 0.62, swiglu 0.70, rope 0.33,
+embed+d2h 0.34. Measurement notes: the event recorded right after the head `KRmsNorm32` is
+timestamped after the head GEMM, so `head` above is reported as `hnorm+head` (hpre→h1);
+the profiler's own 624 `hipEventElapsedTime` queries + logging added ~40 ms host/round
+(profiled muse_ab tok/s deflated 18–22% — not comparable to baselines).
+
+A/B gates (clean build, same server flags):
+
+- Greedy SHA `muse_greedy_fix.py dfix1 128` = **4/4 match** vs `muse_greedy_final.json`.
+- `muse_ab.py 3 dfix1` vs `s1base`:
+
+| cell | s1base med | dfix1 med | Δ |
+|---|---|---|---|
+| prefill 3.2K | 389.7 | **~400 (cold, log)** | unchanged |
+| decode-greedy 256 | 20.3 | **22.2** (best 24.2) | +9.4% |
+| effort-low 512 | 37.4 | **41.8** | +11.8% |
+| effort-xhigh 512 | 31.4 | **35.3** | +12.4% |
+| prod-sampling 256 | 34.5 | **46.9** (best 50.3) | +36% (acceptance-confounded) |
+
+`dfix1`'s muse_ab `prefill` cell printed 16993 tok/s — a cache-hit artifact since the T0
+fix: the greedy gate primed the same prompts in the same server process, so the cell hit
+`prefill_tokens=0 cache_restore_ms≈30` instead of prefilling. Cold prefills in the same
+server log (the three greedy-gate prompts): 411.6 / 399.6 / 398.9 tok/s. `prod-sampling`
+varies with sampling acceptance (s1base 33.1% → dfix1 39.3/45.0/47.3%), discount it.
+Verdict: SUCCESS — kept. Post-fix full-width GEMM ≈121 ms (~124 GB/s); remaining gap to
+the rows=1 GEMV kernel (187–213 GB/s) and hw ceiling (~240) is the WMMA kernel itself.
+
 ### EXP-2 (T0) continuation-cache `LoadState` restore — SUCCESS (kept), 2026-12-28
 
 Commit `ef10eebff` (pushed). `RestoreOrFork` now restores the KV blob unconditionally via

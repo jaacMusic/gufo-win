@@ -25,15 +25,28 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
 
 ## Bottleneck discoveries (prior mission, re-verified scope)
 
-- Decode verify: 417 Q4_K GEMMs/round at batch ≤17; ~15.4 GB weights/round at
-  ≈134 GB/s effective — half the hardware ceiling. Small-batch quantized GEMV
-  is latency/occupancy-bound, not bandwidth-saturated. E1 tile sweep found the
-  production tile best-in-class, so tile geometry is NOT the lever.
+- **Decode verify measured directly (EXP-3, 2026-12-28, temporary hipEvent
+  instrumentation, reverted):** 417 Q4_K GEMMs/round. Full width (rows=16):
+  verify GPU 152.4 ms = GEMM 143.0 ms (14.911 GB → **104 GB/s**) + non-GEMM 9.4 ms
+  (softcap 1.22, attn 1.19, kv 1.95, addn 2.49, norm+quant 0.62, swiglu 0.70,
+  rope 0.33, embed+d2h 0.34) + launch gap ~0.3 ms. Shrunk prose width (rows=5):
+  verify 127.7 ms (GEMM 118.9 → 125 GB/s). Rows=1 plain GEMV: verify 89.1 ms
+  (GEMM 79.8 → 187 GB/s). Round = draft ~21 ms + verify + accept ~0.5 ms.
+  Per-bucket at rows=16: proj 44 GB/s (worst — k/v are m=256 → 2 CTAs), aout 105,
+  ffn_gu 135, ffn_down 115, head 137. The old "134 GB/s" estimate was never
+  measured; it matched the rows=5 / ffn_gu numbers.
+- **The gap is kernel throughput, not launch gaps or attention:** the same
+  matrices stream at 187–213 GB/s through the rows=1 GEMV kernel
+  (`Q8KBlockGEMVKernel_2Rows`, 128 threads, launch_bounds(…,4), no smem) vs
+  ≤147 GB/s through the batched Q4_K WMMA kernel (`__launch_bounds__(256,1)`,
+  ~40 KB smem staging, Q4_K dequant + int8 WMMA) — vs ~240 GB/s hw large-buffer
+  ceiling. Occupancy/smem-bound WMMA kernel; tile geometry is not the lever.
+  (There WAS a dispatch bug for batch 9–16 — see Dispatch map — fixed by EXP-3.)
 - **Decode is weight-bandwidth-bound: ~15.4 GB read per Forward pass regardless of
   rows.** Plain AR pays it per token (~10.5 t/s observed pre-E6); drafted verify
   pays it once per round and amortizes over accepted tokens. So the two real decode
   levers are (a) raise accepted tokens/round (tree verification, T2) and (b) raise
-  the effective GB/s of the verify GEMM (134 → ceiling).
+  the effective GB/s of the verify GEMM (104–141 measured → 220+ reference).
 - **Verify row count is NOT free at low acceptance (EXP-1, this session).** Forcing
   full draft width (16 verify rows) on prose REGRESSED decode-greedy 20.4 → 19.6
   median (-3.9%); the adaptive shrink-to-4 policy is still correct. More draft rows
@@ -41,7 +54,7 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
   acceptance is 12-15%. This bounds "more rows/round" ideas: a tree only pays if
   accepted tokens/round rise enough to overcome the larger verify, so tree-verify
   value concentrates on high-acceptance workloads (reasoning/code), not prose.
-- **The 134 GB/s gap is closable: snailbrainx/muse-glimmer-1.5-strix-halo (same
+- **The kernel-rate gap is closable: snailbrainx/muse-glimmer-1.5-strix-halo (same
   APU, Linux) sustains 220–239 GB/s end-to-end and 22.5 TMAC/s (~82% of gfx1151's
   ~27.5 TMAC/s WMMA ceiling) using a blocked wave64 W4A8 GEMM with a per-256-group
   `sum_256` sidecar that handles Q4_K's 8 independent sub-blocks.** gufo's in-tree
@@ -66,19 +79,21 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
 - Prefill: chunk 1024 + WMMA attention to n≥2 + tail routing captured most of
   the easy win; chunk 2048 blocked by per-session state admission budget.
 
-- **Dispatch map (verified from source 2026-12-28 — closes the "unadopted small-batch
-  tile" question):** `hip::LaunchBatchedQuantGEMMPreQuantized`
+- **Dispatch map (verified from source 2026-12-28; batch 9–16 fixed by EXP-3):**
+  `hip::LaunchBatchedQuantGEMMPreQuantized`
   (src/models/qwen/hip/kernels/prefill_quant_gemm.hip:1532) → for Q4_K →
-  `LaunchKQuantWmmaGEMMTyped` (:1440). batch≤8: BN=32 `<128,32,4,8,1>` (BN=16
-  `<128,16,4,8,1>` if m<3k). 9≤batch≤32 && m≥1024: BN=32 `<128,32,4,8,1>` = SMALL_8x1
-  ← the verify path (opt-e6 `e78ef6c61` +19-28% decode; warp layout 4x2→8x1 via E9
-  `e9da6a763` +4%). batch≥96 && (≤128 || >192): 128×128 `<128,128,2,4,2>` (E10
-  `37a90bc47`, the 129–192 prompt tails). else: mid 128×64 `<128,64,4,8,1>`.
-  `TryLaunchQuantPrefillWave64` (prefill_quant_wave64.hip:6) needs batch≥96 → does NOT
-  intercept small batches. **Verify batches (5–17) ALREADY run SMALL_8x1; the small-batch
-  tile lever is exhausted.** The 12-21 `results_b17.txt` "SMALL_4x2 −34% vs PROD"
-  compared against a pre-opt-e6 PROD; the current verify-GEMM floor ≈115–120 ms is
-  consistent with the documented 115 ms figure.
+  `LaunchKQuantWmmaGEMMTyped` (:1440). **batch≤16: BN=16 `<128,16,4,8,1>` if m<3k
+  (else BN=32 `<128,32,4,8,1>`)** — EXP-3 fix: was batch≤8 only, so batches 9–16 ran
+  BN=32 with an empty second 16-token half; measured 1.3–1.5× slower per weight byte
+  on proj/aout/ffn_down (44/105/115 GB/s vs 67/143/147 at rows=5), fixed → muse
+  effort-low +11.8%, effort-xhigh +12.4%, decode-greedy +9.4% (SHA 4/4).
+  17≤batch≤32 && m≥1024: BN=32 `<128,32,4,8,1>` = SMALL_8x1 (opt-e6 `e78ef6c61`
+  +19-28% decode; warp layout 4x2→8x1 via E9 `e9da6a763` +4%). batch≥96 && (≤128 ||
+  >192): 128×128 `<128,128,2,4,2>` (E10 `37a90bc47`, the 129–192 prompt tails).
+  else: mid 128×64 `<128,64,4,8,1>`. `TryLaunchQuantPrefillWave64`
+  (prefill_quant_wave64.hip:6) needs batch≥96 → does NOT intercept small batches.
+  Verify batches (5–16) route via the first branch now; the remaining verify-GEMM
+  rate (135–147 GB/s vs GEMV 187–213) is kernel throughput, NOT tile geometry.
 
 ### Continuation-cache restore REPLAYED instead of LoadState (discovered + FIXED 2026-12-28, commit ef10eebff)
 

@@ -51,6 +51,12 @@ starting point, kept for reference only.
 | multi-turn turn-2 prefill | full prompt | 26/249 tok (−89%) | new (E5) |
 | load time | ~24 s | ~24 s | — |
 
+**Re-baseline 2026-12-28 (T0 restore fix + EXP-3 batch 9–16 dispatch fix, kept):**
+`muse_ab.py 3 dfix1` medians: decode-greedy 256 **22.2** (best 24.2), effort-low 512
+**41.8**, effort-xhigh 512 **35.3**, prod-sampling 256 46.9 (sampling acceptance
+variance), cold prefill 3.2K ~400–412. 8K/16K prefill, TTFT and long-context cells
+were not re-measured. Greedy SHA gate 4/4. See BENCHMARK_RESULTS.md EXP-3.
+
 † Machine-state artifact: the baseline session measured 23.3-23.4 on this cell while
 the identical pre-E6 binary measured 19.9 in a later session; interleaved same-machine
 runs are the decision-grade comparison (E6 vs E5: 25.2 vs 19.9, +27%; E9 vs
@@ -61,17 +67,23 @@ Memory: +96 MiB device (WMMA attention scratch cap) + ~110 MiB (ring/tap slack f
 chunk 1024); continuation-cache snapshots are host RAM, budget-managed (~1.2 GiB RSS
 observed with several 3.2K-token conversations retained; 16.5 GiB budget).
 
-## Decode round anatomy (post-E6 instrumentation; E7 not re-instrumented)
+## Decode round anatomy (measured 2026-12-28, EXP-3 hipEvent profile)
 
-Draft 22 ms + verify 158 ms per round at ~1K context (verify = 417 Q4_K GEMMs at
-batch ≤17 + scalar attention + head). The 32-token WMMA tile (E6) cut verify from
-193 ms; the remaining GEMM floor is ~115 ms (weights read once per verify ≈ 15.4 GB
-≈ 134 GB/s effective). E7 moved the verify attention itself onto the WMMA core
-(n≥2), cutting the scalar-attention share of verify — decode-greedy 16.8→20.2 t/s,
-long-ctx p8k decode 12.6→15.5 t/s. E9's 8x1 warp layout for the small-batch K-quant
-tiles then cut those GEMMs another 4-8% (decode-greedy →20.7, best 23.5). E10
-routes 129-192-row prompt tails to the mid tile (+1% prefill at 3.2K). Draft
-acceptance on reasoning cells ≈ 27-35%, prose ≈ 12-15%.
+Full width (16 verify rows), before the EXP-3 dispatch fix: draft 21 ms + verify
+152 ms GPU + accept 0.5 ms ≈ 175 ms; verify = 417 Q4_K GEMMs 143 ms (14.911 GB →
+104 GB/s) + non-GEMM 9.4 ms (softcap, attention, KV write, add-norm, norm+quant,
+SwiGLU, rope). Launch gap ~0.3 ms. Shrunk prose width (5 rows): verify 128 ms
+(GEMM 119 ms → 125 GB/s), round ≈147 ms. Rows=1 plain GEMV: verify 89 ms (187
+GB/s). Per-matrix rate at rows=16 before EXP-3: proj 44 GB/s (k/v = 2 CTAs),
+aout 105, ffn_gu 135, ffn_down 115, head 137 — the same weights stream at
+187–213 GB/s through the rows=1 GEMV kernel vs ~240 GB/s hw ceiling. The earlier
+"GEMM floor ~115 ms / 134 GB/s" was an estimate; EXP-3's `batch <= 16` dispatch
+fix (16-token tile for batches 9–16, m<3k) removed ~22 ms of it (full-width GEMM
+≈121 ms). Prior history: the 32-token WMMA tile (E6) cut verify from 193 ms; E7
+moved verify attention onto the WMMA core (decode-greedy 16.8→20.2 t/s,
+long-ctx p8k 12.6→15.5 t/s); E9's 8x1 warp layout cut the small-batch GEMMs
+another 4–8% (decode-greedy →20.7, best 23.5); E10 routes 129–192-row tails to
+the mid tile. Draft acceptance on reasoning cells ≈ 27–35%, prose ≈ 12–15%.
 
 ## Known measurement caveats
 

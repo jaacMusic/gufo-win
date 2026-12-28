@@ -7,18 +7,20 @@ remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md / MISSION-REPORT.md.
 
 ## Git state
 
-- Branch `main`, HEAD `ef10eebff` (12-28), in sync with `origin/main`.
+- Branch `main`, HEAD `ef10eebff` (T0 fix) + EXP-3 commit (12-28: batch 9–16 dispatch
+  in `prefill_quant_gemm.hip` + docs), in sync with `origin/main`.
 - **Uncommitted USER WIP — never stage/revert:** docs/models/qwen4-35b-a3b/
   {BENCHMARKS,EXPERIMENTS}.md, src/models/qwen38_flash_next/{engine.cpp,
   timed_router.hpp}, tests/models/qwen38_flash_next/timed_router_test.cpp,
   tools/windows/launcher.ps1 (qwen4/qwen38/desk work, unrelated to Muse).
-- `build/release/gufo.exe` (119 MB) built 2026-12-28 00:56 from that dirty tree.
-  Greedy SHA gate `muse_greedy_fix.py s1gate 128` = 4/4 match vs
-  muse_greedy_final.json → binary is behaviorally identical to the known-good
-  Muse baseline despite the dirty tree.
-- **Muse engine code changed this session:** `src/models/muse_glimmer/text_runner.cpp` only —
-  the T0 continuation-cache restore fix (commit `ef10eebff`, pushed). No checkpoint/model
-  change; Muse lineage still `37a90bc47` + this fix (E2–E10 all present).
+- `build/release/gufo.exe` (119 MB) built 2026-12-28 from HEAD + EXP-3 dispatch edit.
+  Greedy SHA gate `muse_greedy_fix.py dfix1 128` = 4/4 match vs muse_greedy_final.json
+  → bit-identical output.
+- **Code changed this session:** `src/models/muse_glimmer/text_runner.cpp` (T0
+  continuation-cache restore fix, commit `ef10eebff`) and
+  `src/models/qwen/hip/kernels/prefill_quant_gemm.hip` (EXP-3 batch 9–16 16-token
+  tile dispatch, shared kernel). No checkpoint/model change; Muse lineage still
+  `37a90bc47` + T0 fix (E2–E10 all present).
 
 ## Hardware (re-verified this session)
 
@@ -35,23 +37,33 @@ remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md / MISSION-REPORT.md.
 attention + QK-norm. Drafter: DFlash-2 INT4 sidecar (5 layers, block 16, taps
 layers 2/14/26/38/50, SWA 2048). MoE sections of the mission brief are **N/A**.
 
-## Last known-good baseline (RE-VALIDATED this session, tag s1base)
+## Last known-good baseline (12-28, tags s1base and dfix1)
 
 `muse_ab.py 3 s1base` medians: prefill 3.2K **389.7** (best 409.6), decode-greedy
-**20.3** (best 22.8), effort-low 37.4, effort-xhigh 31.4, prod-sampling 34.5.
-Matches the documented baseline (decode ~20.9, prefill ~390). Greedy SHA gate 4/4.
-Server-log draft acceptance: greedy-4k 20.9%, effort-low 40.9%, effort-xhigh
-32.2%, prod-sampling 33.1%. Full table in BENCHMARK_RESULTS.md.
+**20.3** (best 22.8), effort-low 37.4, effort-xhigh 31.4, prod-sampling 34.5 (pre-EXP-3).
+`muse_ab.py 3 dfix1` (EXP-3 dispatch kept): decode-greedy **22.2** (+9.4%), effort-low
+**41.8** (+11.8%), effort-xhigh **35.3** (+12.4%), prod-sampling 46.9 (acceptance
+variance; 33.1→39–47%), cold prefill ~400–412 tok/s (unchanged; the `muse_ab` prefill
+cell is now a ~30 ms cache hit since T0). Greedy SHA gate 4/4 on both. Full tables:
+BENCHMARK_RESULTS.md.
 
 ## Current bottleneck
 
-- **Decode (tok/s):** verify round = draft 22 ms + verify 158 ms @ ~1K ctx. Verify
-  = 417 Q4_K GEMMs at batch ≤17 + attention + head. GEMM floor ≈ 115–120 ms
-  (~15.4 GB weights/round ≈ 134 GB/s effective vs ~200 GB/s realistic ceiling).
-  Verify batches (5–17) ALREADY run the SMALL_8x1 tile `<128,32,4,8,1>` (opt-e6
-  `e78ef6c61` + E9 `e9da6a763`) — **tile geometry is exhausted, not a lever.**
-  Remaining decode headroom = kernel surgery only: T2 tree-verify or T3 W4A8
-  blocked-GEMM port (8–15 h each). No contained <2 h decode lever exists.
+- **Decode (tok/s), MEASURED 12-28 (EXP-3, hipEvent instrumentation, reverted):**
+  full-width verify (rows=16) = draft 21.4 + verify GPU 152.4 + accept 0.5 ≈ 175 ms;
+  shrunk prose (rows=5) ≈ 147 ms; rows=1 GEMV = 89 ms. Verify is 94% GEMM:
+  rows=16 GEMM 143.0 ms for 14.911 GB → **104 GB/s** (proj 44, aout 105, ffn_gu 135,
+  ffn_down 115, head 137 GB/s); non-GEMM 9.4 ms; launch gap ~0.3 ms. The same
+  matrices stream at 187–213 GB/s through the rows=1 GEMV kernel and ~240 GB/s hw
+  ceiling → **the remaining gap is the batched Q4_K WMMA kernel's throughput**
+  (256 threads, launch_bounds(…,1), ~40 KB smem staging), NOT launch gaps,
+  attention, or tile geometry.
+- **Fixed this session:** EXP-3 dispatch — `LaunchKQuantWmmaGEMMTyped` sent batches
+  9–16 into the BN=32 tile (empty second 16-token half); `batch <= 8` → `<= 16`
+  restores 16-token tile for m<3k (`prefill_quant_gemm.hip`, bit-identical SHA 4/4,
+  effort-low/xhigh +12%, decode-greedy +9.4%). Verify GEMM now ≈121 ms / ~124 GB/s
+  at rows=16. Remaining = 8–15 h kernel surgery: T4 blocked-W4A8 port (or equivalent
+  low-occupancy Q4_K batch kernel) or T2 tree-verify.
 - **TTFT / serving (discovered AND FIXED this session — T0):** the continuation cache's
   snapshot-restore path REPLAYED all snapshot tokens (full recompute) instead of using the
   fast `LoadState` path, so every repeated/conversational prompt paid full prefill cost
@@ -63,26 +75,24 @@ Server-log draft acceptance: greedy-4k 20.9%, effort-low 40.9%, effort-xhigh
 
 ## Active experiment
 
-**T0 continuation-cache restore fix — DONE, verified, KEPT** (commit `ef10eebff`, pushed).
-Gates: cold greedy SHA 4/4; repeated-prompt output byte-identical; cached TTFT ~14× cold;
-draft acceptance preserved. `muse_ab` A/B (Gate 3) not run — the fix does not touch decode
-and acceptance held. Server may still be running (tag s1base, port 8901); stop it before a
-new engine run (one engine at a time).
+**None running** — EXP-3 (decode-GEMM re-profile + batch 9–16 tile fix) DONE, verified,
+KEPT; T0 DONE. No server running (stop any gufo.exe before a new engine run; one engine
+at a time). Instrumentation reverted; release binary rebuilt clean from HEAD + EXP-3.
 
 ## This session's deliverable (honest)
 
-Baseline re-validation + the continuation-cache-replay discovery + **T0: the fix,
-implemented, gated and kept** + dispatch-map / bottleneck confirmation (tile lever
-exhausted) + grounded handoff. **Headline tok/s unchanged** (prefill 389.7 /
-decode-greedy 20.3): T0 is a restore/TTFT fix, not a decode-kernel change. The
-remaining decode levers are 8–15 h kernel surgery.
+Baseline re-validation + T0 continuation-cache fix (`ef10eebff`) + **EXP-3: direct
+decode verify profile replacing the 134 GB/s estimate, plus the batch 9–16 tile
+dispatch fix (+9–12% decode cells, SHA 4/4)** + grounded handoff. Headline after
+EXP-3: decode-greedy 22.2 / effort-low 41.8 / effort-xhigh 35.3 / prefill ~400.
 
 ## Immediate next actions (for the next session)
 
-1. **T0 — DONE** (commit `ef10eebff`, pushed; was top priority): restore now uses
-   `LoadState`+`LoadRing`+`RestoreLogits` unconditionally instead of full replay.
-   Cached TTFT ~14× cold, cold greedy SHA 4/4, output byte-identical, acceptance
-   preserved. Nothing left to do here.
-2. **Decode-GEMM re-profile** — close the 134 GB/s → ~200 GB/s verify-GEMM gap before
-   committing to kernel surgery.
-3. Then decode tok/s: T2 (tree-verify, C1 reasoning) or T3 (W4A8 port).
+1. **T0 — DONE** (`ef10eebff`): cached TTFT ~14× cold. Nothing left.
+2. **Decode-GEMM re-profile — DONE (EXP-3)**: measured 104–125 GB/s verify GEMM,
+   found + fixed batch 9–16 BN=32 dispatch. Remaining rate gap (135–147 vs 187–213
+   GEMV vs 240 hw) is the batched WMMA kernel itself.
+3. Then decode tok/s: **T4 blocked-W4A8 GEMM port** (direct kernel lever on the
+   measured 121 ms → ~70–85 ms verify GEMM) or **T2 tree-verify** (accepted tokens
+   /round, 8–15 h kernel surgery; verify premise measured). T3 Q4_K→Q8_0 pre-dequant:
+   re-check first — Q8_0 doubles bytes and would need ≥246 GB/s to break even.

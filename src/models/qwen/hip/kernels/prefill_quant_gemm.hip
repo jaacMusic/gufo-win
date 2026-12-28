@@ -1438,7 +1438,11 @@ template<core::GgmlType WType>
 void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
                                std::size_t batch, std::size_t m, std::size_t k,
                                hipStream_t stream) {
-  if (batch <= 8) {
+  // Tokens 1-16 fit one 16-token tile. Routing 9-16 here too avoids the
+  // 32-token tile's empty second half: verified on Muse verify shapes where
+  // m < 3k (q/gate/aout/ffn_down) ran ~1.3-1.5x faster per weight byte at
+  // batch<=8 than at batch 9-16 with the same weight stream.
+  if (batch <= 16) {
     constexpr int kBM = 128;
     const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
     if (m >= (3 * k)) {
@@ -1450,7 +1454,7 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     }
     return;
   }
-  // opt-e6/opt-e9: at 9-32 tokens the 32-token tile beats the 64-token mid
+  // opt-e6/opt-e9: at 17-32 tokens the 32-token tile beats the 64-token mid
   // tile ~1.4x on the verify shapes (same weight bytes, fewer idle lanes;
   // bit-identical - the tile choice does not change the K accumulation).
   // Measured on gfx1151 at M in {4096, 6656, 19968, 202048}, K in {4096,
