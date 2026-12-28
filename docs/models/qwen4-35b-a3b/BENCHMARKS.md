@@ -201,6 +201,66 @@ observations; it aborts (`trial_exhausted`) and keeps the configured DFlash2 —
 the documented fail-safe, optimal at depth. A live server on natural text
 completes the trial and decides. See [experiments](EXPERIMENTS.md).
 
+### Arbitration watchdog + console routing (2026-12-28)
+
+The timed router now watches the locked side after its trial (12-valid-cycle
+windows, `cooldown_cycles = 24`, lock preserved across `Reset()`/abort) and
+is exposed as `timed` in the engine console's Draft dropdown for a
+Qwen4-35B-A3B with both companions on disk (launcher emits `--speculative
+timed --mtp-model … --dflash-model … --min-draft-tokens 1`; live launch
+verified, 12.2 s load). LPTune v1 requires timed routing off, so the console
+drops and greys `LptuneStrength` while `timed` is selected and `server.py`
+rejects the combination (a timed launch previously failed engine load because
+the console pinned LPTune 1). `timed_probe.py` (gpu-test, two generative prose
+prompts, 512 greedy tokens, parity gate) token-identical to MTP on both
+prompts:
+
+| Arm | Prompt 0 | Prompt 1 |
+| --- | ---: | ---: |
+| MTP only | 89.6 tok/s | 83.6 tok/s |
+| DFlash2 only | 88.3 tok/s | 46.4 tok/s |
+| timed (watchdog) | 87.2 tok/s | 57.9 tok/s |
+
+The pre-watchdog router stayed locked on DFlash after prompt 0 (`dflash_faster`)
+and would track the DFlash2-only row on prompt 1; the re-trial recovers to
+57.9 tok/s (+27.6% over the stale lock, and the log shows `re-measuring:
+locked side slipped` → `decided: mtp_faster`). With the console feature set
+(`--mtp-policy survival --prompt-lookup --mmproj`, release binary, 512 greedy
+tokens):
+
+| Arm | Prompt 0 | Prompt 1 |
+| --- | ---: | ---: |
+| MTP only | 100.5 | 92.3 |
+| DFlash2 only | 98.9 | 47.3 |
+| timed | 99.3 | 89.6 |
+
+Timed is within 1.2–2.9% of MTP on both and +89% over DFlash2 on the second
+prompt; the first prompt's near-tie is neutral within noise. See
+[experiments](EXPERIMENTS.md).
+
+### Sample-aware TimedRouter (2026-12-28)
+
+The console's default sampled decode (`--temperature 1 --top-p 0.95 --top-k 20`)
+previously starved the router: sampled cycles were rejected as
+`kSampled`, the 32-observation trial exhausted and the engine kept DFlash2.
+The router now counts sampled cycles like greedy (the target verifies every
+draft), so timed routes on measured serving cost for both. Release binary,
+sampled, `--mtp-policy survival --prompt-lookup --mmproj`, 512 tokens,
+think off:
+
+| Panel | MTP only | DFlash2 only | timed |
+| --- | ---: | ---: | ---: |
+| 2-prompt short, tok/s wall | 86.6 / 65.6 | 90.9 / 45.4 | **89.3 / 68.6** |
+| 4718-token prose, decode tok/s | 54.2 | 80.7 | **84.8** (+5.1% vs DFlash2, +56% vs MTP) |
+
+The short panel's summed wall time is 7.76 s for timed vs 8.29 s MTP and
+9.04 s DFlash2; the router log shows `re-measuring: locked side slipped` and
+`no_mtp_accept` on the short panel, and `dflash_faster` after re-measuring at
+depth. Greedy `timed_probe.py` parity stays 2/2 token-identical. Receipts:
+`%TEMP%\opencode\timed-sampled-ab-20261228-005835`,
+`%TEMP%\opencode\timed-sampled-depth-ab-20261228-010009`. See
+[experiments](EXPERIMENTS.md).
+
 ## Verify-cost curve re-fit (2026-12-27)
 
 NeuralSplice review item 2

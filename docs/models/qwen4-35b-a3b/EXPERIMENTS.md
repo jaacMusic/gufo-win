@@ -2,6 +2,103 @@
 
 Short decisions behind the Qwen4 port. Dates are 2026-12-04 unless noted.
 
+## 2026-12-28 session: timed routing made sample-aware
+
+A console launch with `Draft = timed` ran near MTP's speed only because the
+console's default sampled decoding (`--temperature 1 --top-p 0.95 --top-k 20`,
+think on) invalidated the router's whole trial: `TimedRouter::Classify`
+rejected every sampled cycle (`kSampled`), so all 32 trial observations were
+invalid, the router logged `timed drafter routing gave up; keeping the locked
+route` (`trial_exhausted`), and the engine kept the configured DFlash2. Live
+server logs showed no `decided` line ever under sampled chat, and sampled
+turn acceptance dropped to 20% where the MTP side would have won.
+
+Fix: sample-awareness in `timed_router.hpp` / `engine.cpp` — drop the sampled
+flag from `TimedSampleFlags`/`TimedInvalid` and let sampled cycles fill the
+trial and post-decision watch windows like greedy cycles (the target verifies
+every draft either way, so elapsed-per-accepted remains the real serving
+cost). CPU tests updated; added a test that sampled-shaped cycles complete the
+trial, fill the 12-cycle watch and trip `retrial_now` at the 24-cycle
+cooldown.
+
+Verified: greedy `timed_probe.py` parity still 2/2 token-identical, with
+`dflash_faster` then `mtp_faster` decisions on `build\gpu-test\gufo.exe`.
+Release binary sampled A/B (temperature 1, top-p 0.95, top-k 20, think off,
+`--mtp-policy survival --prompt-lookup --mmproj`):
+
+- short 2-prompt panel (512 tok): timed 89.3 / 68.6 tok/s wall vs MTP
+  86.6 / 65.6 and DFlash2 90.9 / 45.4; summed wall time 7.76 s vs 8.29 / 9.04
+  (best overall), router logged `re-measuring: locked side slipped` →
+  `no_mtp_accept`;
+- depth 4718-token prose prompt (512 tok, server decode tok/s): timed 84.8 vs
+  DFlash2 80.7 (+5.1%) vs MTP 54.2 (+56%); router `dflash_faster` →
+  re-measuring → `dflash_faster`. Receipts:
+  `%TEMP%\opencode\timed-sampled-ab-20261228-005835` and
+  `%TEMP%\opencode\timed-sampled-depth-ab-20261228-010009`.
+
+**Verdict: ACCEPTED** — sampled requests now route on measured serving cost
+instead of aborting to DFlash2; greedy parity unchanged and timed is fastest
+on the sampled depth panel. Numbers in [BENCHMARKS](BENCHMARKS.md).
+
+## 2026-12-28 session: timed routing in the console + arbitration watchdog (NeuralSplice item 3 delta)
+
+Both halves of the C-then-B integration landed.
+
+**C — console exposure.** The engine console's Draft dropdown now offers
+`timed`; `server.py` accepts it only for a Qwen4-35B-A3B with both the MTP
+sidecar and a DFlash2 drafter on disk and passes `-DraftSel timed`;
+`tools/windows/launcher.ps1` discovers both companions and emits
+`--speculative timed --mtp-model <MTP> --dflash-model <DFlash2>
+--min-draft-tokens 1` (survival, vocab and prompt lookup ride as before;
+`-MtpModel` and `-MtpInModel` are mutually exclusive with timed). Verified
+with the launcher dry run and `server.py` `build_args` checks; a live release
+launch on the generated command started in 12.2 s and served greedy requests.
+Because LPTune v1 requires timed routing off (the engine refuses the combo),
+the console greys out and drops `LptuneStrength` while `timed` is selected,
+and `server.py` rejects the pair outright; `MtpSource`/`MtpModel` are
+neutralized for timed since the launcher discovers both sidecars itself.
+
+**B — arbitration watchdog over `TimedRouter`.** The NeuralSplice item-3
+delta: after the initial 8+8-cycle trial locks a drafter, the router now
+keeps observing the locked side over 12-valid-cycle windows and signals a
+re-trial when the locked side's measured ns/accepted (or ns/token) slips
+more than the measured band past the other drafter's trial aggregate, gated
+by `cooldown_cycles = 24` (so a near-tie cannot thrash the router). `Reset()`
+preserves the last locked choice (`LockedRoute()`), and the engine falls back
+to it during a re-trial or after an abort (`Abort` previously left the caller
+on its default, even when the other side held the lock). The old `NeedsTrial`
+hook was dead code: `Observe` returned early once decided, so the watchdog
+never ran; it also watched only DFlash wins and the MTP lock was permanent.
+Five new CPU tests cover the watch window, cooldown arithmetic, invalid and
+mismatched cycles, the symmetric MTP lock, and lock persistence; the suite
+passes.
+
+**Measured (gpu-test 2026-12-28, `timed_probe.py` on generative prose, 512
+tokens greedy, parity gate).** Both completions token-identical to MTP (2/2,
+row-invariance PASS), router decided on both prompts; the server log shows
+the loop re-measuring after a slip and deciding `mtp_faster` on the second
+prompt:
+
+| Arm | Prompt 0 tok/s | Prompt 1 tok/s |
+| --- | ---: | ---: |
+| MTP only | 89.6 | 83.6 |
+| DFlash2 only | 88.3 | 46.4 |
+| timed (watchdog) | 87.2 | 57.9 |
+
+The pre-delta router would have stayed locked on DFlash from prompt 0
+(≈88.3 / ≈46.4); the watchdog recovers on the regime change (+27.6% on
+prompt 1 by re-measuring, at the cost of the 8+8 trial during that request —
+still below MTP-only, which is why the trigger is cooldown-gated). A repeat
+over the same two prompts with the console/launcher feature set (`--mtp-policy
+survival --prompt-lookup --mmproj`, release binary, 512 greedy tokens) put
+timed at 99.3 / 89.6 vs MTP 100.5 / 92.3 and DFlash2 98.9 / 47.3 — within
+1.2–2.9% of MTP and +89% over DFlash2 on the second prompt; the near-tie
+prompt stays neutral within noise.
+
+**Verdict: ACCEPTED** — console `timed` path works live; watchdog recovers
+from a locked-side drift with no regression on a near-tie prompt and passes
+lossless parity. Numbers in [BENCHMARKS](BENCHMARKS.md).
+
 ## 2026-12-27 session: verify-cost model re-fit (NeuralSplice item 2)
 
 NeuralSplice review item 2 — "the cheapest high-value item" — closed. The
