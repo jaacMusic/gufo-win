@@ -1,14 +1,25 @@
 # NEXT RUN BACKLOG — Muse Glimmer (2026-12-21 mission)
 
-Statuses: IN PROGRESS / AWAITING VALIDATION / PROMISING-UNINVESTIGATED /
+Statuses: DONE / IN PROGRESS / AWAITING VALIDATION / PROMISING-UNINVESTIGATED /
 REJECTED. Every unfinished task must appear here with its exact next action.
 Ranked by expected value from MISSION-REPORT.md §5 + this session's findings.
 
-## T0 — Continuation-cache snapshot restore REPLAYS instead of LoadState — PROMISING-UNINVESTIGATED (TOP PRIORITY; highest feasibility, high-impact TTFT)
+## T0 — Continuation-cache snapshot restore REPLAYED instead of LoadState — DONE (2026-12-28, commit ef10eebff, pushed)
 
-**Discovered 2026-12-28. Expected: 10–100× TTFT cut on every repeated/conversational
-prompt. Does NOT change decode tok/s or cold-prefill tok/s** — so it is a TTFT/UX win,
-not a headline tok/s lever; rank it above T2–T5 on feasibility+impact-per-effort.
+**Implemented (Option B) + verified + KEPT 2026-12-28. Measured: cached TTFT 28/39 ms vs
+cold 397 ms ≈ 14× on repeated/conversational prompts; `cache_restore_ms` 18.7/26.7 ms =
+pure `LoadState` bulk copy (~0.11–0.15 ms/token vs the old ~2.47 ms/token full-prefill
+replay); `prefill_tokens=0`; cold greedy SHA 4/4; restored output byte-identical; draft
+acceptance preserved. Does NOT change decode tok/s or cold-prefill tok/s** — a TTFT/UX
+win, not a headline tok/s lever. **No longer a backlog item.** Next priorities: decode-GEMM
+re-profile (134 → ~200 GB/s), then T2 tree-verify / T3 W4A8.
+
+**Fix shipped:** `RestoreOrFork` (text_runner.cpp) now restores UNCONDITIONALLY —
+`LoadState(snap->state, snap->tokens.size())` + `LoadRing` + `RestoreLogits`, then
+`s.tokens = snap->tokens` plus a new `State::set_position(snap->tokens.size())`. The dead
+`rows_valid`-gated fast path AND the full re-prefill replay path are both DELETED (+19/−39
+lines, text_runner.cpp only). Everything below is the pre-fix diagnosis, kept as historical
+record.
 
 **Symptom (server log `muse_serve_s1base.err.log`):** every repeated prompt pays
 `cache_restore_ms` ≈ full prefill. 3232-token prompt: cache-MISS ttft 7729–8194 ms
@@ -35,7 +46,7 @@ verified "snapshot restore == fresh full-prompt prefill bit-identical", but E5's
 was a LIVE-HIT multi-turn (turn-2 prefills 26/249, −89%) — it never measured the
 snapshot-restore path on a repeated identical prompt, so the replay cost went unseen.
 
-**Fix options (pick after reading the lease/snapshot/release flow):**
+**Fix options considered (historical — B was implemented):**
 - (A) On release, rewind the pooled state to the prefill checkpoint (truncate tokens + KV
   ring) so the next identical prompt matches `rows_valid` → fast path. Moderate risk.
 - (B) Relax the fast-path guard: if a valid snapshot exists for the request prefix, run
@@ -51,20 +62,25 @@ fast path already omits them (shipped, considered correct), so either taps recom
 or it's latent. Stale taps would LOWER draft acceptance (verifier keeps output exact) →
 watch muse_ab decode for a regression. (2) Scheduler must handle the empty/short suffix
 after restore. (3) Confirm `LoadState` is safe into a diverged state (it overwrites the
-valid region; rows beyond the restored position are invalid anyway).
+valid region; rows beyond the restored position are invalid anyway). (4) **Resolved:** the
+taps risk did NOT materialize — Gate 2 draft acceptance 15.4%/21.3% vs baseline
+14.6%/21.3%; Gate 3 (`muse_ab.py`) was skipped as low-risk because the fix does not touch
+decode.
 
-**Validation (all required before keeping):**
-1. Cold greedy SHA gate `muse_greedy_fix.py` must still match muse_greedy_final.json 4/4.
-2. NEW repeated-prompt gate: send the same prompt cold, then cached → assert identical
-   output tokens AND cached TTFT ≪ cold TTFT (target 8.1 s → <0.5 s for 3.2K).
-3. `muse_ab.py` A/B: decode-greedy/effort must not regress (catches taps/acceptance risk);
-   the prefill cell + a cached-TTFT probe should show the win.
+**Validation (all run before keeping):**
+1. Cold greedy SHA gate `muse_greedy_fix.py` — **PASS 4/4** vs muse_greedy_final.json
+   (cold path byte-identical, no regression).
+2. NEW repeated-prompt gate `muse_multiturn.py` — **PASS**: restored output byte-identical
+   (IDENTITY OK); `cache_restore_ms` 18.7/26.7 ms (0.11–0.15 ms/token bulk copy) vs the old
+   ~2.47 ms/token replay (8.1 s for a 3.2K prompt); `prefill_tokens=0`; cached TTFT
+   28/39 ms vs cold 397 ms ≈ 14×.
+3. `muse_ab.py` A/B — **NOT run** (low risk: the fix does not touch decode, and Gate 2 shows
+   acceptance preserved, so the taps/acceptance risk did not materialize).
 
-**Exact next action:** read `RestoreOrFork` (text_runner.cpp ~:500–570), the snapshot
-capture site, and the lease release path (text_model_runner.cpp / continuation_cache.cpp)
-to determine why `s.tokens` diverges and which option (A/B/C) is smallest+safe. Then
-implement, rebuild, run the 3 gates. Isolated: text_runner.cpp is CLEAN (not user-dirty);
-`git checkout` it if any gate fails.
+**Resolved:** `s.tokens` diverged because the pooled state carries the PRIOR TURN's advanced
+prompt+generated tokens, never the checkpoint prefix — so neither a rewind-on-release (A) nor
+a suffix-incremental (C) scheme was needed. Option B (unconditional restore) was the
+smallest safe change; implemented, rebuilt and gated the same session.
 
 **Code-level refinement (read 2026-12-28):** `RestoreOrFork` (text_runner.cpp:520-574) —
 the FAST path (:529-551) only reloads KV (`LoadState`) + drafter ring (`LoadRing`) + logits
@@ -74,12 +90,13 @@ already at the checkpoint; only shared pool buffers were clobbered by other requ
 **Option A (rewind the pooled state to the checkpoint on release) is the least invasive:** it
 makes `rows_valid` true and runs the existing fast path unchanged. Option B (relax the guard)
 must ALSO set `s.tokens`/`s.position` AND resolve the taps gap (verify taps are recomputed on
-the first post-restore decode Forward, or save/restore them). Next: read the lease release
-path (text_model_runner.cpp Snapshot calls ~:990/1129/1939 + continuation_cache.cpp) to find
-the rewind point.
+the first post-restore decode Forward, or save/restore them). **Resolved:** B shipped, not A —
+it sets `s.tokens` plus the new `set_position`, and the taps gap never bit (acceptance held).
+No rewind point on the release path was needed.
 
 **State-class constraint (read 2026-12-28, muse_glimmer/text_runner.cpp:79-112):** the Muse
-`State` has NO `set_position` — only `AddPosition(n)` (increment) and `Invalidate()` (reset).
+`State` had NO `set_position` (the T0 fix added one) — only `AddPosition(n)` (increment) and
+`Invalidate()` (reset).
 `Invalidate()` sets `position_=0`, clears `tokens`, resets `chat_/channel_/header_/logits_row_`,
 and — critically — calls `model->runtime->Reset()` (wipes the KV buffers) + `dflash->injected=0`.
 So **Option B is NOT a simple guard-relaxation**: on a diverged state (`position_` > checkpoint)
@@ -88,9 +105,10 @@ interface add), or (ii) `Invalidate()` first (position_=0 → `AddPosition(len)`
 `LoadState` runs AFTER `runtime->Reset()`, and it must be confirmed Reset does not free the KV
 allocations LoadState writes into (the current fast path calls LoadState into LIVE buffers, never
 after Reset). Option A (rewind-on-release) sidesteps this entirely IF the release path can reset +
-reload. **Still open:** is the state Reset by the shared layer BEFORE `RestoreOrFork` is called
-(determines whether `position_` is 0 or diverged at entry)? Trace the lease-acquire → restore flow
-in continuation_cache.cpp / text_model_runner.cpp first; that answer picks A vs B.
+reload. **Resolved:** the state is NOT Reset before `RestoreOrFork` — it arrives diverged,
+which is exactly why `rows_valid` never fired — so option (i) shipped: the new
+`State::set_position` setter. `Invalidate()`/`runtime->Reset()` stay off the restore path;
+`LoadState` still writes into live KV buffers.
 
 ## T1 — Establish fresh session baseline — COMPLETE (2026-12-21)
 

@@ -80,25 +80,42 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
   compared against a pre-opt-e6 PROD; the current verify-GEMM floor ≈115–120 ms is
   consistent with the documented 115 ms figure.
 
-### Continuation-cache restore REPLAYS instead of LoadState (discovered 2026-12-28)
+### Continuation-cache restore REPLAYED instead of LoadState (discovered + FIXED 2026-12-28, commit ef10eebff)
 
-- The snapshot-restore path takes the SLOW `RestoreOrFork` branch (text_runner.cpp ~:553,
-  "state diverged") on every repeated prompt: replays ALL snapshot tokens through
-  `Runtime::Forward` = full prefill recompute. The FAST branch (~:529; bulk `LoadState` +
-  `LoadRing` + `RestoreLogits`, <1 s for ~344 MB KV) requires `rows_valid = (s.tokens ==
-  snap->tokens)`, but the pooled state's token history has advanced past the prefill-
-  checkpoint snapshot, so it is never true. `SaveState`/`LoadState` (runtime.cpp ~:778/~:826)
-  are plain bulk `hipMemcpyAsync` over the KV valid region (SWA ring-wrap split ≤2 blocks).
+- Pre-fix behavior: the snapshot-restore path took the SLOW `RestoreOrFork` branch
+  (text_runner.cpp ~:553, "state diverged") on every repeated prompt: it replayed ALL
+  snapshot tokens through `Runtime::Forward` = full prefill recompute. The FAST branch
+  (~:529; bulk `LoadState` + `LoadRing` + `RestoreLogits`, <1 s for ~344 MB KV) required
+  `rows_valid = (s.tokens == snap->tokens)`, but the pooled state's token history had
+  advanced past the prefill-checkpoint snapshot, so it was never true. `SaveState`/
+  `LoadState` (runtime.cpp ~:778/~:826) are plain bulk `hipMemcpyAsync` over the KV valid
+  region (SWA ring-wrap split ≤2 blocks).
 - Evidence: `cache_restore_ms` ≈ full prefill for repeated prompts (3232-tok: hit-restore
   8130–8180 ms ≈ miss 7729–8194 ms; 201-tok chat: hit 650 ms ≈ miss 642 ms; slope ~2.47
   ms/token = prefill rate both). Server reports `cache=memory`/`cached_tokens=N` while
   recomputing. E5 verified only live-hit multi-turn reuse (turn-2 prefills 26/249) and never
   measured this path, so the replay cost went unseen since 12-21.
-- Impact: ~10–100× TTFT overhead on repeated/conversational prompts; NO effect on decode
-  tok/s or cold prefill. muse_ab tps excludes TTFT, so headline metrics are unaffected.
+- Impact (pre-fix): ~10–100× TTFT overhead on repeated/conversational prompts; NO effect on
+  decode tok/s or cold prefill. muse_ab tps excludes TTFT, so headline metrics are
+  unaffected.
+- **Fix — IMPLEMENTED + verified (Option B, commit `ef10eebff`, pushed).** `RestoreOrFork`
+  now restores UNCONDITIONALLY: `LoadState(snap->state, snap->tokens.size())` + `LoadRing` +
+  `RestoreLogits`, then `s.tokens = snap->tokens` and a new
+  `State::set_position(snap->tokens.size())`. The dead `rows_valid`-gated fast path AND the
+  full re-prefill replay path are both
+  DELETED. Measured: `cache_restore_ms` 18.7/26.7 ms (0.11–0.15 ms/token bulk copy) vs the
+  old ~2.47 ms/token replay; `prefill_tokens=0`; cached TTFT 28/39 ms vs cold 397 ms ≈ 14×;
+  cold greedy SHA 4/4; restored output byte-identical; draft acceptance preserved
+  (15.4%/21.3% vs 14.6%/21.3%), so the stale-taps risk did NOT materialize. Headline tok/s
+  unchanged (prefill 389.7 / decode-greedy 20.3) — a restore/TTFT fix, not a kernel change.
 - Durable lesson: a cache that reports a hit while recomputing is worse than no cache —
-  verify restore ACTUALLY restores (measure `cache_restore_ms` vs a bulk-copy floor), not
-  just output identity. Fix + validation plan: NEXT_RUN_BACKLOG **T0** (execution-ready).
+  validate a cache-restore fix by measuring `cache_restore_ms` against a **bulk-copy floor**
+  AND `prefill_tokens == 0`, not just output identity: a replay path returns identical bytes
+  while costing a full prefill, so identity alone cannot see it. Root cause to remember — a
+  guard that compares the pooled state's token history against the checkpoint prefix is never
+  true once the state has served a turn; restore must OVERWRITE from the snapshot, not
+  conditionally reuse whatever the state happens to already hold. See NEXT_RUN_BACKLOG **T0**
+  (DONE).
 
 ## AMD runtime notes
 

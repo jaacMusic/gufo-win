@@ -35,7 +35,10 @@ port 8901, same model/drafter/flags as above. Greedy SHA gate `muse_greedy_fix.p
 
 Baseline is sound and reproducible across sessions/builds (within noise). Server-log draft
 acceptance: greedy-4k 20.9%, effort-low 40.9%, effort-xhigh 32.2%, prod-sampling 33.1%.
-No experiments run this session (investigation only) — see CURRENT_STATE.md / NEXT_RUN_BACKLOG T0.
+No tok/s experiments ran during the baseline re-validation itself; the session's one
+experiment came after it — **T0 continuation-cache `LoadState` restore** (EXP-2 below,
+commit `ef10eebff`): headline tok/s **UNCHANGED**, cached TTFT ~14× faster. See
+CURRENT_STATE.md / NEXT_RUN_BACKLOG T0 (now DONE).
 
 ## Session baseline (2026-12-21, build HEAD 53d491a76, Muse code == 37a90bc47)
 
@@ -55,6 +58,26 @@ Baseline is sound. Any experiment must beat these medians beyond noise (≥~3%
 on decode/prefill, interleaved A/B when drift is suspected).
 
 ## Experiment measurements (newest first)
+
+### EXP-2 (T0) continuation-cache `LoadState` restore — SUCCESS (kept), 2026-12-28
+
+Commit `ef10eebff` (pushed). `RestoreOrFork` now restores the KV blob unconditionally via
+`LoadState`+`LoadRing`+`RestoreLogits` (+`set_position`) instead of replaying every snapshot
+token through the trunk. Rig: `%TEMP%\opencode\muse_multiturn.py` (repeated-prompt gate,
+`muse_multiturn_t0fix.json`) + `muse_greedy_fix.py` (cold SHA gate). Headline tok/s is
+**unchanged** — this is a TTFT fix and muse_ab tps excludes TTFT.
+
+| metric | before (re-prefill replay) | after (`LoadState` restore) |
+|---|---|---|
+| `cache_restore_ms` | ~2.47 ms/token (8.1 s @ 3.2K) | **18.7 / 26.7 ms** = 0.11–0.15 ms/token |
+| `prefill_tokens` | full snapshot | **0** (re-prefill eliminated) |
+| TTFT | cold 397 ms | cached **28 / 39 ms** ≈ **14× faster** |
+| restored output | — | **byte-identical** (IDENTITY OK) |
+| draft acceptance | 14.6% / 21.3% | 15.4% / 21.3% (preserved) |
+| cold greedy SHA gate | 4/4 | **4/4** (no regression) |
+
+Verdict: SUCCESS — kept. Gate 3 (`muse_ab.py` A/B) not run: the fix does not touch decode
+and acceptance held, so the stale-taps risk did not materialize. See OPTIMIZATION_LOG.md.
 
 ### EXP-1 always-full draft width — FAILURE (reverted), 2026-12-21
 

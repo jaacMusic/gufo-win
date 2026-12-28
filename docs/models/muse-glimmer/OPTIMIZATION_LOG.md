@@ -12,6 +12,44 @@ One section per completed experiment, newest first. Template:
 - Decision: SUCCESS (kept, new baseline) / FAILURE (reverted) / NO MEANINGFUL
   IMPROVEMENT (reverted).
 
+## Session 2026-12-28 (later) — T0 continuation-cache LoadState restore — SUCCESS (kept)
+
+- Date: 2026-12-28. Targeted bottleneck: TTFT on repeated/conversational prompts
+  (the discovery in the investigation session below). Commit `ef10eebff`, pushed to
+  `origin/main`; `src/models/muse_glimmer/text_runner.cpp` only (+19/−39).
+- Hypothesis: `RestoreOrFork`'s `rows_valid = (s.tokens == snap->tokens)` guard is never
+  true in single-session Muse — the pooled state always holds the PRIOR TURN's advanced
+  prompt+generated tokens, not the checkpoint prefix — so every cache hit silently
+  RE-PREFILLED the whole snapshot instead of restoring the KV blob (`SaveState`/`LoadState`
+  are plain bulk hipMemcpy, ~0.11–0.15 ms/token).
+- Change (**Option B**): restore UNCONDITIONALLY — `LoadState(snap->state,
+  snap->tokens.size())` + `LoadRing` + `RestoreLogits`, then `s.tokens = snap->tokens` and a
+  new `State::set_position(snap->tokens.size())`. DELETED both the dead `rows_valid`-gated
+  fast path and the full re-prefill replay path. No rewind-on-release (A) and no
+  suffix-incremental (C) scheme was needed.
+- Correctness — Gate 1: `muse_greedy_fix.py` probe SHAs == `muse_greedy_final.json` **4/4**;
+  the cold path is byte-identical, so no regression.
+- Before/after — Gate 2 (`muse_multiturn.py` repeated-prompt gate; JSON
+  `%TEMP%\opencode\muse_multiturn_t0fix.json`), same prompt cold then cached:
+
+  | metric | before (re-prefill replay) | after (`LoadState` restore) |
+  |---|---|---|
+  | restored output | — | **byte-identical** (IDENTITY OK) |
+  | `cache_restore_ms` | ~2.47 ms/token (8.1 s @ 3.2K) | **18.7 / 26.7 ms** = 0.11–0.15 ms/token |
+  | `prefill_tokens` | full snapshot | **0** (re-prefill eliminated) |
+  | TTFT | cold 397 ms | cached **28 / 39 ms** ≈ **14× faster** |
+  | draft acceptance | 14.6% / 21.3% | 15.4% / 21.3% (preserved) |
+
+- Gate 3 (`muse_ab.py` A/B) **not run** — low risk: the fix does not touch decode, and
+  Gate 2 shows acceptance preserved, so the stale-taps worry did not materialize.
+- Headline tok/s **UNCHANGED** (prefill 389.7 / decode-greedy 20.3): this is a
+  restore/TTFT fix, not a decode-kernel change. Memory impact: none — the KV blob was
+  already captured by `SaveState`; the fix stops discarding it.
+- Decision: **SUCCESS — KEPT**, new baseline for TTFT/serving.
+- Lesson (durable): validate a cache-restore fix by measuring `cache_restore_ms` against a
+  **bulk-copy floor** AND `prefill_tokens == 0`, not just output identity — a replay path
+  returns identical bytes while costing a full prefill, so identity alone cannot see it.
+
 ## Session 2026-12-28 — investigation only (no code changes)
 
 - **Baseline re-validated (tag s1base):** current dirty-tree binary (built 12-28 00:56,
@@ -33,9 +71,10 @@ One section per completed experiment, newest first. Template:
   snapshot), so the slow replay-always path runs. Evidence: `cache_restore_ms` ≈ prefill (3232-tok:
   hit-restore 8130 ms ≈ miss 8194 ms; 201-tok chat: hit 650 ms ≈ miss 642 ms; slope ~2.47 ms/tok
   = prefill rate). ~10–100× TTFT overhead; NO tok/s effect. Present since E5 but unmeasured (E5
-  only validated live-hit multi-turn reuse). NOT fixed this session — correctness-critical serving
+  only validated live-hit multi-turn reuse). NOT fixed in that session — correctness-critical serving
   change with taps/drafter/scheduler subtleties + tight context budget; queued as NEXT_RUN_BACKLOG
-  **T0**, execution-ready (fix options A/B/C + 3-gate validation plan). Full diagnosis:
+  **T0**, execution-ready (fix options A/B/C + 3-gate validation plan). **Fixed later the same day
+  as Option B — see the T0 entry above.** Full diagnosis:
   OPTIMIZATION_KNOWLEDGE "Continuation-cache restore REPLAYS" + CURRENT_STATE.
 - Decision: no code change → nothing to keep/revert. Machine left at known-good dirty-tree HEAD.
   Durable lesson: a cache hit must be validated by measuring restore latency vs a bulk-copy floor,

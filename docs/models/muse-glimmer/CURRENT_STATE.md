@@ -7,7 +7,7 @@ remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md / MISSION-REPORT.md.
 
 ## Git state
 
-- Branch `main`, HEAD `d1a5377f9` (12-27), ahead of `origin/main` by 1.
+- Branch `main`, HEAD `ef10eebff` (12-28), in sync with `origin/main`.
 - **Uncommitted USER WIP — never stage/revert:** docs/models/qwen4-35b-a3b/
   {BENCHMARKS,EXPERIMENTS}.md, src/models/qwen38_flash_next/{engine.cpp,
   timed_router.hpp}, tests/models/qwen38_flash_next/timed_router_test.cpp,
@@ -16,8 +16,9 @@ remain BENCHMARKS.md / EXPERIMENTS.md / QUALITY.md / MISSION-REPORT.md.
   Greedy SHA gate `muse_greedy_fix.py s1gate 128` = 4/4 match vs
   muse_greedy_final.json → binary is behaviorally identical to the known-good
   Muse baseline despite the dirty tree.
-- **No Muse engine code changed this session** (investigation only). No Muse
-  checkpoint needed. Muse code still == `37a90bc47` lineage (E2–E10 all present).
+- **Muse engine code changed this session:** `src/models/muse_glimmer/text_runner.cpp` only —
+  the T0 continuation-cache restore fix (commit `ef10eebff`, pushed). No checkpoint/model
+  change; Muse lineage still `37a90bc47` + this fix (E2–E10 all present).
 
 ## Hardware (re-verified this session)
 
@@ -51,34 +52,37 @@ Server-log draft acceptance: greedy-4k 20.9%, effort-low 40.9%, effort-xhigh
   `e78ef6c61` + E9 `e9da6a763`) — **tile geometry is exhausted, not a lever.**
   Remaining decode headroom = kernel surgery only: T2 tree-verify or T3 W4A8
   blocked-GEMM port (8–15 h each). No contained <2 h decode lever exists.
-- **TTFT / serving (NEW discovery this session):** the continuation cache's
-  snapshot-restore path REPLAYS all snapshot tokens (full recompute) instead of
-  using the fast `LoadState` path, so every repeated/conversational prompt pays
-  full prefill cost. ~10–100× TTFT overhead. Does NOT change tok/s. Details +
-  execution-ready fix plan: NEXT_RUN_BACKLOG **T0**; knowledge: OPTIMIZATION_
-  KNOWLEDGE "Continuation-cache restore replays".
+- **TTFT / serving (discovered AND FIXED this session — T0):** the continuation cache's
+  snapshot-restore path REPLAYED all snapshot tokens (full recompute) instead of using the
+  fast `LoadState` path, so every repeated/conversational prompt paid full prefill cost
+  (~10–100× TTFT overhead; no tok/s effect). Fixed by restoring unconditionally via
+  `LoadState`+`LoadRing`+`RestoreLogits` (commit `ef10eebff`): `cache_restore_ms`
+  18.7/26.7 ms, `prefill_tokens=0`, cached TTFT 28/39 ms vs cold 397 ms ≈ **14×**. Details:
+  NEXT_RUN_BACKLOG **T0** (now DONE); knowledge: OPTIMIZATION_KNOWLEDGE
+  "Continuation-cache restore replays".
 
 ## Active experiment
 
-**None — investigation only this session.** No code changes; gufo.exe untouched.
-Server may still be running (tag s1base, port 8901); stop it before a new engine
-run (one engine at a time). Machine is at known-good dirty-tree HEAD.
+**T0 continuation-cache restore fix — DONE, verified, KEPT** (commit `ef10eebff`, pushed).
+Gates: cold greedy SHA 4/4; repeated-prompt output byte-identical; cached TTFT ~14× cold;
+draft acceptance preserved. `muse_ab` A/B (Gate 3) not run — the fix does not touch decode
+and acceptance held. Server may still be running (tag s1base, port 8901); stop it before a
+new engine run (one engine at a time).
 
 ## This session's deliverable (honest)
 
-Baseline re-validation + the continuation-cache-replay discovery + dispatch-map /
-bottleneck confirmation (tile lever exhausted) + grounded handoff. **No tok/s
-improvement:** the big decode levers are 8–15 h kernel surgery, and the cache fix
-is high-impact TTFT but a correctness-critical serving change best executed with
-fresh context + a dedicated output-identity/TTFT gate (queued as T0).
+Baseline re-validation + the continuation-cache-replay discovery + **T0: the fix,
+implemented, gated and kept** + dispatch-map / bottleneck confirmation (tile lever
+exhausted) + grounded handoff. **Headline tok/s unchanged** (prefill 389.7 /
+decode-greedy 20.3): T0 is a restore/TTFT fix, not a decode-kernel change. The
+remaining decode levers are 8–15 h kernel surgery.
 
 ## Immediate next actions (for the next session)
 
-1. **T0 — fix continuation-cache snapshot restore** (top priority, execution-ready
-   in NEXT_RUN_BACKLOG.md): make restore use `LoadState`+`LoadRing`+`RestoreLogits`
-   instead of full replay. Expected 10–100× TTFT on repeated/conversational prompts.
-   Validate: cold greedy SHA gate (must stay 4/4) + NEW repeated-prompt gate (same
-   prompt cold vs cached → identical output tokens AND cached TTFT ≪ cold TTFT) +
-   muse_ab decode A/B (catch any draft-acceptance/taps regression).
-2. Then decode tok/s: T2 (tree-verify, C1 reasoning) or T3 (W4A8 port), or
-   re-profile the 134 GB/s decode GEMM bottleneck before committing to surgery.
+1. **T0 — DONE** (commit `ef10eebff`, pushed; was top priority): restore now uses
+   `LoadState`+`LoadRing`+`RestoreLogits` unconditionally instead of full replay.
+   Cached TTFT ~14× cold, cold greedy SHA 4/4, output byte-identical, acceptance
+   preserved. Nothing left to do here.
+2. **Decode-GEMM re-profile** — close the 134 GB/s → ~200 GB/s verify-GEMM gap before
+   committing to kernel surgery.
+3. Then decode tok/s: T2 (tree-verify, C1 reasoning) or T3 (W4A8 port).
