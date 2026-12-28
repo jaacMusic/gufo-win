@@ -6,6 +6,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -453,12 +454,14 @@ ContinuationCache::Lease ContinuationCache::Acquire(
 
       std::size_t restored_snapshot_bytes = 0;
       double restore_ms = 0.0;
+      bool restoring = false;
       try {
         if (needs_invalidation)
           entry.state->Invalidate();
         if (prepare_state)
           prepare_state(*entry.state);
         if (cache_hit && impl_->snapshot_mode() && !live_hit) {
+          restoring = true;
           if (snapshot == nullptr) {
             throw std::runtime_error(
                 "continuation cache snapshot entry is empty");
@@ -473,9 +476,44 @@ ContinuationCache::Lease ContinuationCache::Acquire(
           restore_ms = std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - restore_start)
                            .count();
+          restoring = false;
         }
       } catch (...) {
         entry.state->Invalidate();
+        if (restoring) {
+          // A checkpoint this session cannot resume from is poisoned, not
+          // fatal: drop it so no peer restores it again, and serve this
+          // request cold instead of failing the turn.
+          std::string reason;
+          try {
+            throw;
+          } catch (const std::exception& e) {
+            reason = e.what();
+          } catch (...) {
+            reason = "unknown error";
+          }
+          {
+            const std::lock_guard<std::mutex> poison_lock(impl_->mutex);
+            auto& source_entry = *impl_->entries[source];
+            if (source_entry.snapshot != nullptr) {
+              impl_->retained_snapshot_bytes -= source_entry.snapshot_bytes;
+              source_entry.snapshot.reset();
+              source_entry.snapshot_bytes = 0;
+            }
+            source_entry.tokens.clear();
+            source_entry.input_identity.clear();
+            source_entry.stable_prefix_tokens = 0;
+            source_entry.valid = false;
+            entry.available = true;
+            entry.dirty = false;
+            entry.state_last_used = ++impl_->clock;
+          }
+          Logger::Warn("cache", "event=snapshot_restore_failed tokens=" +
+                                    std::to_string(cached_tokens) +
+                                    " error=" + reason);
+          impl_->condition.notify_one();
+          continue;
+        }
         {
           const std::lock_guard<std::mutex> failure_lock(impl_->mutex);
           entry.available = true;

@@ -833,7 +833,58 @@ void TestSharedPrefixBoundariesComeFromRetainedStates() {
          "a complete retained prefix is a hit, not a divergence point");
 }
 
+void TestPoisonedSnapshotRestoreDegradesToCold() {
+  using namespace gufo::server;
+  std::vector<std::size_t> invalidations(2);
+  std::size_t next_id = 0;
+  bool fail_restore = true;
+  ContinuationCache cache(
+      2, [&] { return std::make_unique<FakeState>(next_id++, &invalidations); },
+      {.restore =
+           [&fail_restore](ContinuationState& state,
+                           const ContinuationSnapshot& snapshot) {
+             if (fail_restore)
+               throw std::runtime_error(
+                   "snapshot positions do not fit this session");
+             dynamic_cast<FakeState&>(state).value =
+                 dynamic_cast<const FakeSnapshot&>(snapshot).value;
+           },
+       .capacity_bytes = [] { return 1024; },
+       .on_event = {}});
+  const std::vector<ContinuationToken> prompt{1, 2, 3};
+  {
+    auto root = cache.Acquire(prompt);
+    Expect(!root.cache_hit(), "the first turn is cold");
+    Expect(root.TryReserveSnapshot(sizeof(std::size_t), prompt.size()),
+           "root snapshot is admitted");
+    root.Commit(prompt, std::make_unique<FakeSnapshot>(7));
+  }
+  {
+    // A checkpoint the model cannot restore from is poisoned, not fatal: the
+    // turn is served cold and the snapshot leaves the cache, so no peer
+    // restores it again.
+    auto degraded = cache.Acquire(prompt);
+    Expect(!degraded.cache_hit() && degraded.cached_tokens() == 0,
+           "a failed restore degrades to a cold prefill");
+    Expect(invalidations[1] >= 1, "the poisoned target state is invalidated");
+    Expect(cache.retained_snapshot_bytes() == 0,
+           "the poisoned snapshot leaves no retained bytes");
+    fail_restore = false;
+    Expect(degraded.TryReserveSnapshot(sizeof(std::size_t), prompt.size()),
+           "a new checkpoint is admitted after degradation");
+    degraded.Commit(prompt, std::make_unique<FakeSnapshot>(8));
+  }
+  {
+    auto healthy = cache.Acquire(prompt);
+    Expect(healthy.cache_hit() && healthy.cached_tokens() == prompt.size(),
+           "the cache recovers with the new checkpoint");
+    Expect(dynamic_cast<FakeState&>(healthy.state()).value == 8,
+           "the new payload is restored");
+  }
+}
+
 int main() {
+  TestPoisonedSnapshotRestoreDegradesToCold();
   TestAppendedImagesReuseOnlyCompatiblePrefixes();
   TestImageIdentityIsolation();
   TestColdMissThenExactExtensionHit();

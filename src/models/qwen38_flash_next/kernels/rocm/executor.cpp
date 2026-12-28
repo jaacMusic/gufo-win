@@ -5545,11 +5545,28 @@ bool Executor::RestoreSnapshot(Session& session,
           session.index_capacity_ ||
       h.hidden_rows > h.position || h.hidden_rows > options_.max_speculative ||
       (h.has_mtp == 0 && (h.mtp_position != 0 || h.hidden_rows != 0))) {
-    AssignError(error_msg, "snapshot positions do not fit this session");
+    // Carry the header and session bounds: a poisoned checkpoint fails every
+    // restore of its prefix, and the values say which bound diverged.
+    AssignError(error_msg,
+                std::string("snapshot positions do not fit this session: ") +
+                    "position=" + std::to_string(h.position) +
+                    " blocks=" + std::to_string(h.blocks) +
+                    " max_blocks=" + std::to_string(max_blocks) +
+                    " mtp_position=" + std::to_string(h.mtp_position) +
+                    " mtp_blocks=" + std::to_string(h.mtp_blocks) +
+                    " hidden_rows=" + std::to_string(h.hidden_rows) +
+                    " image_count=" + std::to_string(h.image_count) +
+                    " context=" + std::to_string(session.max_context_) +
+                    " ring=" + std::to_string(session.index_capacity_) +
+                    " max_spec=" + std::to_string(options_.max_speculative));
     return false;
   }
   if (h.position - h.blocks * h.compress_ratio > session.index_capacity_) {
-    AssignError(error_msg, "unpooled indexer rows exceed the ring capacity");
+    AssignError(
+        error_msg,
+        std::string("unpooled indexer rows exceed the ring capacity: ") +
+            "rows=" + std::to_string(h.position - h.blocks * h.compress_ratio) +
+            " ring=" + std::to_string(session.index_capacity_));
     return false;
   }
   if (h.payload_bytes != payload.size() ||
