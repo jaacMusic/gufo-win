@@ -137,14 +137,25 @@ __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
 // kPinnedOrder writes the Q8_0 update as (dx * c), then one FMA with dw: the
 // order a caller's other W8A8 kernels pin, so its rows do not depend on which
 // kernel a pass width selects. Other instantiations keep fast-math's order.
+// Multi-matrix launch support: up to four row-major K-quant weight matrices
+// sharing the same K and batch, concatenated along the CTA row-tile axis so
+// small-M projections (e.g. k/v with M=256 = 2 tiles) share one full wave.
+struct MultiMatRows {
+  const void* w[4];
+  float* y[4];
+  unsigned m[4];
+  unsigned count;
+};
+
 template<int BM, int BN, int BK, int WM, int WN, core::GgmlType WType,
-         int WaveSize = 32, bool kPinnedOrder = false>
+         int WaveSize = 32, bool kPinnedOrder = false, bool kMultiMat = false>
 __launch_bounds__(WM * WN * WaveSize, 1) __global__
     void WKQuantA8BlockedWmmaGEMMKernel(const void* __restrict__ w,
                                         const void* __restrict__ x_blocks,
                                         float* __restrict__ y,
                                         std::size_t batch, std::size_t m,
-                                        std::size_t k) {
+                                        std::size_t k,
+                                        const MultiMatRows multi) {
   constexpr bool PerHalfScale =
       WType == core::GgmlType::kQ6_K || WType == core::GgmlType::kQ3_K;
   constexpr bool HasOffset =
@@ -209,6 +220,21 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
 
   unsigned row_tile = blockIdx.y;
   unsigned token_tile = blockIdx.x;
+  if constexpr (kMultiMat) {
+    static_assert(!kAffineWave64, "multi-matrix launch is 32-wide only");
+    unsigned first = 0;
+    for (unsigned i = 0; i < multi.count; ++i) {
+      const unsigned tiles = (multi.m[i] + BM - 1) / BM;
+      if (blockIdx.y < first + tiles) {
+        w = multi.w[i];
+        y = multi.y[i];
+        m = multi.m[i];
+        row_tile = blockIdx.y - first;
+        break;
+      }
+      first += tiles;
+    }
+  }
   if constexpr (kAffineWave64) {
     // Reuse each activation panel across up to eight neighboring row tiles.
     // The final group may contain fewer rows; every output tile still has

@@ -1447,10 +1447,12 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
     if (m >= (3 * k)) {
       WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 8, 1, WType>
-          <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+          <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k,
+                                     MultiMatRows{});
     } else {
       WKQuantA8BlockedWmmaGEMMKernel<kBM, 16, 4, 8, 1, WType>
-          <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+          <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k,
+                                     MultiMatRows{});
     }
     return;
   }
@@ -1465,7 +1467,8 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     constexpr int kBM = 128;
     const dim3 grid(1, static_cast<unsigned int>((m + kBM - 1) / kBM));
     WKQuantA8BlockedWmmaGEMMKernel<kBM, 32, 4, 8, 1, WType>
-        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k,
+                                   MultiMatRows{});
     return;
   }
   // opt-e10: batches 129-192 (prompt tails like a 3.2K prompt's 162-row
@@ -1485,7 +1488,8 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
     // needs, but measured far worse -- pp2048 464 -> 372 -- because four row
     // subtiles per wave hold twice the A-fragment and scale state.
     WKQuantA8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2, WType>
-        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+        <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k,
+                                   MultiMatRows{});
     return;
   }
   constexpr int kBM = 128;
@@ -1493,7 +1497,7 @@ void LaunchKQuantWmmaGEMMTyped(const void* w, const void* q8_1_x, float* y,
   const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
                   static_cast<unsigned int>((m + kBM - 1) / kBM));
   WKQuantA8BlockedWmmaGEMMKernel<kBM, kBN, 4, 8, 1, WType>
-      <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+      <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k, MultiMatRows{});
 }
 
 void LaunchKQuantWmmaGEMM(core::GgmlType type, const void* w,
@@ -1587,6 +1591,43 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
                     static_cast<unsigned int>((m + kBM - 1) / kBM));
     W8A8BlockedWmmaGEMMKernel<kBM, kBN, 4, 8, 1>
         <<<grid, 256, 0, stream>>>(w, q8_1_x, y, batch, m, k);
+  }
+}
+
+void LaunchBatchedQuantGEMMPreQuantizedMulti(
+    core::GgmlType type, const void* const* ws, const void* q8_1_x,
+    float* const* ys, const std::size_t* ms, std::size_t count,
+    std::size_t batch, std::size_t k, hipStream_t stream) {
+  if (count == 0) {
+    return;
+  }
+  // One launch only when every matrix shares the batch<=16 small-M 16-token
+  // tile; each matrix still gets its own weight/output pointers and rows.
+  bool shared = type == core::GgmlType::kQ4_K && count <= 4 && batch != 0 &&
+                batch <= 16 && k != 0;
+  std::size_t tiles = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    shared = shared && ms[i] != 0 && ms[i] < (3 * k);
+    tiles += (ms[i] + 127) / 128;
+  }
+  if (shared) {
+    MultiMatRows multi{};
+    multi.count = static_cast<unsigned>(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      multi.w[i] = ws[i];
+      multi.y[i] = ys[i];
+      multi.m[i] = static_cast<unsigned>(ms[i]);
+    }
+    const dim3 grid(1, static_cast<unsigned int>(tiles));
+    WKQuantA8BlockedWmmaGEMMKernel<128, 16, 4, 8, 1, core::GgmlType::kQ4_K,
+                                   32, false, true>
+        <<<grid, 256, 0, stream>>>(ws[0], q8_1_x, ys[0], batch, ms[0], k,
+                                   multi);
+    return;
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    LaunchBatchedQuantGEMMPreQuantized(type, ws[i], q8_1_x, ys[i], batch,
+                                       ms[i], k, stream);
   }
 }
 

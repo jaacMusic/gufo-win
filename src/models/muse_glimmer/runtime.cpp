@@ -604,10 +604,20 @@ bool Runtime::Forward(const std::int32_t* tokens, std::size_t n,
       // One activation quantization feeds q/k/v/gate: all four read the same
       // normed rows.
       pre_norm_quant(hc, w.attn_norm, q8_);
-      pre_gemm(w.q, q8_, q_, qdim, H);
-      pre_gemm(w.k, q8_, k_, kv_dim_, H);
-      pre_gemm(w.v, q8_, v_, kv_dim_, H);
-      pre_gemm(w.gate, q8_, gate_, qdim, H);
+      // k/v are m=256 (2 row tiles each): separate launches pay a ~140 us
+      // wave for 0.96 MB apiece. One merged launch shares the q/gate wave.
+      if (w.q.t == w.k.t && w.q.t == w.v.t && w.q.t == w.gate.t) {
+        const std::size_t ms[4] = {qdim, kv_dim_, kv_dim_, qdim};
+        const void* ws[4] = {w.q.p, w.k.p, w.v.p, w.gate.p};
+        float* ys[4] = {q_, k_, v_, gate_};
+        hip::LaunchBatchedQuantGEMMPreQuantizedMulti(w.q.t, ws, q8_, ys, ms, 4,
+                                                     n, H, stream_);
+      } else {
+        pre_gemm(w.q, q8_, q_, qdim, H);
+        pre_gemm(w.k, q8_, k_, kv_dim_, H);
+        pre_gemm(w.v, q8_, v_, kv_dim_, H);
+        pre_gemm(w.gate, q8_, gate_, qdim, H);
+      }
     } else {
       KRmsNorm32(hc, w.attn_norm, xn_, geo_.norm_epsilon,
                  static_cast<std::uint32_t>(n), H, stream_);

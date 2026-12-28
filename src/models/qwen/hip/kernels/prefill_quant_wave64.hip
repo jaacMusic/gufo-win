@@ -17,7 +17,7 @@ bool TryLaunchQuantPrefillWave64(core::GgmlType type, const void* w,
         Type == core::GgmlType::kQ8_0 || Type == core::GgmlType::kIQ4_XS;
     WKQuantA8BlockedWmmaGEMMKernel<128, 128, 2, square ? 2 : 4, square ? 2 : 1,
                                    Type, 64>
-        <<<grid, 256, 0, stream>>>(w, x, y, batch, m, k);
+        <<<grid, 256, 0, stream>>>(w, x, y, batch, m, k, MultiMatRows{});
   };
   switch (type) {
     case core::GgmlType::kQ4_K:

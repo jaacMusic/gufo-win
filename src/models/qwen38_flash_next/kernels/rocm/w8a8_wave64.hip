@@ -12,7 +12,8 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
   // whether its pass reached 1,024 rows (projection_ops_test).
   gufo::hip::WKQuantA8BlockedWmmaGEMMKernel<128, 128, 2, 4, 1,
                                             core::GgmlType::kQ8_0, 64, true>
-      <<<grid, 256, 0, stream>>>(w, x_tiled, out, batch, m, k);
+      <<<grid, 256, 0, stream>>>(w, x_tiled, out, batch, m, k,
+                                 gufo::hip::MultiMatRows{});
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

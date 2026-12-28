@@ -408,10 +408,23 @@ bool DFlash::Draft(std::uint32_t anchor, std::uint32_t count,
       return false;
     dk::LaunchDFlashGroupedDynamicConv(sc->xn, sc->dyn, l->attn_conv_base,
                                        sc->conv, b, H, conv_k_, conv_g_, 0, s_);
-    if (!Gemm(l->q, sc->conv, sc->q, qd, R, H, error) ||
-        !Gemm(l->k, sc->conv, sc->k, kvd, R, H, error) ||
-        !Gemm(l->v, sc->conv, sc->v, kvd, R, H, error))
+    if (l->q.t == core::GgmlType::kQ4_K && l->k.t == core::GgmlType::kQ4_K &&
+        l->v.t == core::GgmlType::kQ4_K) {
+      // q/k/v share conv and K; k/v are m=256 (2 row tiles) so one merged
+      // launch fills the wave instead of 3 serialized launches per layer.
+      hip::LaunchQuantizeActivationQ8_1FromFp32(sc->conv, sc->aq, R, H, s_);
+      const std::size_t ms[3] = {qd, kvd, kvd};
+      const void* ws[3] = {l->q.p, l->k.p, l->v.p};
+      float* ys[3] = {sc->q, sc->k, sc->v};
+      hip::LaunchBatchedQuantGEMMPreQuantizedMulti(l->q.t, ws, sc->aq, ys, ms,
+                                                   3, R, H, s_);
+      if (!Ok(hipGetLastError(), "DFlash qkv GEMM", error))
+        return false;
+    } else if (!Gemm(l->q, sc->conv, sc->q, qd, R, H, error) ||
+               !Gemm(l->k, sc->conv, sc->k, kvd, R, H, error) ||
+               !Gemm(l->v, sc->conv, sc->v, kvd, R, H, error)) {
       return false;
+    }
     // A block is one bidirectional position: every row shares the anchor's.
     KDfQkNormRope(sc->q, sc->k, l->q_norm, l->k_norm, rope_inv_, eps_, injected,
                   1, b, heads_, kv_heads_, head_dim_, s_);

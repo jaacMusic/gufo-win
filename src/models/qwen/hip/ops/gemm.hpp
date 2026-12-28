@@ -262,6 +262,14 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
                                         std::size_t k,
                                         hipStream_t stream = nullptr);
 
+/// Runs LaunchBatchedQuantGEMMPreQuantized for `count` row-major matrices
+/// sharing batch and K; batches with batch<=16 and m < 3k (Q4_K) merge into
+/// one CTA grid so small-M projections share a wave instead of each paying one.
+void LaunchBatchedQuantGEMMPreQuantizedMulti(
+    core::GgmlType type, const void* const* ws, const void* q8_1_x,
+    float* const* ys, const std::size_t* ms, std::size_t count,
+    std::size_t batch, std::size_t k, hipStream_t stream = nullptr);
+
 /// Directly computes dual GEMM:
 ///   Y_gate[B, M] = X_q8_1[B, K] * W_gate[M, K]^T
 ///   Y_up[B, M]   = X_q8_1[B, K] * W_up[M, K]^T
