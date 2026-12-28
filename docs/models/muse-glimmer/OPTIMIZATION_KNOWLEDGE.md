@@ -35,6 +35,26 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
   Per-bucket at rows=16: proj 44 GB/s (worst — k/v are m=256 → 2 CTAs), aout 105,
   ffn_gu 135, ffn_down 115, head 137. The old "134 GB/s" estimate was never
   measured; it matched the rows=5 / ffn_gu numbers.
+- **Post-EXP-4 state (multi-matrix small-M merge, kept):** verify q/k/v/gate are one
+  merged `<128,16,4,8,1>` launch (68 CTAs: q/gate 64 tiles + k/v 2 each) instead of
+  four serialized launches (`LaunchBatchedQuantGEMMPreQuantizedMulti`,
+  prefill_quant_gemm.hip). Clean `muse_ab.py 3 mproj2`: decode-greedy 24.0 (+18.2%
+  vs s1base), effort-low 45.5 (+21.7%), effort-xhigh 38.4 (+22.3%); ≈11 ms saved per
+  full-width round → verify GEMM ≈110 ms (~135 GB/s effective). Cold prefill
+  unchanged (~400–412). The remaining rate gap is the WMMA kernel itself
+  (135–147 GB/s on big-m buckets vs GEMV 187–213, hw ~240) — T4 territory.
+- **Drafter profile (EXP-4, temporary `GUFO_DPROF` hipEvent instrumentation in
+  `DFlash::Draft`, reverted; 47 rounds b=5, 84 b=16):** draft = 22.8 ms GPU at
+  b=16 / 18.7 ms at b=5. Medians b=16 (ms): head (sel_hidden + trunk lm_head
+  0.756 GB Q4_K) 5.51, ffn gate+up 5.83, ffn down 2.73, qkv 1.91, bidirectional
+  attention 3.34, o proj 0.61, conv proj + norms 1.38, selector 1.34, embed+norm
+  0.14; b=5: head 5.37, ffn gu 5.73, down 2.69, qkv 1.89, att 1.17, o 0.60,
+  conv/norm 1.40, sel 0.35, embed+norm 0.12. Drafter weight GEMMs ≈2.04 GB run at
+  the same 128–137 GB/s WMMA ceiling; the trunk lm_head re-run is 24% of draft;
+  attention + selector scale with width (+3.2 ms at b=16 vs b=5); drafter q/k/v
+  were 45 GB/s before EXP-4 merged them. Prefill is GEMM-compute-bound (~21 TFLOPS
+  effective on the WMMA kernel; weight-read floor ~0.25 s vs ~8.3 s actual), same
+  T4 lever, no separate per-kernel leak found.
 - **The gap is kernel throughput, not launch gaps or attention:** the same
   matrices stream at 187–213 GB/s through the rows=1 GEMV kernel
   (`Q8KBlockGEMVKernel_2Rows`, 128 threads, launch_bounds(…,4), no smem) vs
@@ -79,7 +99,8 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
 - Prefill: chunk 1024 + WMMA attention to n≥2 + tail routing captured most of
   the easy win; chunk 2048 blocked by per-session state admission budget.
 
-- **Dispatch map (verified from source 2026-12-28; batch 9–16 fixed by EXP-3):**
+- **Dispatch map (verified from source 2026-12-28; batch 9–16 fixed by EXP-3,
+  multi-matrix merge added by EXP-4):**
   `hip::LaunchBatchedQuantGEMMPreQuantized`
   (src/models/qwen/hip/kernels/prefill_quant_gemm.hip:1532) → for Q4_K →
   `LaunchKQuantWmmaGEMMTyped` (:1440). **batch≤16: BN=16 `<128,16,4,8,1>` if m<3k
@@ -94,6 +115,11 @@ experiments complete; do not duplicate EXPERIMENTS.md rows (link them).
   (prefill_quant_wave64.hip:6) needs batch≥96 → does NOT intercept small batches.
   Verify batches (5–16) route via the first branch now; the remaining verify-GEMM
   rate (135–147 GB/s vs GEMV 187–213) is kernel throughput, NOT tile geometry.
+  EXP-4 adds `LaunchBatchedQuantGEMMPreQuantizedMulti` (same file, before
+  `LaunchBatchedDualQuantGEMMPreQuantized`): up to 4 Q4_K matrices sharing batch≤16
+  and m<3k run as one grid with `WKQuantA8BlockedWmmaGEMMKernel<..., kMultiMat=true>`
+  (`MultiMatRows` maps `blockIdx.y` across row-tile spans); used by Muse verify
+  q/k/v/gate and DFlash q/k/v. Wave64/prefill paths untouched.
 
 ### Continuation-cache restore REPLAYED instead of LoadState (discovered + FIXED 2026-12-28, commit ef10eebff)
 

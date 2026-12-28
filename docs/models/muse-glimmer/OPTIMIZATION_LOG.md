@@ -12,6 +12,64 @@ One section per completed experiment, newest first. Template:
 - Decision: SUCCESS (kept, new baseline) / FAILURE (reverted) / NO MEANINGFUL
   IMPROVEMENT (reverted).
 
+## Session 2026-12-28 (late follow-up) — EXP-4 multi-matrix small-M projections + drafter profile — SUCCESS (kept)
+
+- Date: 2026-12-28 ~15:30. Three ranked follow-ups to EXP-3: (1) retest
+  always-full-width, (2) merge the small-M projection launches, (3) profile the
+  drafter and prefill.
+- **(1) Always-full-width — REJECTED (reverted):** `want = MaxDrafts()` always
+  in `text_runner.cpp`, SHA 4/4; `muse_ab.py 3 full1`: decode-greedy 22.1,
+  effort-low 42.0, effort-xhigh 34.7, prod 38.9 vs EXP-3 22.2 / 41.8 / 35.3 —
+  flat. Server log: prose acceptance drops to 19.9 / 16.5 / 17.4% at 15 drafts
+  (vs ~21% at 4 drafts), so wider drafts buy nothing on prose. Adaptive shrink
+  kept.
+- **(2) Multi-matrix projection launch — KEPT:** post-EXP-3 proj still ran at
+  ~44 GB/s because attn_k/v are m=256 = 2 row tiles (2 CTAs on 40 CUs), q/gate
+  m=4096 = 32 CTAs: 4 serialized launches per layer × 52.
+  `MultiMatRows` (up to 4 w/y/m pointers) added as kernel arg, opt-in template
+  bool `kMultiMat` remaps `blockIdx.y` across the concatenated row-tile spans
+  (`prefill_quant_gemm.hpp`). New `LaunchBatchedQuantGEMMPreQuantizedMulti`
+  (`prefill_quant_gemm.hip`, declared in ops/gemm.hpp) merges into one
+  `<128,16,4,8,1>` launch when all matrices are Q4_K, batch≤16 and m<3k
+  (q+k+v+gate = 68 CTAs, matching q/gate alone + k/v now in the same wave);
+  otherwise falls back per matrix. Muse verify q/k/v/gate and DFlash drafter
+  q/k/v now use it (same quantize + kernel sequence → bit-identical). Other
+  WMMA launch sites pass `MultiMatRows{}`.
+- Gates: greedy SHA 4/4 (`mproj1`, `mproj2`). `muse_ab.py 3 mproj1` (runtime
+  merge): decode-greedy 23.9 (best 27.3), effort-low 45.4, effort-xhigh 38.3,
+  prod 46.9. `muse_ab.py 3 mproj2` (+ drafter merge): 24.0 (best 26.8), 45.5,
+  38.4, prod 42.8. vs EXP-3 dfix1: +8.2% / +8.8% / +8.8% (≈11 ms of the ~147 ms
+  round; drafter merge ~1 ms, in noise). vs original s1base: decode-greedy
+  20.3→24.0 (+18.2%), effort-low 37.4→45.5 (+21.7%), effort-xhigh 31.4→38.4
+  (+22.3%). Cold prefill unchanged (~400–412 tok/s; the `muse_ab` prefill cell
+  remains the T0 cache hit).
+- **(3) Drafter profile** (temporary `GUFO_DPROF` hipEvent instrumentation in
+  `DFlash::Draft`, reverted; `%TEMP%\opencode\muse_serve_dprof2.err.log`, 47
+  rounds b=5 + 84 b=16; SHA 4/4 while instrumented). Medians (ms, layer sections
+  summed over the 5 drafter layers):
+
+  | section | b=16 | b=5 |
+  |---|---|---|
+  | head (sel_hidden + trunk lm_head 0.756 GB Q4_K) | 5.51 | 5.37 |
+  | ffn gate+up | 5.83 | 5.73 |
+  | ffn down | 2.73 | 2.69 |
+  | qkv | 1.91 | 1.89 |
+  | attention (bidirectional) | 3.34 | 1.17 |
+  | o projection | 0.61 | 0.60 |
+  | conv proj + attn/ffn norms | 1.38 | 1.40 |
+  | selector | 1.34 | 0.35 |
+  | embed + out norm | 0.14 | 0.12 |
+  | total | 22.8 | 18.7 |
+
+  Drafter weight GEMMs ≈2.04 GB at 128–137 GB/s (same WMMA ceiling); head
+  re-runs the trunk lm_head every draft round = 24% of draft; attention and
+  selector scale with width (+2.16 ms att, +1.0 ms sel at b=16 vs b=5); q/k/v
+  ran at 45 GB/s — fixed by (2). Prefill not instrumented: 3225 tokens = 4
+  chunk-1024 forwards, ~171 TFLOP GEMM in ~8.3 s ≈ 21 TFLOPS vs a 60 GB/240 ≈
+  0.25 s weight-read floor → prefill is GEMM-compute-bound on the same WMMA
+  kernel (T4 territory), not a separate per-kernel leak.
+- Decision: **SUCCESS — items (2) and (3) kept + documented; item (1) rejected.**
+
 ## Session 2026-12-28 (later still) — EXP-3 decode-GEMM re-profile + batch 9–16 tile fix — SUCCESS (kept)
 
 - Date: 2026-12-28 ~14:30. Targeted bottleneck: the documented "134 GB/s effective

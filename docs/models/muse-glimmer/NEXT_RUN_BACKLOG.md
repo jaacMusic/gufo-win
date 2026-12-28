@@ -13,10 +13,14 @@ replay); `prefill_tokens=0`; cold greedy SHA 4/4; restored output byte-identical
 acceptance preserved. Does NOT change decode tok/s or cold-prefill tok/s** — a TTFT/UX
 win, not a headline tok/s lever. **No longer a backlog item.** (Side effect: cached
 prompts now make the `muse_ab.py` prefill cell a ~30 ms cache hit — see EXP-3.)
-Decode-GEMM re-profile is DONE (EXP-3 below, batch 9–16 dispatch fix kept).
+Decode-GEMM re-profile is DONE (EXP-3 below, batch 9–16 dispatch fix kept);
+EXP-4 (multi-matrix small-M projection merge kept; drafter + prefill profile
+done; always-full-width retest rejected again) is below too — verify GEMM ≈110 ms
+at rows=16, decode-greedy 24.0 / effort-low 45.5 / effort-xhigh 38.4.
 Next priorities: **T4 blocked-W4A8 kernel port** (the remaining verified gap:
-104–147 GB/s GEMM vs 187–213 GEMV vs ~240 hw) or **T2 tree-verify** (highest
-accepted-tokens lever; 8–15 h kernel surgery); T3 re-evaluate first.
+135–147 GB/s GEMM vs 187–213 GEMV vs ~240 hw; also the prefill compute ceiling
+~21 TFLOPS) or **T2 tree-verify** (highest accepted-tokens lever; 8–15 h kernel
+surgery); T3 re-evaluate first.
 
 **Fix shipped:** `RestoreOrFork` (text_runner.cpp) now restores UNCONDITIONALLY —
 `LoadState(snap->state, snap->tokens.size())` + `LoadRing` + `RestoreLogits`, then
@@ -114,6 +118,32 @@ which is exactly why `rows_valid` never fired — so option (i) shipped: the new
 `State::set_position` setter. `Invalidate()`/`runtime->Reset()` stay off the restore path;
 `LoadState` still writes into live KV buffers.
 
+## EXP-4 — Multi-matrix small-M projection merge + drafter/prefill profile — DONE (2026-12-28, kept)
+
+**Three follow-ups to EXP-3; full tables in OPTIMIZATION_LOG / BENCHMARK_RESULTS EXP-4.**
+- Always-full-width retest: REJECTED again. `muse_ab.py 3 full1` decode-greedy 22.1 /
+  effort-low 42.0 / effort-xhigh 34.7 vs EXP-3 22.2 / 41.8 / 35.3; prose acceptance
+  drops 21%→17% at 15 drafts. Reverted; adaptive shrink kept.
+- **Multi-matrix projection launch (kept):** `MultiMatRows` + opt-in `kMultiMat`
+  in `WKQuantA8BlockedWmmaGEMMKernel`; new `LaunchBatchedQuantGEMMPreQuantizedMulti`
+  merges up to 4 Q4_K matrices (batch≤16, m<3k) into one `<128,16,4,8,1>` grid.
+  Muse verify q/k/v/gate = one launch (68 CTAs; k/v each were 2 CTAs / 2 CTAs per
+  40 CU wave); DFlash drafter q/k/v = one launch per layer. Greedy SHA 4/4.
+  `muse_ab.py 3 mproj1/mproj2`: decode-greedy **23.9/24.0**, effort-low
+  **45.4/45.5**, effort-xhigh **38.3/38.4**, prod 46.9/42.8. vs dfix1 +8.2/8.8/8.8%
+  (≈11 ms/round; verify GEMM ≈121→110 ms ≈135 GB/s). vs s1base: +18.2/21.7/22.3%.
+  Cold prefill unchanged (~400–412). Files: prefill_quant_gemm.{hpp,hip},
+  prefill_quant_wave64.hip, ops/gemm.hpp, qwen38 w8a8_wave64.hip, muse runtime.cpp,
+  muse dflash.cpp.
+- **Drafter profile (reverted instrumentation):** draft = 22.8 ms GPU at b=16 /
+  18.7 ms at b=5. Trunk lm_head re-run = 5.5 ms (24% of draft); ffn gu 5.8, down
+  2.7, qkv 1.9, attn 3.34 (b=16) vs 1.17 (b=5), selector 1.34 vs 0.35. Drafter
+  weight GEMMs ≈2.04 GB @ 128–137 GB/s (same WMMA ceiling).
+- **Prefill:** not instrumented (arithmetic: 4 chunk-1024 forwards ≈171 TFLOP GEMM
+  in ~8.3 s ≈21 TFLOPS; ~0.25 s weight-read floor) → compute-bound on the same
+  WMMA kernel; T4 covers it, no separate leak found.
+- **Done — no further action.** Next: T4 (kernel throughput) or T2 (tree verify).
+
 ## T0.5 / EXP-3 — Decode-GEMM re-profile + batch 9–16 tile fix — DONE (2026-12-28, kept)
 
 **Direct profile (temporary hipEvent instrumentation, reverted) replaced the old
@@ -169,14 +199,17 @@ the tree path actually ACTIVATES (worker transitions / acceptance histogram).
 compaction across SWA-ring/global pools. No tree infra exists in gufo. ~8–15 h
 kernel effort; do NOT sacrifice the linear path.
 
-**EXP-3 measured input (2026-12-28):** full-width verify is 152 ms GPU (GEMM 143 ms,
-104 GB/s) post-fix ≈130 ms (proj/aout/ffn_down 22–34% faster); rows=5 shrunk verify
-is 128 ms; draft ~21 ms. Rows 1→16 cost only ~1.6× in GEMM time (weight-stream bound
-for a 16-row tile), so a tree that fits the same 16 rows per verify pass pays ~the
-same verify as full-width linear and keeps the extra accepted tokens — but the
-draft+verify round is ~175 ms, so the tree must raise accepted tokens/round enough to
-beat that. The marginal cost of a row below 16 is near zero only while m<3k tiles run
-the 16-token tile (EXP-3 dispatch); ≥17 rows step up to the 32-token tile.
+**EXP-3/EXP-4 measured input (2026-12-28):** full-width verify was 152 ms GPU (GEMM
+143 ms, 104 GB/s); EXP-3 tile dispatch cut ≈22 ms and EXP-4 merged small-M projections
+cut ≈11 ms → ≈119 ms verify GPU (GEMM ≈110 ms, ~135 GB/s) at rows=16; rows=5 shrunk
+verify ≈128 ms pre-EXP-4 (proj merged too); draft ≈18–21 ms. Rows 1→16 cost only
+~1.6× in GEMM time (weight-stream bound for a 16-row tile), so a tree that fits the
+same 16 rows per verify pass pays ~the same verify as full-width linear and keeps
+the extra accepted tokens — but the draft+verify round is ~140–145 ms, so the tree
+must raise accepted tokens/round enough to beat that. The marginal cost of a row
+below 16 is near zero only while m<3k tiles run the 16-token tile (EXP-3 dispatch);
+≥17 rows step up to the 32-token tile. Drafter attention also scales with b=16 vs
+b=5 (+2.2 ms in the drafter), another reason tree width should stay ≤16 rows.
 
 **EXP-1 caveat (this session):** verify row count is NOT free at low acceptance —
 forcing full width (16 rows) on prose regressed decode-greedy -3.9%. The tree fits
@@ -268,12 +301,12 @@ via Exponential-Race, exact ZE / monotone MZE +15-35%).
 - Opportunity: +9–15% e2e est (E1 GEMM ceiling +12–20%), **pre-EXP-3 estimate**.
 - Files: runtime.cpp weight load path; quality study required.
 - Obstacles: +~13 GiB resident; requant error; load time.
-- **Re-check after EXP-3 (2026-12-28):** Q8_0 doubles weight bytes (14.9 → 29.8 GB
-  per verify round). Post-fix verify GEMM is ~121 ms at rows=16 and the current WMMA
-  kernel only streamed 135–147 GB/s — a Q8_0 pre-dequant path must stream ≥ ~246 GB/s
-  to break even on bytes (near the 240 GB/s hw ceiling) before any dequant-compute
-  savings, plus +13 GiB resident and a quality gate. Do NOT start with this unless
-  the Q8_0 batched GEMM is first micro-benched at ≥240 GB/s.
+- **Re-check after EXP-3/EXP-4 (2026-12-28):** Q8_0 doubles weight bytes (14.9 → 29.8
+  GB per verify round). Post-EXP-4 verify GEMM is ~110 ms at rows=16 and the current
+  WMMA kernel only streamed 135–147 GB/s — a Q8_0 pre-dequant path must stream
+  ≥ ~271 GB/s to break even on bytes (above the 240 GB/s hw ceiling) before any
+  dequant-compute savings, plus +13 GiB resident and a quality gate. Do NOT start
+  with this unless the Q8_0 batched GEMM is first micro-benched at ≥240 GB/s.
 - Next action: micro-bench the existing Q8_0 batched WMMA/GEMM at rows=16 on the
   verify shapes; only then decide.
 
@@ -286,13 +319,16 @@ via Exponential-Race, exact ZE / monotone MZE +15-35%).
   22.5 TMAC/s ≈82% ceiling, per-256-group `sum_256` sidecar) — see
   UNCONVENTIONAL_IDEAS idea #3 / OPTIMIZATION_KNOWLEDGE. Large kernel port, needs a
   quality gate (W4A8 alters FP rounding).
-- **Confirmed as the direct remaining lever by EXP-3 (2026-12-28):** current
-  batched Q4_K WMMA kernel streams at 135–147 GB/s (ffn_gu 135, head 137, ffn_down
-  115, aout 105, proj 44 — the last two small-m at 32/52 CTAs); the rows=1 GEMV
-  kernel hits 187–213 GB/s on the same matrices and hw ceiling is ~240. Kernel
-  surgery (or a low-occupancy-cost Q4_K batch kernel) is the 121 ms → ~70–85 ms
-  verify-GEMM path at full width (~+15–25% decode). GEMV's launch config is a known-good
-  reference (128 threads, launch_bounds(…,4), no smem staging).
+- **Confirmed as the direct remaining lever by EXP-3/EXP-4 (2026-12-28):** the
+  batched Q4_K WMMA kernel streams the big-M buckets at 135–147 GB/s even after
+  EXP-4 fixed the small-M dispatch (proj q/k/v/gate merged; ffn_down/aout 115/105
+  at 52 CTAs) and EXP-4's batch 9–16 tile fix; the rows=1 GEMV kernel hits 187–213
+  GB/s on the same matrices and hw ceiling is ~240. Drafter weight GEMMs and
+  prefill hit the same kernel ceiling (prefill ~21 TFLOPS effective, compute-bound).
+  Kernel surgery (or a low-occupancy-cost Q4_K batch kernel) is the ~110 ms →
+  ~65–80 ms verify-GEMM path at full width (~+20–30% decode; also lifts prefill
+  and draft). GEMV's launch config is a known-good reference (128 threads,
+  launch_bounds(…,4), no smem staging).
 - Next action: if pursued, scope the `w4a8_blocked` port for verify GEMM shapes;
   benchmark vs current Q8_1 batched GEMM at n≤17 before integrating.
 
@@ -307,3 +343,5 @@ via Exponential-Race, exact ZE / monotone MZE +15-35%).
 - Q4_K tile geometry retuning (prior E1): production tile best-in-class.
 - Always-full draft width (EXP-1, this session): regresses prose decode-greedy
   -3.9%; adaptive shrink-to-4 policy confirmed still beneficial. See OPTIMIZATION_LOG.
+  Re-tested after the EXP-3/EXP-4 speedups (EXP-4 `full1`): decode-greedy 22.1 vs
+  22.2, effort cells flat; prose acceptance 21%→17% at 15 drafts. Still rejected.

@@ -59,6 +59,61 @@ on decode/prefill, interleaved A/B when drift is suspected).
 
 ## Experiment measurements (newest first)
 
+### EXP-4 multi-matrix small-M projection launch + drafter/prefill profile — SUCCESS (kept), 2026-12-28
+
+Binary: `build/release/gufo.exe` rebuilt 2026-12-28 from HEAD `2c2562a55` (EXP-3) +
+EXP-4 edits: `MultiMatRows` / `kMultiMat` in `WKQuantA8BlockedWmmaGEMMKernel`,
+`LaunchBatchedQuantGEMMPreQuantizedMulti` (merges up to 4 Q4_K matrices with batch≤16
+and m<3k into one `<128,16,4,8,1>` grid), used by Muse verify q/k/v/gate (one launch,
+68 CTAs instead of 4) and DFlash drafter q/k/v (one launch per layer).
+
+1. Always-full-width retest — REJECTED (reverted). `text_runner.cpp` `want =
+   MaxDrafts()`, tag `full1`, greedy SHA 4/4, `muse_ab.py 3 full1`: decode-greedy
+   22.1 (best 25.1), effort-low 42.0, effort-xhigh 34.7, prod 38.9 vs EXP-3 dfix1
+   22.2 / 41.8 / 35.3 — flat. Server log: prose acceptance at 15 drafts 19.9 / 16.5
+   / 17.4% (vs ~21% at 4 drafts).
+2. Multi-matrix projection merge — KEPT. Greedy SHA 4/4 (`mproj1`, `mproj2`).
+   `muse_ab.py 3 mproj1` (runtime merge only): decode-greedy 23.9 (best 27.3),
+   effort-low 45.4, effort-xhigh 38.3, prod 46.9.
+   `muse_ab.py 3 mproj2` (+ drafter merge): 24.0 (best 26.8), 45.5, 38.4, prod 42.8
+   (prefill cell print ~15.9k tok/s is the T0 cache-hit artifact; cold prefill was
+   not re-run in this process — unchanged ~400–412 in the EXP-3 log).
+
+| cell | s1base med | EXP-3 dfix1 | EXP-4 mproj1 | EXP-4 mproj2 | vs s1base |
+|---|---|---|---|---|---|
+| decode-greedy 256 | 20.3 | 22.2 | 23.9 | **24.0** | +18.2% |
+| effort-low 512 | 37.4 | 41.8 | 45.4 | **45.5** | +21.7% |
+| effort-xhigh 512 | 31.4 | 35.3 | 38.3 | **38.4** | +22.3% |
+| prod-sampling 256 | 34.5 | 46.9 | 46.9 | 42.8 | acceptance variance |
+| cold prefill 3.2K | 389.7 | ~400–412 | — | — | unchanged |
+
+   EXP-3 → EXP-4 gain +8.2% / +8.8% / +8.8% ≈ 11 ms of the ~147 ms round; verify GEMM
+   ≈121 → ≈110 ms ≈135 GB/s effective at rows=16. Drafter merge adds ~1 ms (within
+   noise). Inferred post-EXP-4 round: draft ~19–21 + verify ~119 + accept ~0.5.
+3. Drafter profile (measurement only, temporary `GUFO_DPROF` hipEvent instrumentation
+   in `DFlash::Draft`, reverted; log `%TEMP%\opencode\muse_serve_dprof2.err.log`, 47
+   rounds b=5 + 84 b=16; SHA 4/4 while instrumented). Medians (ms, per-section sums
+   over the 5 drafter layers):
+
+| section | b=16 | b=5 |
+|---|---|---|
+| head (sel_hidden + trunk lm_head 0.756 GB Q4_K) | 5.51 | 5.37 |
+| ffn gate+up | 5.83 | 5.73 |
+| ffn down | 2.73 | 2.69 |
+| qkv | 1.91 | 1.89 |
+| attention (bidirectional) | 3.34 | 1.17 |
+| o projection | 0.61 | 0.60 |
+| conv proj + attn/ffn norms | 1.38 | 1.40 |
+| selector | 1.34 | 0.35 |
+| embed + out norm | 0.14 | 0.12 |
+| total | 22.8 | 18.7 |
+
+   Drafter weight GEMMs ≈2.04 GB at 128–137 GB/s (same WMMA ceiling); head is re-run
+   every draft round (24%); attention/selector scale with width (+3.2 ms at b=16).
+   Prefill not instrumented: 3225 tokens = 4 chunk-1024 forwards ≈171 TFLOP GEMM in
+   ~8.3 s ≈21 TFLOPS, weight-read floor ~0.25 s → GEMM-compute-bound on the same WMMA
+   kernel (T4 lever), no separate leak found. Verdict: SUCCESS — (2)+(3) kept.
+
 ### EXP-3 decode-GEMM re-profile + batch 9–16 tile dispatch — SUCCESS (kept), 2026-12-28
 
 Binary: `build/release/gufo.exe` rebuilt 2026-12-28 from HEAD `ef10eebff` + the one-line

@@ -51,11 +51,13 @@ starting point, kept for reference only.
 | multi-turn turn-2 prefill | full prompt | 26/249 tok (−89%) | new (E5) |
 | load time | ~24 s | ~24 s | — |
 
-**Re-baseline 2026-12-28 (T0 restore fix + EXP-3 batch 9–16 dispatch fix, kept):**
-`muse_ab.py 3 dfix1` medians: decode-greedy 256 **22.2** (best 24.2), effort-low 512
-**41.8**, effort-xhigh 512 **35.3**, prod-sampling 256 46.9 (sampling acceptance
-variance), cold prefill 3.2K ~400–412. 8K/16K prefill, TTFT and long-context cells
-were not re-measured. Greedy SHA gate 4/4. See BENCHMARK_RESULTS.md EXP-3.
+**Re-baseline 2026-12-28 (T0 restore fix + EXP-3 batch 9–16 dispatch + EXP-4
+multi-matrix projection merge, kept):** `muse_ab.py 3 mproj2` medians: decode-greedy
+256 **24.0** (best 26.8), effort-low 512 **45.5**, effort-xhigh 512 **38.4**,
+prod-sampling 256 42.8 (sampling acceptance variance), cold prefill 3.2K ~400–412
+(unchanged). vs the 12-20/21 baseline: decode-greedy +18%, effort-low +22%,
+effort-xhigh +22%. 8K/16K prefill, TTFT and long-context cells were not
+re-measured. Greedy SHA gate 4/4. See BENCHMARK_RESULTS.md EXP-3/EXP-4.
 
 † Machine-state artifact: the baseline session measured 23.3-23.4 on this cell while
 the identical pre-E6 binary measured 19.9 in a later session; interleaved same-machine
@@ -79,7 +81,12 @@ aout 105, ffn_gu 135, ffn_down 115, head 137 — the same weights stream at
 187–213 GB/s through the rows=1 GEMV kernel vs ~240 GB/s hw ceiling. The earlier
 "GEMM floor ~115 ms / 134 GB/s" was an estimate; EXP-3's `batch <= 16` dispatch
 fix (16-token tile for batches 9–16, m<3k) removed ~22 ms of it (full-width GEMM
-≈121 ms). Prior history: the 32-token WMMA tile (E6) cut verify from 193 ms; E7
+≈121 ms), and EXP-4's merged multi-matrix launch for verify q/k/v/gate (68 CTAs,
+k/v no longer 2-CTA launches) removed ~11 ms more → verify GEMM ≈110 ms (~135 GB/s),
+verify GPU ≈119 ms. Drafter (EXP-4 profile): ~19–23 ms GPU (b=5/b=16), of which
+trunk lm_head re-run 5.5 ms, ffn gate+up 5.8, down 2.7, attn 1.2–3.3, selector
+0.35–1.34; weight GEMMs ~2.04 GB at 128–137 GB/s (same WMMA ceiling). Prior
+history: the 32-token WMMA tile (E6) cut verify from 193 ms; E7
 moved verify attention onto the WMMA core (decode-greedy 16.8→20.2 t/s,
 long-ctx p8k 12.6→15.5 t/s); E9's 8x1 warp layout cut the small-batch GEMMs
 another 4–8% (decode-greedy →20.7, best 23.5); E10 routes 129–192-row tails to
