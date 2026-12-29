@@ -597,7 +597,8 @@ __global__ void HcCombineKernel(float* res, const float* block_out,
   if (gamma == nullptr) {
     return;
   }
-  ss = BlockSum(ss, shared);
+  // Keep the residual RMS reduction in source order across HIP compilers.
+  ss = BlockSum<true>(ss, shared);
   const float scale = rsqrtf(ss / static_cast<float>(hidden) + eps);
   const float* g = gamma + static_cast<std::size_t>(s) * hidden;
   for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
@@ -6613,7 +6614,8 @@ __launch_bounds__(kThreads) __global__
         ss = Materialize(ss + r[c] * r[c]);
       }
     }
-    ss = BlockSum(ss, shared);
+    // Keep the residual RMS reduction in source order across HIP compilers.
+    ss = BlockSum<true>(ss, shared);
     const float scale = rsqrtf(ss / static_cast<float>(hidden) + a.eps);
 #pragma unroll
     for (std::uint32_t c = 0; c < kHeld; ++c) {
