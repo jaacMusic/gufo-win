@@ -12,32 +12,48 @@ against AMD's TheRock ROCm — no WSL, no containers — and ships as a prebuilt
 zip you unpack and run. Port details live in
 [docs/WINDOWS.md](docs/WINDOWS.md).
 
-**Two models are confirmed and measured on this hardware:**
-Qwen3.8-Flash-Next (text and images) and Qwen4-35B-A3B (text), both with
-adaptive MTP speculative decoding. Everything else is documented under
+**Three models are confirmed and measured on this hardware:**
+Qwen3.8-Flash-Next (text and images), Qwen4-35B-A3B (text) and
+Muse-Glimmer-1.5-30B (text). Flash-Next and Qwen4 run adaptive MTP
+speculative decoding; Muse-Glimmer runs DFlash2. The launcher also serves
+Qwen3.8-27B and Qwen3.6-35B-A3B. Everything else is documented under
 [docs/models](docs/models/README.md) but not validated here.
 
 ## Headline results
 
 Every number below comes from this machine: Windows 11, AMD Strix Halo
 `gfx1151`, 128 GB unified memory with a 96 GB dedicated carve, greedy, direct
-`gufo bench`.
+`gufo bench` unless noted.
 
 ### Qwen4 35B-A3B
 
-`-p 2048 -n 128 -r 2`, UD-Q4_K_M plus the Q8_0 MTP sidecar, adaptive drafts
-(December 2026):
+Retained baseline (2026-12-27, release binary, `-p 2048 -n 128 -r 2`, greedy,
+two-shard `UD-Q4_K_XL` with the `Q5_K` MTP sidecar):
 
-| Context depth | Prefill (tok/s) | AR decode (tok/s) | MTP decode (tok/s) |
+| Arm | Prefill 2048 (tok/s) | Decode 128 (tok/s) | Load |
+| --- | ---: | ---: | ---: |
+| MTP | 2,969.6 ± 7.0 | 94.9 ± 0.5 | 10.7 s |
+| AR | 3,073.7 ± 5.2 | 63.1 ± 0.3 | 10.5 s |
+
+MTP decode gained +19% in the December frontier round. Drafters also route at
+runtime (v0.11.0): with MTP and DFlash2 both resident, `--speculative timed`
+times the two on real traffic, locks the cheaper one per text and re-measures
+when the locked side slips. Greedy bench on the release binary:
+
+| | MTP | DFlash2 | timed |
 | ---: | ---: | ---: | ---: |
-| 0 | 2,743 | 61.6 | 71.9 |
-| 8,192 | 1,982 | 58.6 | — |
-| 32,768 | 1,809 | 54.8 | — |
+| depth 0 | 96.7 ± 0.5 | 96.1 ± 0.5 | 96.5 |
+| depth 4096 | 174.2 | 190.9 | **186.3** |
 
-Over HTTP it loads in 13.4 s, decodes at 72.11 tok/s behind a 243 ms first
-token, and reaches 108.9 tok/s with the UD-Q4_K_XL weights and the Q5_K MTP
-sidecar. MTP at depth is left out because the bench filler is accepted almost
-every draft (176–183 tok/s).
+DFlash2 leads MTP by 8.5–9.6% at depth and the timed router captures it
+(+7.0% over MTP at 4096). Under sampled console serving it reaches 84.8 tok/s
+on a 4,718-token prose prompt against MTP-only's 54.2 (+56%), and its
+arbitration watchdog recovers a stale lock from 46.4 to 57.9 tok/s (+27.6%)
+with greedy output token-identical. Caveat: repeated-filler depth inflates
+absolute speculative acceptance (the filler, not the model), so only
+cross-arm comparisons are decision-grade. AR decode across context depth
+(`UD-Q4_K_M`, December 2026): 61.6 → 58.6 → 54.8 tok/s at 0 / 8,192 /
+32,768, prefill 2,743 → 1,809.
 
 ### Qwen3.8 Flash-Next
 
@@ -80,8 +96,8 @@ off (October 27, 2026; AR cells remeasured October 31):
 Prefill runs 0.4–3.4% ahead and model loading stays within 1%. Decode gains
 14–29% without speculation and 68% at depth 0 with MTP; from 16K both
 binaries copy the repeated prompt at 85–87 tok/s, so those two MTP cells
-measure copy speed rather than drafting. The short budget also keeps both
-binaries on the same greedy prefix.
+measure copy speed rather than drafting. The short budget keeps both binaries
+on the same greedy prefix.
 
 ## Models
 
@@ -128,14 +144,16 @@ Guides: [model](docs/models/qwen3.8-flash-next/README.md) ·
 
 | Model | Inference modes | Hugging Face weights |
 | --- | --- | --- |
-| Qwen4 35B-A3B | Q4, AR, MTP | Unsloth [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_M) · [MTP Q8_0](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187d937d87d799be9a10fa30732ee31432c/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf) |
+| Qwen4 35B-A3B | Q4, AR, MTP, DFlash2, timed | Unsloth [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_XL) (two shards) · [MTP Q5_K](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/MTP) · DFlash2 [Q4_K_M / Q8_0](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) |
 
 A hybrid recurrent (GDN) / QSA mixture-of-experts text model on the same
 `qwen4exp` executor as Flash-Next: 40 trunk layers (30 linear, 10 full
-attention), 256 experts with 8 active, about 35.2 GB across the two shards
-plus the MTP sidecar. Point the server at the first shard. The GGUF
-advertises a 1,048,576-token context; 262,144 is the verified launch and
-longer contexts were not tested.
+attention), 256 experts with 8 active, 34.1 GiB across the two `UD-Q4_K_XL`
+shards plus the MTP sidecar and an optional DFlash2 drafter. Point the server
+at the first shard. The GGUF advertises a 1,048,576-token context; 262,144 is
+the verified launch and longer contexts were not tested. One-shot fetchers
+live at the repo root: `fetch-qwen4-35b-ud-q4_k_xl.ps1` and
+`fetch-qwen4-35b-dflash2.ps1`.
 
 NPU prefill stays off for this model: its K=2048 rows pad to the pinned 2560
 kernel, so even two slices do not beat the GPU. Looped recurrent depth is
@@ -146,6 +164,32 @@ available through `--loop-adapter` and `--loop-passes`
 
 Guides: [model](docs/models/qwen4-35b-a3b/README.md) ·
 [benchmarks](docs/models/qwen4-35b-a3b/BENCHMARKS.md).
+
+### Muse-Glimmer-1.5-30B
+
+| Model | Inference modes | Hugging Face weights |
+| --- | --- | --- |
+| Muse-Glimmer-1.5-30B | Q4, AR, DFlash2 | [INT4 Q4_K trunk + DFlash-2 sidecar](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
+
+A dense 30B (52 layers, gated attention, QK-norm), not a mixture of experts.
+The 14.61 GiB INT4 Q4_K trunk with its DFlash-2 INT4 sidecar (15 drafts) is
+the measured config, and DFlash2 is the only speculative backend it serves.
+Medians of three exclusive rounds, greedy output SHA-gated 4/4:
+
+| Cell | Decode (tok/s) |
+| --- | ---: |
+| decode-greedy 256 | 24.0 |
+| effort-low 512 | 45.5 |
+| effort-xhigh 512 | 38.4 |
+
+Cold prefill is ~400–412 tok/s and unchanged by the decode work; the
+continuation cache makes a warm turn's TTFT 28–39 ms against 397 ms cold
+(~14×). Quality note: the INT4 pair reproduces 96.59% of QAT-exact greedy
+tokens; the `UD-Q4_K_XL` + Q8_0 drafter pair is the quality alternative
+(99.90%) and measured slower in every cell.
+
+Guides: [benchmarks](docs/models/muse-glimmer/BENCHMARKS.md) ·
+[quality](docs/models/muse-glimmer/QUALITY.md).
 
 ### Not validated on Windows
 
@@ -167,11 +211,12 @@ can round fused kernels differently
 1. **Reserve dedicated GPU memory** (AMD Software > Performance > Tuning >
    Variable Graphics Memory): **96 GB** runs Qwen3.8-Flash-Next at the full
    256K context and decode speed.
-2. **Download and unpack** the newest `gufo-windows-<date>.zip` from
-   [Releases](https://github.com/pixmaate/gufo/releases). `gufo.exe` carries
-   its ROCm, vcpkg and VC++ runtimes; it needs only a Strix Halo machine, a
-   current AMD driver and the models. Its `README.txt` lists the downloads.
-   Prefer building yourself? See [Build from source](#build-from-source).
+2. **Download and unpack** the newest `gufo-windows-v<version>.zip` from
+   [Releases](https://github.com/jaacMusic/gufo-win/releases). `gufo.exe`
+   carries its ROCm, vcpkg and VC++ runtimes; it needs only a Strix Halo
+   machine, a current AMD driver and the models. Its `README.txt` lists the
+   downloads. Prefer building yourself? See
+   [Build from source](#build-from-source).
 3. **Download the qualified Flash-Next files** with the Hugging Face CLI
    (`pip install -U huggingface_hub`) and start the server:
 
@@ -180,32 +225,34 @@ can round fused kernels differently
    run start.cmd
    ```
 
-   `start.cmd` lists the servable models it finds with their draft and vision
-   sidecars, number keys toggle features (speculative decoding, prompt lookup,
-   survival stopping, the Latin draft vocabulary, images, thinking, context,
-   network access) and Enter starts the server on `http://127.0.0.1:8080/v1`.
-   It serves OpenAI-compatible Chat Completions (text, images, tools,
-   streaming) and Responses (text, streaming), and sizes the context to your
-   dedicated carve — 131,072 by default on a 96 GB carve. The scriptable form
-   is `tools\windows\run-flash-next.ps1`, with the common variations
-   `-Think off`, `-Draft mtp3|off`, `-Context N` and `-Mode bench` (pp/tg at
-   depths 0..128K).
+   `start.cmd` lists the servable models it finds — Flash-Next, Qwen3.8-27B,
+   Qwen3.6-35B-A3B, Qwen4-35B-A3B or Muse-Glimmer, depending on what is on
+   disk — with their draft and vision sidecars, number keys toggle features
+   (speculative decoding, prompt lookup, survival stopping, the Latin draft
+   vocabulary, images, thinking, context, network access) and Enter starts
+   the server on `http://127.0.0.1:8888/v1`. It serves OpenAI-compatible Chat
+   Completions (text, images, tools, streaming) and Responses (text,
+   streaming), and sizes the context to your dedicated carve — 131,072 by
+   default on a 96 GB carve. The scriptable form is
+   `tools\windows\run-flash-next.ps1`, with the common variations `-Think
+   off`, `-Draft mtp3|off`, `-Context N` and `-Mode bench` (pp/tg at depths
+   0..128K).
 
 4. **Ask it something** from another terminal:
 
    ```powershell
-   curl.exe http://127.0.0.1:8080/v1/models   # the model id to use below
-   curl.exe http://127.0.0.1:8080/v1/chat/completions `
+   curl.exe http://127.0.0.1:8888/v1/models   # the model id to use below
+   curl.exe http://127.0.0.1:8888/v1/chat/completions `
      -H "Content-Type: application/json" `
      -d '{\"model\": \"<id from /v1/models>\", \"messages\": [{\"role\": \"user\", \"content\": \"Say something\"}]}'
    ```
 
    For Open WebUI, VS Code and OpenAI SDK clients, set the API base URL to
-   `http://127.0.0.1:8080/v1`. See the [API contract](docs/SERVER.md). A direct
-   `gufo serve llm --model ...` uses the model's native context unless you pass
-   `--context N`, and generates until EOS or the context is full; `--max-tokens
-   N` sets a default response limit that clients can override, and reasoning
-   tokens count toward it.
+   `http://127.0.0.1:8888/v1`. See the [API contract](docs/SERVER.md). A
+   direct `gufo serve llm --model ...` uses the model's native context unless
+   you pass `--context N`, and generates until EOS or the context is full;
+   `--max-tokens N` sets a default response limit that clients can override,
+   and reasoning tokens count toward it.
 
 ## Commands
 
@@ -232,13 +279,19 @@ Every `serve` subcommand also takes `-i/--host`, `-p/--port`, `-j/--sessions`,
 `--max-connections`, `--max-request-bytes`, `--api-key` and `-v/--verbose`.
 The `serve llm` flags worth knowing:
 
-- `--speculative mtp --mtp-model SIDECAR.gguf` — adaptive speculative
-  decoding; off on the CLI by default, on in `start.cmd`.
+- `--speculative mtp|dflash2|dspark|timed` with `--mtp-model`,
+  `--dflash-model` or `--dspark-model` — speculative decoding; off on the CLI
+  by default, on in `start.cmd`. `timed` (Qwen4-35B-A3B) keeps MTP and
+  DFlash2 resident and routes solo decode cycles between them by measured
+  cost; it is gated and default off.
 - `--spec-mode target` — keep the MTP state resident without drafting.
 - `--mtp-head-proxy on|off` — screen the draft head through a resident Q2_K
   copy and rescore the near-best rows exactly (default on).
 - `--prompt-lookup`, `--mtp-policy survival`, `--mtp-draft-vocab latin` — the
   three measured decoding options above.
+- `--lptune-model PATH`, `--lptune-strength N` — LPTune adapter for
+  Qwen4-35B-A3B; measured null on short local prompts, the benefit regime is
+  long agentic runs.
 - `--loop-adapter PATH`, `--loop-passes N`, `--loop-prompt-split` — looped
   recurrent depth.
 - `--context N`, `--max-tokens N`, `--cache-disk DIR` — context capacity,
@@ -260,8 +313,9 @@ and port internals in [docs/WINDOWS.md](docs/WINDOWS.md).
 | CMake 3.21+ and Ninja | `PATH` | |
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\windows\check.ps1   # what is missing, what fits, how to fix it
-powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1   # release -> build\release\gufo.exe
+powershell -ExecutionPolicy Bypass -File tools\windows\check.ps1          # what is missing, what fits, how to fix it
+powershell -ExecutionPolicy Bypass -File tools\windows\build.ps1          # release -> build\release\gufo.exe
+powershell -ExecutionPolicy Bypass -File tools\windows\rebuild-verify.ps1 # stop engine, rebuild, diagnose + bench, restart serve
 ```
 
 `build.ps1` imports the MSVC environment, configures with TheRock clang and

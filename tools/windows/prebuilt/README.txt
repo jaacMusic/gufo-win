@@ -3,7 +3,7 @@ Gufo for Windows - prebuilt
 
 A native Windows build of gufo (https://github.com/gufo-org/gufo), the ROCm
 inference engine for AMD Strix Halo, with an OpenAI-compatible server.
-Source and docs: https://github.com/pixmaate/gufo
+Source and docs: https://github.com/jaacMusic/gufo-win
 
 NEEDS
   - AMD Ryzen AI Max / Max+ (Strix Halo, Radeon 8060S / 8050S = gfx1151).
@@ -39,7 +39,7 @@ START
   English - about 5% faster, identical output.
   start.cmd -Last starts the previous choice again.
 
-  The server speaks the OpenAI API at http://127.0.0.1:8080/v1 (chat
+  The server speaks the OpenAI API at http://127.0.0.1:8888/v1 (chat
   completions with streaming, tools and images). Point any OpenAI-compatible
   client at it; the model name is shown when the server starts.
 
