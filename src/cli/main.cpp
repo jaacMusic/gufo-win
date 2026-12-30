@@ -11,6 +11,16 @@
 #include "src/cli/transcribe/transcribe.hpp"
 #include "src/cli/video/video.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifndef GUFO_VERSION
 #define GUFO_VERSION "development"
 #endif
@@ -162,9 +172,23 @@ int run(std::span<const char* const> args) {
   return 2;
 }
 
+// Windows runs windowless processes (a headless server) at reduced clocks;
+// inference opts out — mbufo measured speech 2x slower under it.
+void DisablePowerThrottling() {
+#if defined(_WIN32)
+  PROCESS_POWER_THROTTLING_STATE state{};
+  state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+  state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+  state.StateMask = 0;
+  (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                              &state, sizeof(state));
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  DisablePowerThrottling();
   const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
   return run(args);
 }
