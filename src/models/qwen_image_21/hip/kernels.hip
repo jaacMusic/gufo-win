@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -715,12 +716,30 @@ Runtime::Runtime(const Weights& weights)
   try {
     BlasCheck(hipblasCreate(&blas_));
     BlasCheck(hipblasSetStream(blas_, stream_));
+    // The first products take 0.4 s, as both libraries load their tables and
+    // kernels. Do not leave that to the first request.
+    gemm_loaded_ = std::async(std::launch::async, [this] { gemm_.Load(); });
+    constexpr int kSize = 64;
+    const float one = 1, zero = 0;
+    const auto values = Raw(kSize * kSize * 4), out = Raw(kSize * kSize * 4);
+    for (const auto type : {HIP_R_16BF, HIP_R_32F})
+      BlasCheck(hipblasGemmEx(
+          blas_, type == HIP_R_16BF ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N,
+          kSize, 2, kSize, &one, values.data, type, kSize, values.data, type,
+          kSize, &zero, out.data, HIP_R_32F, kSize, HIPBLAS_COMPUTE_32F,
+          HIPBLAS_GEMM_DEFAULT));
   } catch (...) {
     if (blas_)
       (void)hipblasDestroy(blas_);
     (void)hipStreamDestroy(stream_);
     throw;
   }
+}
+
+Gemm& Runtime::LoadedGemm() {
+  if (gemm_loaded_.valid())
+    gemm_loaded_.get();
+  return gemm_;
 }
 
 Runtime::~Runtime() {
@@ -901,8 +920,8 @@ void Runtime::Matmul(const Matrix& x, const Matrix& w, Matrix& output,
     accumulation = Raw(output.size() * 4);
     dst = accumulation.data;
   }
-  if (!gemm_.Run(w.data, x.data, dst, x.rows, w.rows, x.cols, bias != nullptr,
-                 stream_))
+  if (!LoadedGemm().Run(w.data, x.data, dst, x.rows, w.rows, x.cols,
+                        bias != nullptr, stream_))
     BlasCheck(hipblasGemmEx(blas_, HIPBLAS_OP_T, HIPBLAS_OP_N, w.rows, x.rows,
                             x.cols, &alpha, w.data, HIP_R_16BF, w.cols, x.data,
                             HIP_R_16BF, x.cols, &beta, dst,
@@ -1115,7 +1134,7 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
   const float alpha = 1, beta = 0;
   for (int start = 0; start < q.rows; start += tile) {
     const int count = std::min(tile, q.rows - start);
-    if (!gemm_.RunBatched(kh.data,
+    if (!LoadedGemm().RunBatched(kh.data,
                           qh.data + static_cast<std::size_t>(start) * dim,
                           scores.data, count, k.rows, dim, heads,
                           static_cast<std::int64_t>(k.rows) * dim,

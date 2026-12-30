@@ -5,6 +5,7 @@
 #include <hipblas/hipblas.h>
 
 #include <array>
+#include <future>
 #include <map>
 #include <memory>
 #include <span>
@@ -130,6 +131,7 @@ private:
   hipStream_t stream_{nullptr};
   hipblasHandle_t blas_{nullptr};
   Gemm gemm_;
+  std::future<void> gemm_loaded_;
   std::map<std::string, Matrix, std::less<>> device_weights_;
   std::vector<std::string_view> prefetched_groups_;
   Matrix packed_source_, packed_input_;
@@ -137,6 +139,7 @@ private:
   // Pinned buffers for weight uploads; see Runtime::UploadMapped.
   std::array<void*, 2> staging_{};
   std::array<hipEvent_t, 2> staging_done_{};
+  Gemm& LoadedGemm();
   Matrix Raw(std::size_t bytes);
   Matrix PackedInput(const Matrix& x);
   void UploadMapped(void* device, const void* host, std::size_t bytes);

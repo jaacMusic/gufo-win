@@ -603,6 +603,30 @@ void ConvolutionLayout() {
     }
   }
 }
+void GemmLoad() {
+  // The Runtime pre-resolves the 64x64 plan at construction so the first
+  // product does not pay the library's table load. Verify Load() and a
+  // matching Run take the cached hipBLASLt plan and compute ones x ones.
+  image::Gemm gemm;
+  gemm.Load();
+  constexpr int kSize = 64;
+  const std::size_t cells = std::size_t(kSize) * kSize;
+  const std::uint16_t one = Bf16(1.0F);
+  std::vector<std::uint16_t> ones(cells, one);
+  Device<std::uint16_t> weight(cells), input(cells);
+  Device<float> output(cells);
+  image::Check(hipMemcpy(weight.data, ones.data(), cells * sizeof(std::uint16_t),
+                         hipMemcpyHostToDevice));
+  image::Check(hipMemcpy(input.data, ones.data(), cells * sizeof(std::uint16_t),
+                         hipMemcpyHostToDevice));
+  assert(gemm.Run(weight.data, input.data, output.data, kSize, kSize, kSize,
+                  true, nullptr));
+  std::vector<float> result(cells);
+  image::Check(hipMemcpy(result.data(), output.data, cells * sizeof(float),
+                         hipMemcpyDeviceToHost));
+  assert(std::all_of(result.begin(), result.end(),
+                     [](float value) { return value == 64.0F; }));
+}
 }  // namespace
 
 int main() {
@@ -619,6 +643,7 @@ int main() {
   Dense();
   Convolution();
   ConvolutionLayout();
+  GemmLoad();
   std::cout << "Qwen-Image exact layouts and attention/projection FP64 oracles "
                "passed\n";
 }

@@ -14,6 +14,9 @@ class Gemm {
 public:
   Gemm();
   ~Gemm();
+  /// Reads the tables from which the first product picks its kernel; they take
+  /// 0.2 s. Launches nothing, so another thread may use the GPU meanwhile.
+  void Load();
   bool Run(const void* weight, const void* input, void* output, int rows,
            int channels, int inner, bool float_output, hipStream_t stream);
   bool RunBatched(const void* weight, const void* input, void* output, int rows,
