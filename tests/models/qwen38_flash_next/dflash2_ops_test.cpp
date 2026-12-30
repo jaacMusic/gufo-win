@@ -537,12 +537,13 @@ double CheckFeature(int hidden, bool mixed, std::mt19937& rng) {
 }
 
 // d2::DequantRows256 of Q8_0, Q4_K and Q6_K rows (one superblock each)
-// against ggml's decode.
+// against ggml's decode. Out-of-range ids zero-fill instead of reading past
+// the codebook: k_top16_of_list's sentinel for an empty row must never fault.
 double CheckDequantRows(int type, std::mt19937& rng) {
   const int rows = 50;
   const auto w = RandomBlocks(type, rows, 256, rng);
   const auto ref = Dequant(type, w, rows, 256);
-  const std::vector<int> ids = {7, 0, 49, 7, 23};
+  const std::vector<int> ids = {7, 0, 49, 7, 23, -1, rows, 0x7fffffff};
   void* dw;
   int* di;
   float* dy;
@@ -551,13 +552,16 @@ double CheckDequantRows(int type, std::mt19937& rng) {
   Hip(hipMalloc(reinterpret_cast<void**>(&dy), ids.size() * 256 * 4));
   Hip(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
   Hip(hipMemcpy(di, ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
-  d2::DequantRows256(nullptr, type, dw, di, static_cast<int>(ids.size()), dy);
+  d2::DequantRows256(nullptr, type, dw, di, static_cast<int>(ids.size()), rows,
+                     dy);
   std::vector<float> y(ids.size() * 256);
   Hip(hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost));
   double err = 0;
   for (std::size_t i = 0; i < ids.size(); ++i)
     for (int c = 0; c < 256; ++c) {
-      const double r = ref[static_cast<std::size_t>(ids[i]) * 256 + c];
+      const bool oob = ids[i] < 0 || ids[i] >= rows;
+      const double r =
+          oob ? 0.0 : ref[static_cast<std::size_t>(ids[i]) * 256 + c];
       err = std::max(err, std::fabs(y[i * 256 + c] - r) / (1 + std::fabs(r)));
     }
   (void)hipFree(dw);

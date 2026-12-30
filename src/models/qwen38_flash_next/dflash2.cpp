@@ -721,10 +721,11 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
     // the selector's GEMV reads the Q2_K head's int8 copy of the rows
     D.Gemv(s, D.sel_hidden, d2::kRank, E, hh, D.hid, hrows, true, invariant);
     d2::DequantRows256(s, D.scb.type, D.scb.w, D.tk_ids, hrows * d2::kTopK,
-                       D.succ_f);
+                       D.target.vocab, D.succ_f);
     d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.tk_ids, hrows * d2::kTopK,
-                       D.pred_f);
-    d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.d_anchor, ns, D.panc_f);
+                       D.target.vocab, D.pred_f);
+    d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.d_anchor, ns, D.target.vocab,
+                       D.panc_f);
   };
 
   if (ns == 1) {
