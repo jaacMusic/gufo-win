@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -100,6 +101,9 @@ public:
 
 private:
   friend class DFlash;
+  // Bit-identity gate for the weight loader: reads the bound buffers back
+  // (tests/models/muse_glimmer/runtime_load_test.cpp).
+  friend class RuntimeLoadTest;
 
   struct Layer {
     Mat q, k, v, gate, attn_out, ffn_gate, ffn_up, ffn_down;
@@ -108,11 +112,28 @@ private:
                 *post_ffw_norm = nullptr;
   };
 
+  /// One weight-bind worker's private upload state (Init's parallel bind
+  /// phase, runtime.cpp): a pinned staging chunk and the non-blocking stream
+  /// its async uploads run on.
+  struct BindSlot {
+    void* stage{nullptr};
+    hipStream_t stream{nullptr};
+  };
+
   /// [cols(contiguous), rows] matrix -> device buffer. `as_f16` expands a
   /// quantized tensor to F16 (the embedding table is read row-wise); otherwise
   /// the packed bytes are copied verbatim and the GEMM kernels dequantize.
+  /// Uploads run through `slot`'s pinned staging, chunk by chunk.
   bool BindMatrix(const core::GgufTensorInfo& tensor, Mat* out, bool as_f16,
-                  std::string* error);
+                  BindSlot& slot, std::string* error);
+  /// Binds rows [row0, row0 + nrows) of an already-allocated F16 expansion
+  /// (`out->p` sized rows*cols*2, `out->t` F16) from a Q4_K source: the same
+  /// per-element DequantizeQ4_K + F16 bit_cast math as BindMatrix's expansion
+  /// path, chunk by chunk through `slot`'s staging. Lets the embedding
+  /// expansion spread over workers instead of straggling as one job.
+  bool BindExpandedRows(const core::GgufTensorInfo& tensor, Mat* out,
+                        std::size_t row0, std::size_t nrows, BindSlot& slot,
+                        std::string* error);
   /// F32 vector -> device copy.
   bool BindVector(const core::GgufTensorInfo& tensor, const float** device,
                   std::string* error);
@@ -169,7 +190,7 @@ private:
   std::vector<int> tap_slots_;
   float* tap_feat_{nullptr};  // [kPrefillChunk][ntaps * hidden]
 
-  std::uint64_t weights_bytes_{0};
+  std::atomic<std::uint64_t> weights_bytes_{0};
   std::uint64_t kv_bytes_{0};
   std::uint64_t scratch_bytes_{0};
 };

@@ -60,3 +60,12 @@ set_target_properties(gufo-muse PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_compile_options(gufo-muse PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)
 target_link_libraries(gufo-muse PRIVATE gufo_muse_glimmer gufo_logging)
+
+# Bit-identity gate for the weight loader (runtime.cpp): reads every bound
+# matrix back and compares it against the source-derived expected bytes. A
+# manual driver, not a ctest test — it needs the real ~15.7 GB Muse GGUF.
+add_executable(gufo-muse-load-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/tests/models/muse_glimmer/runtime_load_test.cpp)
+set_target_properties(gufo-muse-load-test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_link_libraries(gufo-muse-load-test PRIVATE gufo_muse_glimmer)

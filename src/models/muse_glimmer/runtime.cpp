@@ -10,10 +10,14 @@
 #include "src/models/muse_glimmer/runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,6 +35,14 @@ constexpr std::size_t kQ4KBlockBytes = 144;
 constexpr std::size_t kQ4KBlockElems = 256;
 /// Host staging target per matrix upload chunk.
 constexpr std::size_t kStageBudget = 32u << 20;
+/// Weight-bind workers. libosmos measured 6.85-6.98 GB/s at 4-8 threads on
+/// this APU; 8 sits at the top of that band.
+constexpr std::size_t kLoadWorkers = 8;
+/// Rows of an F16 expansion bound per job. The embedding's Q4_K -> F16
+/// dequant is ~11.6 s of CPU work as one job (measured on the 30B trunk) and
+/// would straggle the whole bind phase; row-range jobs keep every job at
+/// ~0.2 s. DequantizeQ4_K is row-independent, so the split is bit-neutral.
+constexpr std::size_t kExpandRowsPerJob = 4096;
 
 void Fail(std::string* error, std::string message) {
   if (error != nullptr && error->empty())
@@ -69,6 +81,35 @@ bool CheckDims(const core::GgufTensorInfo& tensor, std::uint64_t cols,
 
 std::string LayerPrefix(std::uint32_t layer) {
   return "blk." + std::to_string(layer) + ".";
+}
+
+/// One pinned-chunk upload: the head of `stage` holds `bytes` ready. The copy
+/// runs on the calling worker's own non-blocking stream and is synchronized
+/// before that worker refills the staging, so no two workers share a buffer
+/// or a queue.
+bool FlushChunk(void* dst, std::size_t bytes, void* stage, hipStream_t stream,
+                const char* what, std::string* error) {
+  if (!Ok(hipMemcpyAsync(dst, stage, bytes, hipMemcpyHostToDevice, stream),
+          what, error))
+    return false;
+  return Ok(hipStreamSynchronize(stream), what, error);
+}
+
+/// Mapped-GGUF source -> pinned staging -> VRAM, one kStageBudget chunk at a
+/// time: the CPU-side staging read parallelizes the page-in across workers,
+/// and the DMA then runs from pinned memory.
+bool UploadPacked(void* dst, const void* src, std::size_t bytes, void* stage,
+                  hipStream_t stream, const char* what, std::string* error) {
+  const auto* from = static_cast<const std::uint8_t*>(src);
+  auto* to = static_cast<std::uint8_t*>(dst);
+  for (std::size_t off = 0; off < bytes;) {
+    const std::size_t n = std::min<std::size_t>(kStageBudget, bytes - off);
+    std::memcpy(stage, from + off, n);
+    if (!FlushChunk(to + off, n, stage, stream, what, error))
+      return false;
+    off += n;
+  }
+  return true;
 }
 
 }  // namespace
@@ -121,13 +162,9 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
   if (embd == nullptr ||
       !CheckDims(*embd, geo_.hidden, geo_.vocab, "token_embd.weight", error))
     return false;
-  if (!BindMatrix(*embd, &embd_, /*as_f16=*/true, error))
-    return false;
   const auto* head = RequireTensor(reader, "output.weight", error);
   if (head == nullptr ||
       !CheckDims(*head, geo_.hidden, geo_.vocab, "output.weight", error))
-    return false;
-  if (!BindMatrix(*head, &output_, /*as_f16=*/false, error))
     return false;
   const auto* out_norm = RequireTensor(reader, "output_norm.weight", error);
   if (out_norm == nullptr)
@@ -136,11 +173,48 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
     return false;
 
   // FQ4 uniformity flag: one reusable device int32, allocated before the
-  // per-layer loop because RepackFq4 (below) drives fq4_check_q4k through it.
+  // bind phase because RepackFq4 (below) drives fq4_check_q4k through it.
   if (!Ok(hipMalloc(&fq4_uniform_, sizeof(std::int32_t)), "fq4 flag", error))
     return false;
   scratch_bytes_ += sizeof(std::int32_t);
 
+  // Weight-bind jobs. Every matrix is resolved and dimension-checked up
+  // front, in the old sequential order, then bound in parallel: the ~15 GB
+  // read is the bottleneck and each worker stages through its own pinned
+  // buffer on its own stream. Bit-identity: the same per-element dequant
+  // math and byte copies, into per-matrix destination buffers.
+  struct Job {
+    const core::GgufTensorInfo* tensor;
+    Mat* target;
+    bool as_f16;
+    bool repack;  // layer projections get the FQ4 copy; embd/head never do
+    // Rows [row0, row1) of an expanded matrix to bind; row1 == 0 means the
+    // whole matrix through BindMatrix (which allocates).
+    std::size_t row0{0}, row1{0};
+  };
+  std::vector<Job> jobs;
+  jobs.reserve(2 + static_cast<std::size_t>(geo_.layers) * 8);
+  // The embedding expansion dequantizes on the CPU: split it into row-range
+  // jobs over a pre-allocated buffer so no single job straggles the phase.
+  // Any other source type (or a misaligned shape) stays one BindMatrix job,
+  // which reproduces the original type/alignment errors.
+  const auto embd_cols = embd->dimensions[0];
+  const auto embd_rows = embd->dimensions[1];
+  if (embd->type == core::GgmlType::kQ4_K && embd_cols != 0 &&
+      embd_cols % kQ4KBlockElems == 0 && embd_rows != 0) {
+    const std::size_t bytes =
+        static_cast<std::size_t>(embd_rows) * embd_cols * sizeof(std::uint16_t);
+    if (!Ok(hipMalloc(&embd_.p, bytes), "weight alloc", error))
+      return false;
+    embd_.t = core::GgmlType::kF16;
+    weights_bytes_ += bytes;
+    for (std::size_t r0 = 0; r0 < embd_rows; r0 += kExpandRowsPerJob)
+      jobs.push_back({embd, &embd_, /*as_f16=*/true, /*repack=*/false, r0,
+                      r0 + std::min(kExpandRowsPerJob, embd_rows - r0)});
+  } else {
+    jobs.push_back({embd, &embd_, /*as_f16=*/true, /*repack=*/false});
+  }
+  jobs.push_back({head, &output_, /*as_f16=*/false, /*repack=*/false});
   // Per-layer weights. Projections are [in, out] with `in` contiguous.
   const auto qdim = geo_.heads * geo_.head_dim;
   layers_.resize(geo_.layers);
@@ -170,14 +244,94 @@ bool Runtime::Init(const core::GgufReader& reader, const Config& geometry,
           !CheckDims(*tensor, slot.cols, slot.rows,
                      prefix + std::string(slot.suffix), error))
         return false;
-      if (!BindMatrix(*tensor, slot.target, /*as_f16=*/false, error))
-        return false;
-      // Uniform Q4_K -> FQ4 (W4A8) copy for the prefill GEMM. Graceful: a
-      // non-uniform matrix, a misaligned shape or an OOM leaves fq4 null and
-      // the Q8_1 path on `p` as the fallback (decode/verify always use it).
-      if (!RepackFq4(*slot.target, slot.rows, slot.cols, error))
-        return false;
+      jobs.push_back({tensor, slot.target, /*as_f16=*/false, /*repack=*/true});
     }
+  }
+
+  // Bind phase: kLoadWorkers workers pull matrix jobs; the calling thread
+  // binds too, then joins. A worker failure stops the phase and surfaces
+  // through *error with the first message, as the sequential loop did.
+  std::atomic<std::size_t> next{0};
+  std::atomic<bool> bind_failed{false};
+  std::mutex mutex;
+  std::string failure;
+  const auto worker = [&]() {
+    try {
+      BindSlot slot;
+      if (hipHostMalloc(&slot.stage, kStageBudget) != hipSuccess ||
+          hipStreamCreateWithFlags(&slot.stream, hipStreamNonBlocking) !=
+              hipSuccess) {
+        std::lock_guard lock(mutex);
+        if (failure.empty())
+          failure = "weight bind staging allocation failed";
+        bind_failed = true;
+        return;
+      }
+      while (!bind_failed.load(std::memory_order_relaxed)) {
+        const auto i = next.fetch_add(1);
+        if (i >= jobs.size())
+          break;
+        std::string err;
+        const bool ok = jobs[i].row1 == 0
+                            ? BindMatrix(*jobs[i].tensor, jobs[i].target,
+                                         jobs[i].as_f16, slot, &err)
+                            : BindExpandedRows(
+                                  *jobs[i].tensor, jobs[i].target, jobs[i].row0,
+                                  jobs[i].row1 - jobs[i].row0, slot, &err);
+        if (!ok) {
+          std::lock_guard lock(mutex);
+          if (failure.empty())
+            failure = std::move(err);
+          bind_failed = true;
+          break;
+        }
+      }
+      (void)hipStreamDestroy(slot.stream);
+      (void)hipHostFree(slot.stage);
+    } catch (const std::exception& e) {
+      // A jthread that throws terminates; surface the failure instead.
+      std::lock_guard lock(mutex);
+      if (failure.empty())
+        failure = std::string("weight bind worker failed: ") + e.what();
+      bind_failed = true;
+    }
+  };
+  std::vector<std::jthread> workers;
+  try {
+    for (std::size_t w = 1; w < kLoadWorkers; ++w)
+      workers.emplace_back(worker);
+    worker();
+  } catch (const std::system_error& e) {
+    std::lock_guard lock(mutex);
+    if (failure.empty())
+      failure = std::string("weight bind worker creation failed: ") + e.what();
+    bind_failed = true;
+  }
+  // Join before anything downstream reads the bound buffers: once the queue
+  // runs dry a worker may still be copying its last jobs.
+  for (auto& w : workers)
+    w.join();
+  if (bind_failed) {
+    Fail(error, failure);
+    return false;
+  }
+
+  // Repack + norm phase (sequential): RepackFq4 drives the GPU on stream_
+  // with a per-matrix readback. Uniform Q4_K -> FQ4 (W4A8) copy for the
+  // prefill GEMM. Graceful: a non-uniform matrix, a misaligned shape or an
+  // OOM leaves fq4 null and the Q8_1 path on `p` as the fallback (decode/
+  // verify always use it). The fq4 orientation is rows = out features
+  // (dims[1]), cols = in (dims[0]).
+  for (const auto& job : jobs) {
+    if (!job.repack)
+      continue;
+    if (!RepackFq4(*job.target, job.tensor->dimensions[1],
+                   job.tensor->dimensions[0], error))
+      return false;
+  }
+  for (std::uint32_t l = 0; l < geo_.layers; ++l) {
+    Layer& w = layers_[l];
+    const auto prefix = LayerPrefix(l);
     struct VSlot {
       std::string_view suffix;
       const float** target;
@@ -351,7 +505,7 @@ Runtime::~Runtime() {
 }
 
 bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
-                         bool as_f16, std::string* error) {
+                         bool as_f16, BindSlot& slot, std::string* error) {
   if (tensor.dimensions.size() != 2) {
     Fail(error, "matrix tensor is not 2-D");
     return false;
@@ -372,9 +526,8 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
     }
     if (!Ok(hipMalloc(&out->p, tensor.size_bytes), "weight alloc", error))
       return false;
-    if (!Ok(hipMemcpy(out->p, tensor.data, tensor.size_bytes,
-                      hipMemcpyHostToDevice),
-            "weight upload", error))
+    if (!UploadPacked(out->p, tensor.data, tensor.size_bytes, slot.stage,
+                      slot.stream, "weight upload", error))
       return false;
     out->t = tensor.type;
     weights_bytes_ += tensor.size_bytes;
@@ -392,8 +545,8 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
   out->t = core::GgmlType::kF16;
 
   if (tensor.type == core::GgmlType::kF16) {
-    if (!Ok(hipMemcpy(out->p, tensor.data, bytes, hipMemcpyHostToDevice),
-            "F16 weight upload", error))
+    if (!UploadPacked(out->p, tensor.data, bytes, slot.stage, slot.stream,
+                      "F16 weight upload", error))
       return false;
     weights_bytes_ += bytes;
     return true;
@@ -406,26 +559,37 @@ bool Runtime::BindMatrix(const core::GgufTensorInfo& tensor, Mat* out,
     return false;
   }
 
+  if (!BindExpandedRows(tensor, out, 0, rows, slot, error))
+    return false;
+  weights_bytes_ += bytes;
+  return true;
+}
+
+bool Runtime::BindExpandedRows(const core::GgufTensorInfo& tensor, Mat* out,
+                               std::size_t row0, std::size_t nrows,
+                               BindSlot& slot, std::string* error) {
+  const auto cols = tensor.dimensions[0];
   const std::size_t row_bytes = cols / kQ4KBlockElems * kQ4KBlockBytes;
   const std::size_t chunk = std::max<std::size_t>(
-      1, std::min<std::size_t>(rows, kStageBudget / (cols * 6)));
+      1, std::min<std::size_t>(nrows, kStageBudget / (cols * 6)));
   std::vector<float> f32(chunk * cols);
-  std::vector<std::uint16_t> f16(chunk * cols);
+  // The F16 chunk is converted straight into the worker's pinned staging
+  // (chunk*cols*2 <= kStageBudget/3) and uploads from there.
+  auto* f16 = static_cast<std::uint16_t*>(slot.stage);
   const auto* src = static_cast<const std::uint8_t*>(tensor.data);
-  for (std::size_t r0 = 0; r0 < rows; r0 += chunk) {
-    const std::size_t nr = std::min(chunk, rows - r0);
-    for (std::size_t r = 0; r < nr; ++r)
-      quant::DequantizeQ4_K(src + (r0 + r) * row_bytes, f32.data() + r * cols,
-                            cols);
+  auto* dst = static_cast<std::uint8_t*>(out->p);
+  for (std::size_t r = 0; r < nrows; r += chunk) {
+    const std::size_t nr = std::min(chunk, nrows - r);
+    for (std::size_t i = 0; i < nr; ++i)
+      quant::DequantizeQ4_K(src + (row0 + r + i) * row_bytes,
+                            f32.data() + i * cols, cols);
     for (std::size_t i = 0; i < nr * cols; ++i)
       f16[i] = std::bit_cast<std::uint16_t>(static_cast<_Float16>(f32[i]));
-    if (!Ok(hipMemcpy(static_cast<std::uint8_t*>(out->p) + r0 * cols * 2,
-                      f16.data(), nr * cols * sizeof(std::uint16_t),
-                      hipMemcpyHostToDevice),
-            "weight upload", error))
+    if (!FlushChunk(dst + (row0 + r) * cols * 2,
+                    nr * cols * sizeof(std::uint16_t), slot.stage, slot.stream,
+                    "weight upload", error))
       return false;
   }
-  weights_bytes_ += bytes;
   return true;
 }
 
