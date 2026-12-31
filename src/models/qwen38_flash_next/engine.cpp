@@ -2063,6 +2063,14 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         pending->wide_cap = true;
       }
     }
+    // A chain past the decode rows verifies wide (ForwardWide), but a chain
+    // in (max_speculative, kDecodeRows] reaches the ordinary verify, which
+    // rejects it (executor.cpp's Forward). A copy cycle may end at any
+    // length up to the cap, so below the decode cap the copies stay within
+    // the ordinary width; the wide span applies only where max_speculative
+    // already covers the decode rows.
+    if (exec.max_speculative() < rocm::Executor::kDecodeRows)
+      copy_cap = std::min<std::size_t>(copy_cap, exec.max_speculative());
     pending->lookup_cap = lookup_.Step(base) ? copy_cap : 0;
     if (pending->lookup_cap != 0) {
       lookup_.Extend(tokens_, sampled);
