@@ -62,6 +62,10 @@ public:
   bool LoadRing(std::span<const std::uint8_t> in, std::string* error);
 
 private:
+  // Bit-identity gate for the drafter loader: reads the bound buffers back
+  // (tests/models/muse_glimmer/runtime_load_test.cpp).
+  friend class RuntimeLoadTest;
+
   DFlash(Runtime* runtime, hipStream_t stream) : rt_(runtime), s_(stream) {}
   struct Layer {
     Mat q, k, v, o, gate, up, down, attn_conv_proj, ffn_conv_proj;

@@ -4,11 +4,14 @@
 #include "src/models/muse_glimmer/dflash.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
@@ -53,6 +56,68 @@ std::uint16_t FloatToBf16(float f) {
   std::uint32_t u = std::bit_cast<std::uint32_t>(f);
   u += 0x7FFFu + ((u >> 16) & 1u);
   return static_cast<std::uint16_t>(u >> 16);
+}
+
+// Pinned-staging upload pattern, identical to Runtime::Init's bind phase
+// (runtime.cpp); the two loaders are separate TUs, so the small helpers and
+// their tuning constants are duplicated here rather than shared.
+/// Host staging target per matrix upload chunk.
+constexpr std::size_t kStageBudget = 32u << 20;
+/// Weight-bind workers, matching kLoadWorkers in runtime.cpp.
+constexpr std::size_t kLoadWorkers = 8;
+
+/// One pinned-chunk upload: the head of `stage` holds `bytes` ready. The copy
+/// runs on the calling worker's own non-blocking stream and is synchronized
+/// before that worker refills the staging, so no two workers share a buffer
+/// or a queue.
+bool FlushChunk(void* dst, std::size_t bytes, void* stage, hipStream_t stream,
+                const char* what, std::string* error) {
+  if (!Ok(hipMemcpyAsync(dst, stage, bytes, hipMemcpyHostToDevice, stream),
+          what, error))
+    return false;
+  return Ok(hipStreamSynchronize(stream), what, error);
+}
+
+/// Mapped-GGUF source -> pinned staging -> VRAM, one kStageBudget chunk at a
+/// time: the CPU-side staging read parallelizes the page-in across workers,
+/// and the DMA then runs from pinned memory.
+bool UploadPacked(void* dst, const void* src, std::size_t bytes, void* stage,
+                  hipStream_t stream, const char* what, std::string* error) {
+  const auto* from = static_cast<const std::uint8_t*>(src);
+  auto* to = static_cast<std::uint8_t*>(dst);
+  for (std::size_t off = 0; off < bytes;) {
+    const std::size_t n = std::min<std::size_t>(kStageBudget, bytes - off);
+    std::memcpy(stage, from + off, n);
+    if (!FlushChunk(to + off, n, stage, stream, what, error))
+      return false;
+    off += n;
+  }
+  return true;
+}
+
+/// Q8_0 codebook -> BF16 device buffer, chunked through the worker's pinned
+/// staging. The per-element DequantizeQ8_0 + FloatToBf16 math is the loader's
+/// own (the codebook widen is DFlash::Load's only converted copy); chunks end
+/// on Q8_0 block boundaries (32 elements), so the split is bit-neutral, the
+/// same argument as the trunk embedding's row-range jobs.
+bool UploadCodebook(const core::GgufTensorInfo& tensor, void* dst,
+                    std::size_t elems, void* stage, hipStream_t stream,
+                    std::string* error) {
+  const std::size_t chunk = std::max<std::size_t>(1, kStageBudget / (32 * 8));
+  std::vector<float> f32(chunk * 32);
+  auto* bf = static_cast<std::uint16_t*>(stage);
+  const auto* src = static_cast<const std::uint8_t*>(tensor.data);
+  auto* out = static_cast<std::uint8_t*>(dst);
+  for (std::size_t e0 = 0; e0 < elems; e0 += chunk * 32) {
+    const std::size_t ne = std::min(chunk * 32, elems - e0);
+    quant::DequantizeQ8_0(src + e0 / 32 * 34, f32.data(), ne);
+    for (std::size_t i = 0; i < ne; ++i)
+      bf[i] = FloatToBf16(f32[i]);
+    if (!FlushChunk(out + e0 * 2, ne * 2, stage, stream,
+                    "DFlash codebook upload", error))
+      return false;
+  }
+  return true;
 }
 
 struct DFlashLayer {
@@ -191,6 +256,19 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     *out = p;
     return true;
   };
+  // Upload jobs for the parallel copy phase below: every matrix and codebook
+  // is resolved, shape-checked and allocated here, in the old sequential
+  // order; only the byte movement moves to the workers. The small F32 vector
+  // copies (norms, conv bases) and the rope table stay inline: each is at
+  // most ~100 KB, and Runtime::Init keeps its norm vectors sequential too.
+  struct CopyJob {
+    const core::GgufTensorInfo* tensor;  // mmap'd source, read-only
+    void* dst;
+    std::size_t bytes;  // raw-copy size
+    std::size_t elems;  // != 0: Q8_0 -> BF16 codebook widen job
+    const char* what;   // upload-failure label, as the sequential loop used
+  };
+  std::vector<CopyJob> jobs;
   // [rows, cols] GGML matrix -> device, verbatim. The Q8_0 drafter ships Q8_0
   // matrices and the official INT4 one ships Q4_K; Gemm dispatches on the real
   // type, as it already does for the borrowed trunk head.
@@ -203,8 +281,8 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     if (!alloc(t->size_bytes, &out->p, "DFlash matrix"))
       return false;
     out->t = t->type;
-    return Ok(hipMemcpy(out->p, t->data, t->size_bytes, hipMemcpyHostToDevice),
-              "DFlash matrix upload", error);
+    jobs.push_back({t, out->p, t->size_bytes, 0, "DFlash matrix upload"});
+    return true;
   };
   const auto vector = [&](const char* name, std::size_t n, const float** out) {
     const auto* t = reader.FindTensor(name);
@@ -225,19 +303,13 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
         (t->type != core::GgmlType::kQ8_0 && t->type != core::GgmlType::kBF16))
       return Fail(error, std::string("DFlash tensor ") + name + " is missing");
     // The INT4 drafter stores the codebooks as BF16 already; the Q8_0 one
-    // needs them widened.
-    if (t->type == core::GgmlType::kBF16)
-      return alloc(n * 2, out, "DFlash codebook") &&
-             Ok(hipMemcpy(*out, t->data, n * 2, hipMemcpyHostToDevice),
-                "DFlash codebook upload", error);
-    std::vector<float> f(n);
-    std::vector<std::uint16_t> bf(f.size());
-    quant::DequantizeQ8_0(t->data, f.data(), f.size());
-    for (std::size_t i = 0; i < f.size(); ++i)
-      bf[i] = FloatToBf16(f[i]);
-    return alloc(bf.size() * 2, out, "DFlash codebook") &&
-           Ok(hipMemcpy(*out, bf.data(), bf.size() * 2, hipMemcpyHostToDevice),
-              "DFlash codebook upload", error);
+    // needs them widened (in the worker, with the same per-element math).
+    if (!alloc(n * 2, out, "DFlash codebook"))
+      return false;
+    const bool widen = t->type == core::GgmlType::kQ8_0;
+    jobs.push_back(
+        {t, *out, widen ? 0 : n * 2, widen ? n : 0, "DFlash codebook upload"});
+    return true;
   };
 
   const auto hd = d->head_dim_, kvd = d->kv_heads_ * hd, qd = d->heads_ * hd;
@@ -281,6 +353,78 @@ std::shared_ptr<DFlash> DFlash::Load(const core::GgufReader& reader,
     d->ring_v_.push_back(l->ring_v);
     d->layers_.push_back(std::move(l));
   }
+
+  // Copy phase: kLoadWorkers workers pull upload jobs through their own
+  // pinned staging and stream, the Runtime::Init bind pattern. Every job is
+  // an independent whole-tensor copy (or block-aligned codebook widen), so
+  // the device bytes are bit-identical to the sequential loop this replaces;
+  // a worker failure stops the phase and surfaces first-failure-wins, as the
+  // sequential loop's first error did.
+  std::atomic<std::size_t> next{0};
+  std::atomic<bool> copy_failed{false};
+  std::mutex mutex;
+  std::string failure;
+  const auto worker = [&]() {
+    try {
+      Runtime::BindSlot slot;
+      if (hipHostMalloc(&slot.stage, kStageBudget) != hipSuccess ||
+          hipStreamCreateWithFlags(&slot.stream, hipStreamNonBlocking) !=
+              hipSuccess) {
+        std::lock_guard lock(mutex);
+        if (failure.empty())
+          failure = "DFlash load staging allocation failed";
+        copy_failed = true;
+        return;
+      }
+      while (!copy_failed.load(std::memory_order_relaxed)) {
+        const auto i = next.fetch_add(1);
+        if (i >= jobs.size())
+          break;
+        std::string err;
+        const bool ok =
+            jobs[i].elems != 0
+                ? UploadCodebook(*jobs[i].tensor, jobs[i].dst, jobs[i].elems,
+                                 slot.stage, slot.stream, &err)
+                : UploadPacked(jobs[i].dst, jobs[i].tensor->data, jobs[i].bytes,
+                               slot.stage, slot.stream, jobs[i].what, &err);
+        if (!ok) {
+          std::lock_guard lock(mutex);
+          if (failure.empty())
+            failure = std::move(err);
+          copy_failed = true;
+          break;
+        }
+      }
+      (void)hipStreamDestroy(slot.stream);
+      (void)hipHostFree(slot.stage);
+    } catch (const std::exception& e) {
+      // A jthread that throws terminates; surface the failure instead.
+      std::lock_guard lock(mutex);
+      if (failure.empty())
+        failure = std::string("DFlash load worker failed: ") + e.what();
+      copy_failed = true;
+    }
+  };
+  std::vector<std::jthread> workers;
+  try {
+    for (std::size_t w = 1; w < kLoadWorkers; ++w)
+      workers.emplace_back(worker);
+    worker();
+  } catch (const std::system_error& e) {
+    std::lock_guard lock(mutex);
+    if (failure.empty())
+      failure = std::string("DFlash load worker creation failed: ") + e.what();
+    copy_failed = true;
+  }
+  // Join before anything downstream reads the bound buffers: once the queue
+  // runs dry a worker may still be copying its last jobs.
+  for (auto& w : workers)
+    w.join();
+  if (copy_failed) {
+    Fail(error, failure);
+    return nullptr;
+  }
+
   std::vector<float> inv(hd / 2);
   for (std::uint32_t j = 0; j < hd / 2; ++j)
     inv[j] = 1.0F / std::pow(theta, 2.0F * j / hd);
