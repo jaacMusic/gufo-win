@@ -57,7 +57,40 @@ multi-matrix projection merge, kept):** `muse_ab.py 3 mproj2` medians: decode-gr
 prod-sampling 256 42.8 (sampling acceptance variance), cold prefill 3.2K ~400–412
 (unchanged). vs the 12-20/21 baseline: decode-greedy +18%, effort-low +22%,
 effort-xhigh +22%. 8K/16K prefill, TTFT and long-context cells were not
-re-measured. Greedy SHA gate 4/4. See BENCHMARK_RESULTS.md EXP-3/EXP-4.
+re-measured. Greedy SHA gate 4/4. See BENCHMARK_RESULTS.md EXP-3/EXP-4. The
+decode/effort medians here are house-method values measured on cache-hit state
+(the measuring 256-call logged `cached_tokens=3225`), not cache-immune
+reference values — superseded by the 2026-12-31 re-baseline below.
+
+**Re-baseline 2026-12-31 (cache-immune decode, C2 anchor method):** the house
+`muse_ab.py` decode cells are not cache-immune — the measuring 256-call hits
+the continuation cache an earlier call populated — and a same-nonce
+differential measures the cache, not decode: the C2 anchor's house arm read
+18.2 vs 10.2 t/s true on the plain build (~1.8× inflated), and re-running the
+same-nonce differential on 12-31 collapses outright (the hit call returns in
+2.7 s, before the cold call's 10.0 s prefill finishes → −3.5 t/s). Re-measured
+cache-immune — fresh unique nonce per call, `cached_tokens=0` verified in every
+response and server log, two-call differential `(ct−1)/(w₂−w₁)` — current
+release build, INT4-Q4_K trunk + DFlash-2 drafter (15 drafts), 3 reps/cell
+(2 chat), one engine process:
+
+| Cell (config) | Cache-immune median (range) | Documented house value |
+| --- | ---: | ---: |
+| decode-greedy 256 @ 3.2K prose | **18.3** (18.2–28.2) | 24.0 (12-28) / 20.9 (12-21) |
+| decode 256 @ 4.0K, plain (no drafter) | **10.2** (10.2–10.5) | C2 anchor 10.2 ✓ reproduced |
+| gen512 @ 1.05K prose | **35.7** (26.8–73.6) | 32.3 |
+| decode 128 @ 8.0K prose | **22.4** (18.9–22.5) | 17.5 (12-21, pre-EXP-3/4) |
+| effort-low 512 (chat) | **51.3** (51.3–51.4) | 45.5 |
+| effort-xhigh 512 (chat) | **42.7** (34.1–51.3) | 38.4 |
+
+Spread is drafter-acceptance variance, not cache state: same-prompt-family reps
+ran 15–25% acceptance → 18–28 t/s (3.2K) and 24–69% → 27–74 t/s (1K), and the
+documented medians sit inside these ranges — so treat with-drafter decode point
+values as session-specific (report the range); the plain anchor (10.2 @ ~4K,
+±0.2 across sessions/builds) is the tight reproducible one. The "4.4K" label
+in the C2 notes is the same fox(400) prompt, pt≈4.0K. prod-sampling not
+re-measured (sampling variance, already discounted); prefill/TTFT cells
+untouched. Details: BENCHMARK_RESULTS.md "Session 2026-12-31".
 
 † Machine-state artifact: the baseline session measured 23.3-23.4 on this cell while
 the identical pre-E6 binary measured 19.9 in a later session; interleaved same-machine
@@ -101,3 +134,8 @@ the mid tile. Draft acceptance on reasoning cells ≈ 27–35%, prose ≈ 12–1
   exits non-zero — benchmark scripts must end successfully or the server dies mid-run.
 - `gufo bench` CLI filler repeats the prompt and inflates drafted decode (drafts copy
   the repetition); the HTTP rig with varied prose is the honest measurement.
+- The house `muse_ab.py` differential re-sends one prompt (1 token, then 256);
+  post-T0 the 256-call hits the continuation cache the earlier call populated
+  (`cached_tokens>0`). Decode A/B must use fresh unique nonces per call with
+  `cached=0` verified in the response and server log (C2 anchor, 12-31): a
+  same-nonce differential measures the cache, not decode.

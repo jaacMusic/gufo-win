@@ -17,6 +17,63 @@ conditions. Logs and raw JSON stay in `%TEMP%\opencode\` (muse_* files).
 - Rig: `%TEMP%\opencode\muse_ab.py` (3-round A/B), `muse_depth.py`, `muse_greedy_fix.py`
   (4-probe greedy SHA gate). One engine at a time; nothing else on the GPU.
 
+## Session 2026-12-31: cache-immune decode re-baseline (C2 anchor follow-up)
+
+Conditions: `build/release/gufo.exe` built 2026-12-31 14:03 from HEAD
+`884579f87` — Muse engine code = the 12-28 mproj2 lineage plus dflash2
+correctness fixes `5dc8ee9a2`/`243df1080` (C2 FQ4 dispatch reverted, no code
+change); includes the user's uncommitted serve WIP. Rig:
+`%TEMP%\opencode\muse_rebaseline.py` (C2 anchor method, reusing the
+`c2_serve_ab.py` serve pattern). Server A: plain — `--sessions 1 llm --context
+32768`, no speculative (port 8903). Server B: documented bench config —
+`--think on --speculative dflash2 --dflash-model <INT4-Q4_K drafter>
+--draft-tokens 15`. ONE engine process at a time (tasklist-verified before
+each start and after each stop).
+
+Method: per rep, two calls with fresh unique nonces (both must miss the
+continuation cache): decode rate = `(ct−1)/(w₂−w₁)` with the 2nd call
+generating the cell's token count, so the cold prefill cancels. Cache-miss
+verified two ways per sample: `usage.cached_tokens=0` in every response, and
+the server log parsed at shutdown — plain: 9 misses / 2 hits (the 2 hits are
+the deliberate house-demo 2nd calls, `cached_tokens=4018`); drafter: 33
+misses / 0 hits. Prompts: muse_ab prose builder (seed 1000+r for the 3.2K cell,
+nonce-prefixed) and the C2 fox filler (400 reps → pt≈4.0K; the C2 notes'
+"4.4K" label is this same prompt). 3 reps/cell, 2 for chat cells.
+
+| cell | cache-immune rates (t/s) | median [range] | server acc% | documented |
+|---|---|---|---|---|
+| plain 256 @ 4.0K fox | 10.52 / 10.17 / 10.22 | **10.22** [10.17, 10.52] | n/a | C2 anchor 10.23–10.27 ✓ |
+| house same-nonce 256 @ 4.0K | −3.55 / −3.54 (collapse) | — | — | hit call: cached=4018, 2.7 s vs cold 10.0 s; house arm 18.2 (C2) |
+| drafter 256 @ 3.2K prose | 18.21 / 18.32 / 28.21 | **18.32** [18.21, 28.21] | 15.3 / 15.1 / 24.9 | 24.0 (mproj2), 20.9 (12-21) |
+| drafter 256 @ 4.0K fox | 20.85 / 19.31 / 21.61 | **20.85** [19.31, 21.61] | 15.4 / 18.4 / 20.0 | — |
+| drafter 512 @ 1.05K prose | 73.63 / 26.76 / 35.72 | **35.72** [26.76, 73.63] | 68.6 / 23.9 / 35.9 | 32.3 (gen512 @1K) |
+| drafter 128 @ 8.0K prose | 22.37 / 22.50 / 18.90 | **22.37** [18.90, 22.50] | 17.6 / 19.3 / 16.8 | 17.5 (12-21, pre-EXP-3/4) |
+| drafter effort-low 512 (chat, ct=456) | 51.38 / 51.28 | **51.33** [51.28, 51.38] | 42.9 / 42.9 | 45.5 |
+| drafter effort-xhigh 512 (chat, ct=512) | 51.28 / 34.08 | **42.68** [34.08, 51.28] | 44.7 / 30.7 | 38.4 |
+
+Findings:
+
+1. The plain cache-immune anchor reproduces across builds/sessions: 10.22
+   [10.17, 10.52] here vs C2's 10.23–10.27 (8 samples, `c2_ab_results.json`)
+   on the same fox(400) prompt — the ~10.2 t/s anchor stands.
+2. The house same-nonce differential is the artifact: the 256-call hits the
+   cache the 1-call populated (cached=4018) and finishes (2.7 s) before the
+   cold 1-call's prefill (10.0 s), so `(ct−1)/(w₂−w₁)` is meaningless (−3.5
+   t/s); C2's house arm 18.2 vs true 10.2 was the same mechanism with a
+   longer continuation. The 12-28 `muse_ab.py` decode cells are hit-state too
+   (`cache=memory cached_tokens=3225` in `muse_serve_mproj2.err.log`), so
+   their decode medians are not cache-immune reference values.
+3. With the drafter, decode rate tracks draft acceptance: same-prompt-family
+   reps spanned 15–25% acceptance → 18–28 t/s (3.2K) and 24–69% → 27–74 t/s
+   (1K). The documented medians (24.0 / 45.5 / 38.4 / 32.3) sit inside
+   today's cache-immune ranges — the old-vs-new gap (e.g. 24.0 vs 18.3 median)
+   is acceptance + machine state, not a demonstrated cache inflation. The 8K
+   cell is above the 12-21 record (17.5) as expected from the EXP-3/EXP-4
+   decode kernels (+18% since): 22.4 [18.9, 22.5].
+4. Reference values going forward: the cache-immune medians above; treat
+   with-drafter decode point values as session-specific (report the range).
+   Decode A/B: fresh nonces + `cached=0` verified (house rule, 12-31).
+
 ## Session 2026-12-28 baseline re-validation (tag s1base, dirty-tree binary)
 
 Conditions: `build/release/gufo.exe` built 2026-12-28 00:56 from HEAD `d1a5377f9` + user
@@ -39,6 +96,12 @@ No tok/s experiments ran during the baseline re-validation itself; the session's
 experiment came after it — **T0 continuation-cache `LoadState` restore** (EXP-2 below,
 commit `ef10eebff`): headline tok/s **UNCHANGED**, cached TTFT ~14× faster. See
 CURRENT_STATE.md / NEXT_RUN_BACKLOG T0 (now DONE).
+
+Decode-cell caveat (12-31): the post-T0 decode medians in this file
+(dfix1/mproj1/mproj2: 22.2/23.9/24.0) were measured on cache-hit state
+(`cached_tokens=3225`); s1base (20.3) predates the T0 fix, when a hit replayed
+at ≈ cold-prefill cost, so its differential was ≈ cache-immune. Cache-immune
+reference values: the 2026-12-31 session above.
 
 ## Session baseline (2026-12-21, build HEAD 53d491a76, Muse code == 37a90bc47)
 
