@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -12,6 +13,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/speculative/draft_backend.hpp"
+#include "src/core/speculative/prompt_views.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash/prompt_lookup_27b.hpp"
@@ -107,6 +109,12 @@ public:
   [[nodiscard]] const speculative::QwenDFlashConfig& GetDFlashConfig()
       const noexcept {
     return weights_.dflash_config;
+  }
+  /// The target's tokenizer owner, for threads that outlive the model's
+  /// last other user (prompt views).
+  [[nodiscard]] const std::shared_ptr<const tokenization::QwenTokenizer>&
+  SharedTokenizer() const noexcept {
+    return target_model_->SharedTokenizer();
   }
   [[nodiscard]] std::size_t GetPackedWeightBytes() const noexcept {
     return packed_weight_bytes_;
@@ -320,7 +328,13 @@ public:
       std::span<const std::uint8_t> payload) override;
 
   void Reset() noexcept override;
-  void BeginRequest() noexcept override { controller_.Reset(); }
+  void BeginRequest() noexcept override {
+    controller_.Reset();
+    // A new request's views are built from its own prompt on the first
+    // proposal (ProposeImpl).
+    views_.Clear();
+    views_pending_ = true;
+  }
   /// The most recent verification has not yet injected these target rows.
   /// Discard them when the target returns to its saved verification frontier.
   void DiscardPendingTargetContext(std::uint32_t position);
@@ -338,6 +352,9 @@ private:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state);
+  /// Starts the views of `prompt`, the request's prompt as committed at its
+  /// first proposal.
+  void StartPromptViews(std::span<const tokenization::TokenId> prompt);
 
   std::unique_ptr<QwenDFlashGpuExecutor> executor_;
   QwenDFlashGpuDraftConfig config_;
@@ -353,6 +370,13 @@ private:
   qwen27::PromptLookup lookup_;
   std::uint32_t lookup_limit_{0};
   std::uint32_t lookup_tokens_{0};  // trailing lookup tokens of the proposal
+  // The prompt's text as a reply may copy it (numbered lines without their
+  // numbers, JSON bodies), and where the pending copy left off in it. Views
+  // propose from build timing, so only greedy requests take them.
+  speculative::ViewLookup views_;
+  std::optional<speculative::ViewResume> lookup_view_;
+  bool views_pending_{false};
+  std::size_t views_prompt_len_{0};
   bool primed_{false};
   bool proposal_active_{false};
 };

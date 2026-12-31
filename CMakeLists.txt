@@ -134,6 +134,7 @@ add_library(gufo_core STATIC
   src/core/gguf_reader.cpp
   src/core/gguf_identity.cpp
   src/core/sampling.cpp
+  src/core/speculative/prompt_views.cpp
   src/models/minimax_h3/audio_vae.cpp
   src/models/minimax_h3/denoiser.cpp
   src/models/minimax_h3/dit.cpp
@@ -397,6 +398,11 @@ if (BUILD_TESTING)
   add_executable(platform_tuning_test tests/core/platform_tuning_test.cpp)
   add_test(NAME platform_tuning_test COMMAND platform_tuning_test)
   set_tests_properties(platform_tuning_test PROPERTIES LABELS "cpu")
+
+  add_executable(prompt_views_test tests/core/prompt_views_test.cpp)
+  target_link_libraries(prompt_views_test PRIVATE gufo_core)
+  add_test(NAME prompt_views_test COMMAND prompt_views_test)
+  set_tests_properties(prompt_views_test PROPERTIES LABELS "cpu;core;speculative")
 
   add_executable(openai_chat_test
     tests/cli/openai_chat_test.cpp

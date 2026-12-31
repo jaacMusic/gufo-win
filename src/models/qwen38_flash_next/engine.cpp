@@ -664,6 +664,7 @@ void Session::Reset() {
   lptune_applied_ = false;
   tokens_.clear();
   lookup_.Clear();
+  views_.Clear();
   ForgetDraftVocab();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -890,6 +891,9 @@ bool Session::RestorePayload(std::span<const std::uint8_t> payload,
     return false;
   }
   lookup_.Restore(header.lookup);
+  // Views are rebuilt from the restored prompt on the next request; a
+  // restored session copies from its context until then.
+  views_.Clear();
   ForgetDraftVocab();
   std::copy_n(logits.data(), logits.size(), MutableLogits());
   anchor_candidates_valid_ = false;
@@ -1285,6 +1289,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg,
   // Every Sync starts a new request: reset the copy cursor so the first
   // speculative step does not copy across the request boundary.
   lookup_.BeginRequest();
+  views_.Clear();
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -1405,6 +1410,9 @@ struct Session::PendingDecode {
   std::size_t lookup_cap{0};
   /// Committed index the copied tokens continue.
   std::size_t lookup_start{0};
+  /// Where this cycle's copy continues in the prompt's views; set when the
+  /// copy came from a view rather than the committed tokens.
+  std::optional<speculative::ViewResume> view_resume;
   /// This cycle's chain used the adaptive wide-copy width (solo greedy).
   bool wide_cap{false};
   bool draft_subset{false};  ///< this cycle drafts through the subset head
@@ -1457,6 +1465,12 @@ bool CandidatesMatch(const MtpCandidateLogits& list,
   return true;
 }
 
+/// Views propose from the build thread's timing, so a seeded sampled request
+/// (whose output must replay) keeps to the context's own copies.
+bool ViewsMayVary(bool sampled, const sampling::SamplerState& sampler) {
+  return !sampled || sampler.config().seed < 0;
+}
+
 }  // namespace
 
 bool Session::GateStops(const PendingDecode& pending) {
@@ -1477,6 +1491,48 @@ void Session::AppendDraft(PendingDecode& pending) {
   pending.chain.push_back(pending.draft);
 }
 
+bool Session::AppendCopied(PendingDecode& pending, std::int32_t token,
+                           bool stop_at_eos) {
+  pending.chain.push_back(token);
+  if (pending.sampled) {
+    // A point-mass proposal: accepted with the target's p(token), and a
+    // rejection resamples from the target with the token removed.
+    MtpProposal proposal;
+    proposal.ids[0] = static_cast<sampling::TokenId>(token);
+    proposal.probabilities[0] = 1.0F;
+    proposal.size = 1;
+    proposal.token = proposal.ids[0];
+    proposal.probability = 1.0F;
+    pending.proposals.push_back(proposal);
+  }
+  return stop_at_eos && model_->IsStopToken(token);
+}
+
+void Session::StartPromptViews() {
+  const auto state = lookup_.Save();
+  if (state.request_start == PromptLookup::kNoState)
+    return;
+  speculative::ViewTokenizer tokenizer;
+  const auto model = model_;
+  tokenizer.append = [model](std::uint32_t id, std::string& text) {
+    const auto& tok = model->tokenizer();
+    if (id >= tok.GetVocabSize() || tok.IsSpecialToken(id))
+      return false;
+    text += tok.DecodeTokenCopy(id);
+    return true;
+  };
+  tokenizer.encode = [model](std::string_view text,
+                             std::vector<std::uint32_t>& ids) {
+    const auto more =
+        model->tokenizer().Encode(text, {.parse_special_tokens = false});
+    ids.insert(ids.end(), more.begin(), more.end());
+  };
+  std::vector<std::uint32_t> prompt(state.request_start);
+  for (std::size_t i = 0; i < prompt.size(); ++i)
+    prompt[i] = static_cast<std::uint32_t>(tokens_[i]);
+  views_.Build(prompt, std::move(tokenizer));
+}
+
 bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                            std::size_t minimum, bool require_resume) {
   const auto cap = pending.lookup_cap;
@@ -1486,14 +1542,44 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   if (stop_at_eos && model_->IsStopToken(pending.chain.back())) {
     return false;
   }
+  const std::size_t key_minimum = pending.sampled
+                                      ? PromptLookup::kSampledMinMatch
+                                      : PromptLookup::kMinMatch;
   const auto match =
-      lookup_.Find(tokens_, pending.chain,
-                   pending.sampled ? PromptLookup::kSampledMinMatch
-                                   : PromptLookup::kMinMatch,
-                   require_resume);
-  if (match.length == 0) {
+      lookup_.Find(tokens_, pending.chain, key_minimum, require_resume);
+  // The prompt as a reply may write it back (numbered lines without their
+  // numbers, a JSON string's content): a view copy must hold what the prompt
+  // itself does not, and match longer than the context's own.
+  speculative::ViewCopy view{};
+  if (views_.built()) {
+    const auto state = lookup_.Save();
+    if (state.request_start != PromptLookup::kNoState) {
+      view = views_.Find(std::span(tokens_).subspan(state.request_start),
+                         pending.chain, key_minimum, match.length,
+                         cap - pending.chain.size(), false);
+    }
+  }
+  if (match.length == 0 && view.match == 0) {
     return false;
   }
+  if (view.match != 0) {
+    // The view's continuation is the copy, to its end and the cycle's budget.
+    const std::size_t room = cap - pending.chain.size();
+    std::size_t count = 0;
+    for (; count < std::min(room, view.tokens.size()); ++count) {
+      if (AppendCopied(pending, view.tokens[count], stop_at_eos)) {
+        ++count;
+        break;
+      }
+    }
+    pending.lookup = static_cast<std::uint32_t>(count);
+    pending.lookup_start = 0;
+    pending.view_resume =
+        speculative::ViewResume{.json = view.json, .start = view.start};
+    pending.width = pending.chain.size();
+    return count != 0;
+  }
+  pending.view_resume.reset();
   // A source that ends where the context does repeats it with period
   // context - match.start: past the committed history, the copy continues
   // from the chain and its own proposals. Within a repeated token or short
@@ -1514,19 +1600,7 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
     const std::size_t at = match.start + count;
     const std::int32_t token =
         at < history ? tokens_[at] : pending.chain[at - history];
-    pending.chain.push_back(token);
-    if (pending.sampled) {
-      // A point-mass proposal: accepted with the target's p(token), and a
-      // rejection resamples from the target with the token removed.
-      MtpProposal proposal;
-      proposal.ids[0] = static_cast<sampling::TokenId>(token);
-      proposal.probabilities[0] = 1.0F;
-      proposal.size = 1;
-      proposal.token = proposal.ids[0];
-      proposal.probability = 1.0F;
-      pending.proposals.push_back(proposal);
-    }
-    if (stop_at_eos && model_->IsStopToken(token)) {
+    if (AppendCopied(pending, token, stop_at_eos)) {
       ++count;
       break;
     }
@@ -1867,8 +1941,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     const bool lookup = model_->options_.prompt_lookup && !batch_drafts;
     if (lookup) {
       pending->lookup_cap = lookup_.Step(base) ? cap : 0;
-      if (pending->lookup_cap != 0)
+      if (pending->lookup_cap != 0) {
         lookup_.Extend(tokens_, sampled);
+      } else if (!views_.built() && ViewsMayVary(sampled, sampler)) {
+        StartPromptViews();
+      }
     }
     model_->dflash_->Rebuild(exec.stream(), d2_);
     // A restored or reused context without drafter rows restarts it here.
@@ -1989,6 +2066,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     pending->lookup_cap = lookup_.Step(base) ? copy_cap : 0;
     if (pending->lookup_cap != 0) {
       lookup_.Extend(tokens_, sampled);
+    } else if (!views_.built() && ViewsMayVary(sampled, sampler)) {
+      StartPromptViews();
     }
   }
   pending->survival = survival;
@@ -2295,9 +2374,14 @@ bool Session::FinishDecode(const DecodeRequest& request,
   stats_.lookup_accepted += keep - 1 - mtp_accepted;
   if (pending.lookup != 0) {
     // The copied text continues at lookup_start + accepted; a mostly
-    // rejected copy keeps the next match long.
-    lookup_.Observe(pending.lookup_start, pending.lookup,
-                    keep - 1 - mtp_accepted);
+    // rejected copy keeps the next match long. A view copy resumes where
+    // its view left off instead.
+    if (pending.view_resume)
+      views_.Observe(*pending.view_resume, pending.lookup,
+                     keep - 1 - mtp_accepted);
+    else
+      lookup_.Observe(pending.lookup_start, pending.lookup,
+                      keep - 1 - mtp_accepted);
     // Only rounds that used the adaptive wide width train its policy; a
     // full-width commit earns the next knot, a partial miss resets to 8.
     if (pending.wide_cap)

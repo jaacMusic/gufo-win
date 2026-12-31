@@ -104,6 +104,12 @@ public:
       const noexcept {
     return *tokenizer_;
   }
+  /// The tokenizer's owner: a build thread may hold it past the model's
+  /// last other user (prompt views).
+  [[nodiscard]] const std::shared_ptr<const tokenization::QwenTokenizer>&
+  SharedTokenizer() const noexcept {
+    return tokenizer_;
+  }
   [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }

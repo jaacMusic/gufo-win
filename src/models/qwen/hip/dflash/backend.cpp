@@ -468,6 +468,24 @@ bool QwenDFlashGpuDraftBackend::AppendTargetContext(
       static_cast<std::uint32_t>(context.prompt_tokens.size()));
 }
 
+void QwenDFlashGpuDraftBackend::StartPromptViews(
+    std::span<const tokenization::TokenId> prompt) {
+  speculative::ViewTokenizer tokenizer;
+  const auto tok = executor_->GetModel().SharedTokenizer();
+  tokenizer.append = [tok](std::uint32_t id, std::string& text) {
+    if (id >= tok->GetVocabSize() || tok->IsSpecialToken(id))
+      return false;
+    text += tok->DecodeTokenCopy(id);
+    return true;
+  };
+  tokenizer.encode = [tok](std::string_view text,
+                           std::vector<std::uint32_t>& ids) {
+    const auto more = tok->Encode(text, {.parse_special_tokens = false});
+    ids.insert(ids.end(), more.begin(), more.end());
+  };
+  views_.Build(prompt, std::move(tokenizer));
+}
+
 speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
@@ -489,16 +507,51 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   lookup_tokens_ = 0;
   const bool use_lookup =
       lookup_limit_ != 0 && prompt_tokens.size() == current_pos + 1U;
-  if (use_lookup)
+  if (use_lookup) {
+    if (views_pending_) {
+      views_pending_ = false;
+      // Views propose from the build thread's timing, so a sampled request
+      // (whose output must replay) keeps to the context's own copies.
+      if (temperature == 0.0F) {
+        views_prompt_len_ = prompt_tokens.size();
+        StartPromptViews(prompt_tokens);
+      }
+    }
     lookup_.Extend(prompt_tokens);
+  }
   if (use_lookup && !qwen27::LookupAppends()) {
     const auto match = lookup_.Find(prompt_tokens);
+    // The prompt as a reply may write it back (numbered lines without their
+    // numbers, a JSON string's content): a view copy must hold what the
+    // prompt itself does not, and match longer than the context's own.
+    speculative::ViewCopy view{};
+    if (temperature == 0.0F && views_.built()) {
+      const auto reply = prompt_tokens.subspan(
+          std::min(views_prompt_len_, prompt_tokens.size()));
+      view = views_.Find(
+          {reinterpret_cast<const std::int32_t*>(reply.data()), reply.size()},
+          {reinterpret_cast<const std::int32_t*>(&prompt_tokens.back()), 1},
+          qwen27::PromptLookup::kMinMatch, match.length,
+          std::min<std::size_t>({max_tokens, context_budget, lookup_limit_}),
+          false);
+    }
+    const std::size_t source =
+        view.match != 0
+            ? view.tokens.size()
+            : (match.length != 0 ? prompt_tokens.size() - match.start : 0);
     const std::size_t count = std::min<std::size_t>(
-        {max_tokens, context_budget, lookup_limit_,
-         match.length != 0 ? prompt_tokens.size() - match.start : 0});
+        {max_tokens, context_budget, lookup_limit_, source});
     if (count != 0) {
-      const auto first = prompt_tokens.begin() + match.start;
-      proposal.tokens.assign(first, first + count);
+      if (view.match != 0) {
+        proposal.tokens.assign(view.tokens.begin(),
+                               view.tokens.begin() + count);
+        lookup_view_ =
+            speculative::ViewResume{.json = view.json, .start = view.start};
+      } else {
+        const auto first = prompt_tokens.begin() + match.start;
+        proposal.tokens.assign(first, first + count);
+        lookup_view_.reset();
+      }
       if (temperature > 0.0F) {
         // A point-mass proposal: accepted with the target probability.
         proposal.candidates_per_token = 1;
@@ -610,6 +663,12 @@ void QwenDFlashGpuDraftBackend::AcceptFeedback(
   qwen27::LookupStats::Get().Record(
       lookup_tokens_,
       accepted.size() > drafted ? accepted.size() - drafted : 0);
+  if (lookup_view_) {
+    // A view copy resumes where its view left off, not in the context.
+    views_.Observe(*lookup_view_, lookup_tokens_,
+                   accepted.size() > drafted ? accepted.size() - drafted : 0);
+    lookup_view_.reset();
+  }
   lookup_tokens_ = 0;
   if (std::FILE* log = qwen27::DraftLog();
       log != nullptr &&
@@ -692,6 +751,10 @@ void QwenDFlashGpuDraftBackend::RestoreSnapshot(
   proposed_tokens_.clear();
   primed_ = dflash_snapshot->primed;
   proposal_active_ = false;
+  // Views are rebuilt from the restored prompt on the next request.
+  views_.Clear();
+  lookup_view_.reset();
+  views_prompt_len_ = 0;
 }
 
 void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
@@ -773,6 +836,10 @@ void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
   proposed_tokens_.clear();
   primed_ = primed;
   proposal_active_ = false;
+  // Views are rebuilt from the restored prompt on the next request.
+  views_.Clear();
+  lookup_view_.reset();
+  views_prompt_len_ = 0;
 }
 
 void QwenDFlashGpuDraftBackend::Reset() noexcept {
@@ -782,6 +849,10 @@ void QwenDFlashGpuDraftBackend::Reset() noexcept {
   proposed_tokens_.clear();
   lookup_.Clear();
   lookup_tokens_ = 0;
+  views_.Clear();
+  lookup_view_.reset();
+  views_pending_ = true;
+  views_prompt_len_ = 0;
   primed_ = false;
   proposal_active_ = false;
 }

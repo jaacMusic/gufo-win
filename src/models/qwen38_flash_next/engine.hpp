@@ -14,6 +14,7 @@
 
 #include "src/core/sampling.hpp"
 #include "src/core/session_mode.hpp"
+#include "src/core/speculative/prompt_views.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
@@ -401,6 +402,12 @@ private:
   /// match: the caller then skips the neural proposal entirely.
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false);
+  /// Appends one copied token to the chain, with its point-mass proposal when
+  /// the request samples; true when the token stops the request.
+  bool AppendCopied(PendingDecode& pending, std::int32_t token,
+                    bool stop_at_eos);
+  /// Starts the views of this request's prompt (ModelOptions::prompt_lookup).
+  void StartPromptViews();
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
   /// Whether this speculative session has DFlash2 drafter rows.
@@ -459,6 +466,10 @@ private:
   MtpAcceptTable accept_table_;
   /// Index of tokens_ for ModelOptions::prompt_lookup.
   PromptLookup lookup_;
+  /// The prompt's text as a reply may copy it (numbered lines without their
+  /// numbers, JSON bodies); built per request, used only where proposals do
+  /// not depend on the build's timing.
+  speculative::ViewLookup views_;
   /// Adaptive width for history-copy verify rounds; the GUFO_WIDE_SPAN
   /// ceiling is fixed at construction (unset keeps the 8-row cap).
   CopyWidthPolicy copy_width_;
