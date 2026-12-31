@@ -640,7 +640,9 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         aa.vc = st.v[l];
         aa.cap = static_cast<int>(kRingRows);
         aa.pos = D.d_pos + g;
-        // block row 0 sees keys within kWindow - 1 positions
+        // every block row sees keys within kWindow - 1 positions of its own;
+        // row 0's window is the oldest, so the splits cover it (the kernel
+        // drops the later rows' stale keys itself)
         aa.window = static_cast<int>(kWindow) - 1;
         aa.first = static_cast<int>(st.first);
         aa.ws = D.wsa + static_cast<std::size_t>(g) * AttnWs(sh);

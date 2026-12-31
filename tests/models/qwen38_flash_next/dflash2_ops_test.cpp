@@ -333,9 +333,10 @@ int CheckGemvPasses(int type, int m, int k, std::mt19937& rng,
 }
 
 // d2::Attn against double-precision attention of every block row over the
-// context rows [max(first, pos - window), pos) of the ring and the 8 block
-// rows (`causal`: block rows 0..r; their K/V rounded to F16 like the cache);
-// returns the largest error relative to the row's largest output.
+// ring's context rows and the 8 block rows: block row r (at position pos + r)
+// sees its own place's window [max(first, pos + r - window), pos) and the
+// block rows (`causal`: block rows 0..r; their K/V rounded to F16 like the
+// cache); returns the largest error relative to the row's largest output.
 double CheckAttn(const d2::Shape& sh, int pos, int first, int cap, bool causal,
                  std::mt19937& rng) {
   constexpr int B = d2::kBlock, D = d2::kHead;
@@ -355,8 +356,10 @@ double CheckAttn(const d2::Shape& sh, int pos, int first, int cap, bool causal,
     x = static_cast<_Float16>(nd(rng));
   for (auto& x : vc)
     x = static_cast<_Float16>(nd(rng));
+  // The kernel's key range is row 0's window, the oldest of the eight, plus
+  // the block rows; every row's own window starts at its place's position.
   const int lo = std::max(first, std::max(0, pos - window));
-  const int nctx = pos - lo, nkeys = nctx + B;
+  const int nkeys = (pos - lo) + B;
   std::vector<double> ref(B * Q);
   // One (head, block row) per work item; each writes its own outputs in the
   // serial order.
@@ -364,13 +367,15 @@ double CheckAttn(const d2::Shape& sh, int pos, int first, int cap, bool causal,
     const int h = static_cast<int>(item / B);
     const int kvh = h / (sh.heads / sh.kv_heads);
     const int r = static_cast<int>(item % B);
-    // causal: block row r sees the context and block rows 0..r
-    const int nk = causal ? nctx + r + 1 : nkeys;
+    // this row's own window; causal: block rows 0..r
+    const int lor = std::max(first, std::max(0, pos - window + r));
+    const int nctx = pos - lor;
+    const int nk = nctx + (causal ? r + 1 : B);
     std::vector<double> sc(nk);
     double mx = -1e300;
     auto key = [&](int j, int d, bool val) -> double {
       if (j < nctx) {
-        const std::size_t c = static_cast<std::size_t>((lo + j) % cap);
+        const std::size_t c = static_cast<std::size_t>((lor + j) % cap);
         return static_cast<float>((val ? vc : kc)[c * KV + kvh * D + d]);
       }
       const float x = (val ? v : k)[(j - nctx) * KV + kvh * D + d];
@@ -886,12 +891,15 @@ int main() {
       for (void* p : {drows, did, dx})
         (void)hipFree(p);
     }
-  // attention: short context, a ring wrap, the full window, a late first row
+  // attention: short context, ring wrap, full window, a late first row, the
+  // per-place window boundary (pos 2040: every row's window still clamps at
+  // row 0's, so the old shared-window kernel and this one agree bit for bit;
+  // pos 2041: row 7's window opens one position later)
   struct At {
     int pos, first, cap;
-  } ats[] = {{0, 0, 6144},    {37, 0, 6144},   {700, 0, 6144},
-             {5000, 0, 6144}, {7000, 0, 6144}, {7000, 6500, 6144},
-             {9000, 0, 2112}};
+  } ats[] = {{0, 0, 6144},    {37, 0, 6144},      {700, 0, 6144},
+             {2040, 0, 6144}, {2041, 0, 6144},    {5000, 0, 6144},
+             {7000, 0, 6144}, {7000, 6500, 6144}, {9000, 0, 2112}};
   for (const d2::Shape& d : d2::kShapes)
     for (const bool causal : {false, true})
       for (const auto& t : ats) {

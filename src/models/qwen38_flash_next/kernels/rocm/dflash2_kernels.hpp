@@ -99,9 +99,10 @@ struct QkBatch {
   float theta, eps;
 };
 
-/// Block attention: every block row attends to the context rows
-/// [max(first, pos - window), pos) of the ring and to all 8 block rows, or
-/// with `causal` (the drafter's dflash.attention.causal) to block rows 0..r.
+/// Block attention: block row r (at position pos + r) attends to its own
+/// place's context rows [max(first, pos + r - window), pos) of the ring and
+/// to all 8 block rows, or with `causal` (the drafter's
+/// dflash.attention.causal) to block rows 0..r.
 struct AttnArgs {
   const float* q;  // [8][q] (normed, rotated)
   const float* k;  // [8][kv]

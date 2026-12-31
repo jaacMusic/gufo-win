@@ -348,8 +348,11 @@ __global__ void __launch_bounds__(64) k_kv_store5(KvStore5Args a) {
 }
 
 // ---- block attention ------------------------------------------------------
-// Every block row attends to the context rows [lo, pos) and to all 8 block
-// rows (a.causal: block rows 0..r), per group of four query heads that share
+// Every block row attends to its own place's context window: block row r,
+// at position pos + r, sees the context rows [max(first, pos + r - window),
+// pos) (window = kWindow - 1, the references' window minus the query itself)
+// and to all 8 block rows
+// (a.causal: block rows 0..r), per group of four query heads that share
 // a KV head ("attention KV head": Flash-Next's drafter has four query heads
 // per KV head, Qwen4's eight, two groups reading the same K/V rows). Grid
 // (attention KV head, split), 256 threads. Each 32-key tile of K and V
@@ -385,6 +388,13 @@ __global__ void __launch_bounds__(256) k_attn_kv(AttnBatch b) {
     return;
   const int pos = *a.pos;
   const int lo = max(a.first, max(0, pos - a.window));
+  // Each block row's window opens a position later than row 0's (its own
+  // place sits later): the keys below this row's start drop out of its
+  // softmax. Row 0 keeps the shared `lo`, so the range above is the union.
+  int wlo[NR];  // keys of the shared range each row's own window drops
+#pragma unroll
+  for (int r = 0; r < NR; ++r)
+    wlo[r] = max(a.first, max(0, pos - a.window + (NR * w + r) % NQ)) - lo;
   const int nctx = pos - lo, nkeys = nctx + kBlock;
   const int nsplits = a.nsplits;
   const int per = ((nkeys + nsplits - 1) / nsplits + 31) / 32 * 32;
@@ -483,8 +493,11 @@ __global__ void __launch_bounds__(256) k_attn_kv(AttnBatch b) {
     float pr[NR];
 #pragma unroll
     for (int r = 0; r < NR; ++r) {
-      // causal: block key key - nctx comes after this row's block row
-      const bool seen = valid && !(a.causal && key - nctx > (NR * w + r) % NQ);
+      const int row = (NR * w + r) % NQ;
+      // causal: block key key - nctx comes after this row's block row; the
+      // per-place window: keys before this row's own window start are unseen
+      const bool seen =
+          valid && key >= wlo[r] && !(a.causal && key - nctx > row);
       const float x = seen ? ss[l][NR * w + r] : -INFINITY;
       float mt = x;
 #pragma unroll
