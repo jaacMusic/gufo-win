@@ -130,6 +130,17 @@ public:
   [[nodiscard]] std::size_t count_tokens(std::string_view text) const override {
     return text.size();
   }
+  [[nodiscard]] std::optional<std::size_t> count_chat_tokens(
+      const gufo::server::ChatRequest& request) const override {
+    if (!support_chat_tokens) {
+      return std::nullopt;
+    }
+    std::size_t count = request.messages.size();
+    for (const auto& message : request.messages) {
+      count += message.content.size();
+    }
+    return count;
+  }
 
   [[nodiscard]] std::optional<gufo::sampling::TokenId> token_for_literal(
       std::string_view text) const override {
@@ -168,6 +179,7 @@ public:
   gufo::server::ChatRequest last_request;
   SamplingDefaults defaults;
   gufo::ReasoningOptions reasoning_defaults_value;
+  bool support_chat_tokens{true};
   std::size_t last_max_tokens{0};
   std::size_t reasoning_tokens{0};
   float last_temperature{0.0F};
@@ -426,6 +438,13 @@ void TestCachedPrefillMetrics() {
   cached.prefill_ms = 0;
   Expect(gufo::server::PrefillTokensPerSecond(cached) == 0,
          "Untimed work does not divide by zero");
+  cached.prefill_tokens = 2;
+  cached.ttft_ms = 10;
+  cached.queue_ms = 2;
+  cached.cache_restore_ms = 3;
+  cached.prefill_ms = 2.5;
+  Expect(gufo::server::PrefillTokensPerSecond(cached) == 400,
+         "Prefill speed uses the wait to first visible text");
 
   backend.cache_miss_reason = "prefix_changed";
   const auto miss = gufo::server::HandleOpenAiChat(
@@ -440,6 +459,36 @@ void TestCachedPrefillMetrics() {
              metrics->member_size("cache_common_prefix_tokens") == 2 &&
              metrics->member_size("cache_checkpoint_tokens") == 5,
          "Usage explains cache misses without exposing prompt text");
+}
+
+void TestChatInputTokens() {
+  FakeBackend backend;
+  const auto response = gufo::server::HandleOpenAiChatInputTokens(
+      Request(
+          R"({"model":"test-model","messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}],"stream":true})"),
+      backend);
+  Expect(response.status == 200, "Chat input token count succeeds");
+  const auto body = gufo::json::parse(response.body);
+  Expect(body.member_str("object") == "response.input_tokens" &&
+             body.member_size("input_tokens") == 12,
+         "Chat input token count reports the rendered request tokens");
+  Expect(backend.chat_calls == 0,
+         "Chat input token count does not start generation");
+  Expect(
+      gufo::server::HandleOpenAiChatInputTokens(
+          Request(
+              R"({"model":"wrong","messages":[{"role":"user","content":"hi"}]})"),
+          backend)
+              .status == 404,
+      "Chat input token count validates the model");
+  backend.support_chat_tokens = false;
+  Expect(
+      gufo::server::HandleOpenAiChatInputTokens(
+          Request(
+              R"({"model":"test-model","messages":[{"role":"user","content":"hi"}]})"),
+          backend)
+              .status == 501,
+      "Unsupported chat token counting returns 501");
 }
 
 void TestToolCallsAreStructured() {
@@ -2035,6 +2084,31 @@ void TestChatUsageReportsReasoningTokens() {
   }
 }
 
+void TestContinueFinalMessage() {
+  FakeBackend backend;
+  backend.pieces = {" there"};
+  const auto response = gufo::server::HandleOpenAiChat(
+      Request(R"({"model":"test-model","continue_final_message":true,
+                  "messages":[{"role":"user","content":"Hello"},
+                              {"role":"assistant","content":"Hi"}]})"),
+      backend);
+  Expect(response.status == 200 && backend.last_request.continue_final_message,
+         "continue_final_message reaches the backend");
+
+  for (const auto& body :
+       {R"({"model":"test-model","continue_final_message":true,
+             "messages":[{"role":"user","content":"Hello"}]})",
+        R"({"model":"test-model","continue_final_message":"yes",
+             "messages":[{"role":"user","content":"Hello"}]})"}) {
+    const auto rejected =
+        gufo::server::HandleOpenAiChat(Request(body), backend);
+    Expect(rejected.status == 400 &&
+               rejected.body.find("invalid_continue_final_message") !=
+                   std::string::npos,
+           "continue_final_message validates type and final assistant role");
+  }
+}
+
 int main() {
   TestStopSequencesAndDefaultFields();
   TestExplicitStopOutputFraming();
@@ -2075,6 +2149,8 @@ int main() {
   TestStreamingOverloadIsRejectedBeforeHeaders();
   TestImagePartsRetainOrderAndIdentity();
   TestAggregateImageLimit();
+  TestContinueFinalMessage();
+  TestChatInputTokens();
   std::cout << "All OpenAI chat protocol tests passed\n";
   return 0;
 }

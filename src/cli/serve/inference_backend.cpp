@@ -71,12 +71,19 @@ struct QwenImageContext final : TextPromptContext {
   std::shared_ptr<const models::qwen::vision::Prompt> prompt;
 };
 
-tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
-                                                  std::uint32_t max_context) {
-  auto options = tokenization::ResolveQwenChatOptions(request.reasoning,
-                                                      request.add_vision_id);
+tokenization::QwenChatDialect QwenDialectOf(
+    const tokenization::QwenTokenizer& tokenizer) {
+  return tokenization::DialectOf(tokenizer);
+}
+
+tokenization::ChatTemplateOptions QwenChatOptions(
+    const ChatRequest& request, std::uint32_t max_context,
+    tokenization::QwenChatDialect dialect) {
+  auto options = tokenization::ResolveQwenChatOptions(
+      request.reasoning, request.add_vision_id, dialect);
   options.require_tool_call =
       request.tool_choice == ChatRequest::ToolChoice::kRequired;
+  options.continue_final_message = request.continue_final_message;
   // gufo #285: the rendered prompt may be as long as the context can hold.
   options.max_output_bytes =
       tokenization::RenderedPromptBoundBytes(max_context);
@@ -90,7 +97,8 @@ TextPreparedPrompt PrepareQwenPrompt(
     serve::PromptTokenCache* token_cache = nullptr) {
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
-  const auto options = QwenChatOptions(request, max_context);
+  const auto options =
+      QwenChatOptions(request, max_context, QwenDialectOf(tokenizer));
   auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, request.messages,
@@ -975,7 +983,9 @@ public:
             : std::span<const tokenization::ChatTool>{request.tools};
     std::string error_msg;
     const auto rendered = tokenization::QwenChatTemplate::Render(
-        request.messages, tools, QwenChatOptions(request, max_context_),
+        request.messages, tools,
+        QwenChatOptions(request, max_context_,
+                        QwenDialectOf(model_->GetTokenizer())),
         &error_msg);
     if (!rendered) {
       return std::nullopt;
@@ -1004,7 +1014,12 @@ public:
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
-    return QwenChatOptions(request, max_context_).enable_thinking
+    if (request.continue_final_message) {
+      return TextGenerationBackend::InitialOutputState::kContent;
+    }
+    return QwenChatOptions(request, max_context_,
+                           QwenDialectOf(model_->GetTokenizer()))
+                   .enable_thinking
                ? TextGenerationBackend::InitialOutputState::kReasoning
                : TextGenerationBackend::InitialOutputState::kContent;
   }
@@ -2485,7 +2500,9 @@ public:
             : std::span<const tokenization::ChatTool>{request.tools};
     std::string error_msg;
     const auto rendered = tokenization::QwenChatTemplate::Render(
-        request.messages, tools, QwenChatOptions(request, max_context_),
+        request.messages, tools,
+        QwenChatOptions(request, max_context_,
+                        QwenDialectOf(model_->tokenizer())),
         &error_msg);
     if (!rendered) {
       return std::nullopt;
@@ -2514,7 +2531,12 @@ public:
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
-    return QwenChatOptions(request, max_context_).enable_thinking
+    if (request.continue_final_message) {
+      return TextGenerationBackend::InitialOutputState::kContent;
+    }
+    return QwenChatOptions(request, max_context_,
+                           QwenDialectOf(model_->tokenizer()))
+                   .enable_thinking
                ? TextGenerationBackend::InitialOutputState::kReasoning
                : TextGenerationBackend::InitialOutputState::kContent;
   }
@@ -4078,6 +4100,26 @@ std::size_t InferenceBackend::count_tokens(std::string_view text) const {
 #else
   (void)text;
   return 0;
+#endif
+}
+
+std::optional<std::size_t> InferenceBackend::count_chat_tokens(
+    const ChatRequest& request) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  auto counted = request;
+  counted.cache_prompt = false;
+  auto prompt = state->scheduler->runner().PreparePrompt(counted);
+  if (!prompt.has_value() || prompt->tokens.empty()) {
+    return std::nullopt;
+  }
+  return prompt->tokens.size();
+#else
+  (void)request;
+  return std::nullopt;
 #endif
 }
 

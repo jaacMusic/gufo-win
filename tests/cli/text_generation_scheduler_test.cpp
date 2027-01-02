@@ -1570,6 +1570,23 @@ void TestCancellationWithBufferedStopPrefix() {
   }
 }
 
+void TestVisibleTextStartsTtft() {
+  auto control = std::make_shared<FakeControl>();
+  control->incremental_text_is_exact = true;
+  control->output_pieces = {"", "visible"};
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 1);
+  auto request = scheduler->Submit({1}, 8, 0.0F);
+  control->WaitForAdvance(1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  control->ReleaseAdvance();
+  const auto result = request.Wait();
+  Expect(result.text == "visible" && result.tokens.size() == 2,
+         "the hidden token is followed by visible text");
+  Expect(result.ttft_ms >= 10.0,
+         "TTFT is measured to the first visible text, not a hidden token");
+}
+
 }  // namespace
 
 void TestFirstTokenPrecedesSnapshotAndPreservesBudget() {
@@ -1909,6 +1926,7 @@ int main() {
     }
   }
   TestCapturesAtCapacityAllowQueuedProgress();
+  TestVisibleTextStartsTtft();
   TestShutdownCancelsRunnerAcquisition();
   TestSnapshotDoesNotBlockOtherRequests();
   TestDeferredAdvanceResumesMultiTokenDecode();

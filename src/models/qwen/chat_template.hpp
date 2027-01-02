@@ -98,6 +98,7 @@ enum class QwenReasoningEffort : std::uint8_t {
 enum class QwenChatDialect : std::uint8_t {
   kQwen38,
   kQwen4,
+  kAgnes,
 };
 
 /// Formatting options for rendering a conversation into a text prompt.
@@ -109,6 +110,8 @@ struct ChatTemplateOptions {
   bool preserve_thinking{true};
   bool add_vision_id{false};
   bool require_tool_call{false};
+  /// Continue the final assistant message without a generation prompt.
+  bool continue_final_message{false};
   /// Upper bound on the rendered prompt. 8 MiB matches the default HTTP body
   /// limit: 1 MiB rejected full-context prompts (262144 tokens of prose is
   /// about 1 MB of text).
@@ -140,9 +143,14 @@ inline constexpr std::size_t kMaxRenderedBytesPerToken = 128;
 /// Qwen3.8: provider-neutral minimal/high/max map to native low/xhigh/xhigh.
 /// Qwen4: minimal/low map to low, medium/high to high (its default) and
 /// xhigh/max to xhigh; thinking off is effort `off`.
+/// Agnes: defaults to xhigh and keeps low/medium/high/xhigh distinct.
 [[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
     const ReasoningOptions& reasoning, bool add_vision_id = false,
     QwenChatDialect dialect = QwenChatDialect::kQwen38);
+
+/// The dialect selected by a tokenizer loaded from GGUF metadata.
+[[nodiscard]] QwenChatDialect DialectOf(
+    const QwenTokenizer& tokenizer) noexcept;
 
 /// Deterministic, bounded Qwen ChatML formatter.
 class QwenChatTemplate {
@@ -151,6 +159,7 @@ public:
     kLegacyChatMl,
     kQwen38Reasoning,
     kQwen4Encoding,
+    kAgnesEncoding,
   };
 
   ~QwenChatTemplate() = default;
@@ -182,8 +191,14 @@ public:
   }
   [[nodiscard]] Profile GetProfile() const noexcept { return profile_; }
   [[nodiscard]] QwenChatDialect GetDialect() const noexcept {
-    return profile_ == Profile::kQwen4Encoding ? QwenChatDialect::kQwen4
-                                               : QwenChatDialect::kQwen38;
+    switch (profile_) {
+      case Profile::kQwen4Encoding:
+        return QwenChatDialect::kQwen4;
+      case Profile::kAgnesEncoding:
+        return QwenChatDialect::kAgnes;
+      default:
+        return QwenChatDialect::kQwen38;
+    }
   }
   [[nodiscard]] std::string_view GetTemplateId() const noexcept;
 
@@ -216,6 +231,12 @@ public:
   [[nodiscard]] static constexpr std::string_view
   UnslothQwen4TemplateSha256() noexcept {
     return "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
+  }
+
+  /// `Preyazz/Agnes-3.1-Flash-GGUF` tokenizer.chat_template.
+  [[nodiscard]] static constexpr std::string_view
+  AgnesTemplateSha256() noexcept {
+    return "07d4185677c19c373ef4846327a9ea9d897268af089c52ac9b4c70bb3ad0d4a8";
   }
 
   /// The dialect of a GGUF artifact's recognized template; Qwen3.8 for any

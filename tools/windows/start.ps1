@@ -213,7 +213,7 @@ if ($Last) {
 Write-Host "Looking for models..." -ForegroundColor DarkGray
 $all = @(Find-GufoGgufs $settings.ModelDirs)
 $memory = Get-GufoMemory
-$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2 }
+$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2; "agnes" = 3 }
 $targets = @($all | Where-Object { $_.Kind -eq "target" } |
   Sort-Object @{ Expression = { $familyOrder[$_.Family] } }, Name, @{ Expression = "Bytes"; Descending = $true })
 
@@ -282,6 +282,9 @@ function Get-TargetPlanBase($Target) {
         $note = "this GGUF has no MTP layer and no DFlash2 draft was found, so it decodes plainly; the -MTP repo has one: $($info.DraftDownload)"
       }
     }
+    "agnes" {
+      $vision = @(Get-GufoCompanions $Target $all "mmproj" | ForEach-Object { $_.Record }) | Select-Object -First 1
+    }
   }
   $modes += $plain
   # The largest context up to the model's recommendation that fits the carve-out.
@@ -331,7 +334,7 @@ foreach ($target in $targets) {
 }
 if ($targets.Count -eq 0) { Write-Host "  no model gufo can serve was found" -ForegroundColor Yellow }
 
-$missingFamilies = @("fn", "27b", "a3b") | Where-Object { $family = $_; -not ($targets | Where-Object { $_.Family -eq $family }) }
+$missingFamilies = @("fn", "27b", "a3b", "agnes") | Where-Object { $family = $_; -not ($targets | Where-Object { $_.Family -eq $family }) }
 if ($missingFamilies) {
   Write-Host ""
   Write-Host "Not on this machine (pip install -U huggingface_hub, then):" -ForegroundColor DarkGray

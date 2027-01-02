@@ -10,6 +10,8 @@ namespace gufo::server {
 /// socket writes never own or execute model state.
 HttpResponse HandleOpenAiChat(const HttpRequest& request,
                               TextGenerationBackend& backend);
+HttpResponse HandleOpenAiChatInputTokens(const HttpRequest& request,
+                                         TextGenerationBackend& backend);
 
 /// Responses text output uses the same reasoning/UTF-8 filter and scheduler
 /// as Chat Completions, including streaming cancellation and cache retention.

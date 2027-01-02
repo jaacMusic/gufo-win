@@ -181,6 +181,15 @@ void CheckMalformedMetadata() {
       qwen4["qwen4exp.attention.compress_ratios"])
       .resize(41);
   assert(Parse(qwen4));
+  // Agnes-3.1-Flash: Qwen4 geometry with 48 trunk layers.
+  auto agnes = qwen4;
+  agnes["qwen4exp.block_count"] = std::uint32_t{49};
+  auto& agnes_ratios = std::get<std::vector<std::uint64_t>>(
+      agnes["qwen4exp.attention.compress_ratios"]);
+  agnes_ratios.resize(49);
+  for (std::size_t i = 3; i < 48; i += 4)
+    agnes_ratios[i] = 4;
+  assert(Parse(agnes));
   for (const auto key : {"qwen4exp.rope.dimension_sections",
                          "qwen4exp.attention.compress_ratios"}) {
     auto wrong = valid;

@@ -272,7 +272,15 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
       (c.ple_layer < 0 ||
        (c.ple_ngram_size == 3 && c.ple_heads_per_ngram == 8 &&
         c.ple_head_dim == 128 && c.ple_conv_kernel == 4));
-  if (!qwen38_flash_next && !qwen4_35b_a3b) {
+  const bool agnes_3_1_flash =
+      common_geometry() && c.num_layers == 48 && c.hidden_size == 2048 &&
+      c.hc_low_rank == 256 && c.num_heads == 16 && c.ssm_num_v_heads == 32 &&
+      c.num_experts == 256 && c.num_experts_used == 8 && c.expert_ff == 512 &&
+      c.shared_expert_ff == 512 &&
+      (c.ple_layer < 0 ||
+       (c.ple_ngram_size == 3 && c.ple_heads_per_ngram == 8 &&
+        c.ple_head_dim == 128 && c.ple_conv_kernel == 4));
+  if (!qwen38_flash_next && !qwen4_35b_a3b && !agnes_3_1_flash) {
     r.Fail("unsupported Qwen3.8-Flash-Next kernel geometry");
     return std::nullopt;
   }

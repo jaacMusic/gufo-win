@@ -757,6 +757,165 @@ void TestEmptyReasoningReplayChangesThinkingSuffixTokens() {
          "Replayed reasoning keeps the full prompt as a prefix");
 }
 
+void TestQwen4ModelCardRendering() {
+  using gufo::tokenization::ChatMessage;
+  using gufo::tokenization::ChatRole;
+  using gufo::tokenization::ChatTemplateOptions;
+  using gufo::tokenization::QwenChatDialect;
+  using gufo::tokenization::QwenChatTemplate;
+  using gufo::tokenization::ResolveQwenChatOptions;
+
+  const std::vector<ChatMessage> base = {{ChatRole::kUser, "Name one color."}};
+  const auto options =
+      ResolveQwenChatOptions({}, false, QwenChatDialect::kQwen4);
+  const std::string lead =
+      "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
+  const auto rendered = QwenChatTemplate::Render(base, {}, options);
+  Expect(rendered.has_value() &&
+             *rendered == lead +
+                              "<|im_start|>user\nName one color.<|im_end|>\n"
+                              "<|im_start|>assistant\n<think>",
+         "Qwen4 default prompt matches the Unsloth template");
+
+  const auto off = ResolveQwenChatOptions({.enabled = false}, false,
+                                          QwenChatDialect::kQwen4);
+  const auto off_rendered = QwenChatTemplate::Render(base, {}, off);
+  Expect(off_rendered.has_value() &&
+             *off_rendered ==
+                 "<|im_start|>system\nReasoning effort is set to "
+                 "off.<|im_end|>\n"
+                 "<|im_start|>user\nName one color.<|im_end|>\n"
+                 "<|im_start|>assistant\n<think></think>",
+         "Qwen4 thinking off uses the off effort lead and closed think block");
+
+  const std::vector<ChatMessage> history = {
+      {ChatRole::kUser, "Name one color."},
+      {ChatRole::kAssistant, "Red", "", "I should answer with one color."},
+      {ChatRole::kUser, "Name another."},
+  };
+  const auto history_rendered = QwenChatTemplate::Render(history, {}, options);
+  Expect(history_rendered.has_value() &&
+             history_rendered->find(
+                 "<|im_start|>assistant\n<think>"
+                 "I should answer with one color.</think>Red<|im_end|>\n") !=
+                 std::string::npos,
+         "Qwen4 history uses the compact think/content encoding");
+
+  auto continued = options;
+  continued.continue_final_message = true;
+  const auto continued_rendered = QwenChatTemplate::Render(
+      std::vector<ChatMessage>{{ChatRole::kUser, "Say hi"},
+                               {ChatRole::kAssistant, "Hello"}},
+      {}, continued);
+  Expect(continued_rendered.has_value() &&
+             *continued_rendered ==
+                 lead +
+                     "<|im_start|>user\nSay hi<|im_end|>\n"
+                     "<|im_start|>assistant\n<think></think>Hello",
+         "Qwen4 continues the final assistant message without a terminator");
+
+  ChatMessage call{ChatRole::kAssistant, ""};
+  call.tool_calls.push_back({.id = "a",
+                             .name = "get_weather",
+                             .arguments = {{.name = "city", .value = "Rome"}}});
+  call.tool_calls.push_back(
+      {.id = "b",
+       .name = "get_weather",
+       .arguments = {{.name = "city", .value = "Paris"}}});
+  ChatMessage second_tool{ChatRole::kTool, "21 C"};
+  second_tool.tool_call_id = "b";
+  ChatMessage first_tool{ChatRole::kTool, "22 C"};
+  first_tool.tool_call_id = "a";
+  const std::vector<ChatMessage> tool_loop = {base[0], call, second_tool,
+                                              first_tool};
+  const auto tool_rendered = QwenChatTemplate::Render(tool_loop, {}, options);
+  Expect(tool_rendered.has_value() &&
+             tool_rendered->find(
+                 "<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+                 "Rome\n</parameter>\n</function>\n</tool_call>"
+                 "<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+                 "Paris\n</parameter>\n</function>\n</tool_call>") !=
+                 std::string::npos &&
+             tool_rendered->find("<|im_start|>tool\n22 C\n<|im_end|>\n"
+                                 "<|im_start|>tool\n21 C\n<|im_end|>\n") !=
+                 std::string::npos,
+         "Qwen4 emits XML tool calls and reorders results by call id");
+
+  const std::vector<gufo::tokenization::ChatTool> tools = {
+      {.name = "get_weather",
+       .description = "Get weather",
+       .parameters_json = R"({"type":"object"})"}};
+  const auto tool_prompt = QwenChatTemplate::Render(base, tools, options);
+  Expect(
+      tool_prompt.has_value() &&
+          tool_prompt->find("<|im_start|>system\nReasoning effort is set to "
+                            "high.\n\n# Tools\n\nYou may call one or more "
+                            "functions") != std::string::npos &&
+          tool_prompt->find("You must call at least one") == std::string::npos,
+      "Qwen4 uses the model-card tools block");
+
+  auto image = std::make_shared<const std::vector<std::uint8_t>>(1, 0);
+  std::vector<ChatMessage> vision{{ChatRole::kUser, "  look \u2003 "}};
+  vision[0].images.push_back({std::string("  look ").size(), image});
+  std::vector<std::size_t> offsets;
+  const auto vision_rendered =
+      QwenChatTemplate::Render(vision, {}, options, nullptr, &offsets);
+  Expect(vision_rendered.has_value() && offsets.size() == 1 &&
+             vision_rendered->substr(offsets[0], 13) == "<|image_pad|>" &&
+             vision_rendered->find(
+                 "<|im_start|>user\n  look <|vision_start|><|image_pad|>"
+                 "<|vision_end|>\u2003 <|im_end|>\n") != std::string::npos,
+         "Qwen4 keeps user whitespace and image markers verbatim");
+}
+
+void TestAgnesModelCardRendering() {
+  using gufo::tokenization::ChatMessage;
+  using gufo::tokenization::ChatRole;
+  using gufo::tokenization::QwenChatDialect;
+  using gufo::tokenization::QwenChatTemplate;
+  using gufo::tokenization::QwenReasoningEffort;
+  using gufo::tokenization::ResolveQwenChatOptions;
+
+  const auto default_options =
+      ResolveQwenChatOptions({}, false, QwenChatDialect::kAgnes);
+  Expect(default_options.reasoning_effort == QwenReasoningEffort::kXHigh &&
+             default_options.enable_thinking &&
+             default_options.preserve_thinking,
+         "Agnes defaults to xhigh thinking with preserved reasoning");
+  const auto medium =
+      ResolveQwenChatOptions({.effort = gufo::ReasoningEffort::kMedium}, false,
+                             QwenChatDialect::kAgnes);
+  Expect(medium.reasoning_effort == QwenReasoningEffort::kMedium,
+         "Agnes keeps medium effort distinct");
+  Expect(ResolveQwenChatOptions({.effort = gufo::ReasoningEffort::kHigh}, false,
+                                QwenChatDialect::kAgnes)
+                 .reasoning_effort == QwenReasoningEffort::kHigh,
+         "Agnes high effort stays high");
+
+  const std::vector<ChatMessage> base = {{ChatRole::kUser, "Name one color."}};
+  const auto rendered = QwenChatTemplate::Render(base, {}, default_options);
+  Expect(
+      rendered.has_value() &&
+          rendered->rfind("<|im_start|>system\nReasoning effort is set to "
+                          "xhigh.<|im_end|>\n"
+                          "<|im_start|>system\nYou are Agnes 3.1 Flash, a "
+                          "language model developed by Sapiens AI.\n",
+                          0) == 0 &&
+          rendered->find("do not repeat or re-explain the reason.<|im_end|>\n"
+                         "<|im_start|>user\nName one color.<|im_end|>\n"
+                         "<|im_start|>assistant\n<think>") != std::string::npos,
+      "Agnes emits the effort lead, identity block and think prompt");
+  const auto medium_rendered = QwenChatTemplate::Render(base, {}, medium);
+  Expect(medium_rendered.has_value() &&
+             medium_rendered->rfind("<|im_start|>system\nReasoning effort is "
+                                    "set to high.<|im_end|>\n",
+                                    0) == 0,
+         "Agnes labels medium effort as high");
+  Expect(gufo::tokenization::GenerationPrompt(false, QwenChatDialect::kAgnes) ==
+             "<|im_start|>assistant\n<think></think>",
+         "Agnes thinking-off prompt closes the think block");
+}
+
 }  // namespace
 
 int main() {
@@ -774,6 +933,8 @@ int main() {
   TestToolRendering();
   TestToolReplayPreservesGeneratedPrefix();
   TestEmptyReasoningReplayChangesThinkingSuffixTokens();
+  TestQwen4ModelCardRendering();
+  TestAgnesModelCardRendering();
   std::cout << "All QwenChatTemplate tests passed successfully!\n";
   return 0;
 }

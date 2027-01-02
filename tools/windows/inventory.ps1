@@ -224,18 +224,26 @@ function New-GufoRecord($File, [string]$Repo, [string]$Snapshot, $Header, [int64
     # trunk geometry (block_count 41) but stores only the nextn block's ~32
     # tensors, unlike the ~900-tensor target.
     $tensorCount = [int](Get-HeaderValue $Header "gguf.tensor_count" 0)
+    $blocks = [int](Get-HeaderValue $Header "$arch.block_count" 0)
     $sidecarOnly = $nextn -gt 0 -and $tensorCount -gt 0 -and $tensorCount -le 64
     if ($nextn -gt 0 -and ($embedding -ne 2048 -or $sidecarOnly)) {
       $record.Kind = "mtp"
       $record.Family = if ($embedding -eq 2048) { "a3b" } else { "fn" }
     } elseif ($embedding -eq 2048) {
       $record.Kind = "target"
-      $record.Family = "a3b"
-      $record.HasMtp = $nextn -gt 0
-      # Both local copies are the same model; the Swift header says
-      # general.name "Src", so they share one name here.
-      $name = "Qwen4-35B-A3B"
-      $record.Name = $name
+      if ($blocks - $nextn -eq 48) {
+        # Agnes-3.1-Flash shares the Qwen4 geometry but has 48 trunk layers
+        # and a model-specific chat template with a fixed identity block.
+        $record.Family = "agnes"
+        $record.HasMtp = $nextn -gt 0
+      } else {
+        $record.Family = "a3b"
+        $record.HasMtp = $nextn -gt 0
+        # Both local copies are the same model; the Swift header says
+        # general.name "Src", so they share one name here.
+        $name = "Qwen4-35B-A3B"
+        $record.Name = $name
+      }
     } else {
       $record.Kind = "target"
       $record.Family = "fn"
@@ -280,6 +288,11 @@ function Get-GufoFamilyInfo([string]$Family) {
       Title = "Qwen3.6-35B-A3B"; ServedName = "a3b"; DefaultContext = 131072
       Download = 'hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf; hf download unsloth/Qwen3.6-35B-A3B-GGUF mmproj-BF16.gguf'
       DraftDownload = 'hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf'
+      Overhead = 3.0 } }
+    "agnes" { @{
+      Title = "Agnes-3.1-Flash"; ServedName = "Preyazz/Agnes-3.1-Flash"; DefaultContext = 131072
+      Download = 'hf download Preyazz/Agnes-3.1-Flash-GGUF Agnes-3.1-Flash-Q4_K_M.gguf mmproj-Agnes-3.1-Flash-BF16.gguf'
+      DraftDownload = ''
       Overhead = 3.0 } }
     "muse" { @{
       Title = "Muse-Glimmer-1.5-30B"; ServedName = "unsloth/Muse-Glimmer-1.5-30B"; DefaultContext = 32768
@@ -351,8 +364,10 @@ function Get-GufoMemoryEstimate($Target, [int]$Context, [int]$Sessions = 1, $Dra
   $header = $Target.Header
   $arch = $Target.Arch
   $weights = $Target.Bytes / 1GB
-  # Flash-Next streams its 26.8 GiB n-gram (PLE) table from disk.
+  # Flash-Next streams its 26.8 GiB n-gram (PLE) table from disk; Agnes
+  # streams its 10.7 GiB Q4_0 table.
   if ($Target.Family -eq "fn") { $weights = [math]::Max(0, $weights - 26.8) }
+  if ($Target.Family -eq "agnes") { $weights = [math]::Max(0, $weights - 10.7) }
   $blocks = [int](Get-HeaderValue $header "$arch.block_count" 0) - [int](Get-HeaderValue $header "$arch.nextn_predict_layers" 0)
   $interval = [int](Get-HeaderValue $header "$arch.full_attention_interval" 1)
   if ($interval -lt 1) { $interval = 1 }

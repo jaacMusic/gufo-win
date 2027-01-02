@@ -49,6 +49,34 @@ void TestIq4NlExact() {
   }
 }
 
+void TestQ4_0Exact() {
+  // Exhaust half scales and every nibble; Q4_0 subtracts 8 from each nibble.
+  for (std::uint32_t scale = 0; scale < 65536; ++scale) {
+    std::array<std::uint8_t, 19> bytes{};
+    const auto half = static_cast<std::uint16_t>(scale);
+    std::memcpy(bytes.data() + 1, &half, 2);
+    for (std::size_t i = 0; i < 16; ++i)
+      bytes[i + 3] = static_cast<std::uint8_t>(i | ((15 - i) << 4));
+    std::array<float, 34> out{};
+    out.front() = out.back() = 123.0F;
+    gufo::quant::DequantizeQ4_0(bytes.data() + 1, out.data() + 1, 32);
+    for (std::size_t i = 0; i < 32; ++i) {
+      const int nibble =
+          i < 16 ? static_cast<int>(i) : static_cast<int>(31 - i);
+      const float expected =
+          gufo::quant::Fp16ToFloat(half) * static_cast<float>(nibble - 8);
+      const float actual = out[i + 1];
+      if (std::bit_cast<std::uint32_t>(actual) !=
+          std::bit_cast<std::uint32_t>(expected)) {
+        std::cerr << "Q4_0 exact mismatch at scale " << scale << '\n';
+        std::exit(1);
+      }
+    }
+    if (out.front() != 123.0F || out.back() != 123.0F)
+      std::exit(1);
+  }
+}
+
 constexpr std::size_t kBlockElements = 256;
 
 void ExpectNear(float actual, float expected, std::string_view message,
@@ -482,6 +510,7 @@ void TestModelRows(const std::filesystem::path& model_path) {
 
 int main() {
   TestIq4NlExact();
+  TestQ4_0Exact();
   TestQ4();
   TestQ6();
   TestQ3();

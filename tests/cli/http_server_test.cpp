@@ -53,6 +53,17 @@ public:
   std::size_t count_tokens(std::string_view text) const override {
     return text.size();
   }
+  std::optional<std::size_t> count_chat_tokens(
+      const gufo::server::ChatRequest& request) const override {
+    if (!support_chat_tokens) {
+      return std::nullopt;
+    }
+    std::size_t count = request.messages.size();
+    for (const auto& message : request.messages) {
+      count += message.content.size();
+    }
+    return count;
+  }
   std::optional<std::vector<std::uint32_t>> tokenize(
       std::string_view text) const override {
     return std::vector<std::uint32_t>{1, 2,
@@ -125,6 +136,7 @@ public:
   std::atomic<int> failure{0};
   std::string forced_stop_sequence;
   gufo::ReasoningOptions reasoning;
+  bool support_chat_tokens{true};
   bool wait_for_disconnect{false};
   std::atomic<bool> disconnected{false};
   std::binary_semaphore entered{0};
@@ -457,9 +469,30 @@ void TestCompatibilityRequests() {
   ExpectStatus(
       server.Post("/infill", R"({"input_prefix":"one","input_suffix":"two"})"),
       501);
+  const auto counted_messages = response_body(server.Post(
+      "/v1/messages/count_tokens",
+      R"({"model":"test","messages":[{"role":"user","content":"hi"}]})"));
+  assert(counted_messages.find("object") == nullptr &&
+         counted_messages.member_size("input_tokens") == 3);
+  const auto counted_chat = response_body(server.Post(
+      "/v1/chat/completions/input_tokens",
+      R"({"model":"test","messages":[{"role":"user","content":"hi"}],"stream":true})"));
+  assert(counted_chat.member_str("object") == "response.input_tokens" &&
+         counted_chat.member_size("input_tokens") == 3);
+  const auto counted_responses = response_body(
+      server.Post("/v1/responses/input_tokens", R"({"input":"hi"})"));
+  assert(counted_responses.member_str("object") == "response.input_tokens" &&
+         counted_responses.member_size("input_tokens") == 3);
+  ExpectStatus(server.Post("/v1/messages/count_tokens", R"({"messages":[]})"),
+               400);
+  ExpectStatus(server.Post("/v1/responses/input_tokens",
+                           R"({"model":"wrong","input":"hi"})"),
+               404);
+  server.backend->support_chat_tokens = false;
   ExpectStatus(server.Post("/v1/messages/count_tokens",
                            R"({"messages":[{"role":"user","content":"hi"}]})"),
                501);
+  server.backend->support_chat_tokens = true;
   assert(server.backend->calls == calls);
 
   const auto response = response_body(server.Post(

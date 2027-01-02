@@ -25,6 +25,8 @@ struct Format {
     case GgmlType::kF16:
     case GgmlType::kBF16:
       return {1, 2};
+    case GgmlType::kQ4_0:
+      return {32, 18};
     case GgmlType::kQ8_0:
       return {32, 34};
     case GgmlType::kQ5_1:
@@ -273,8 +275,10 @@ struct Binder {
           Get(p + "nextn.enorm.weight", hidden, 1, 1, {GgmlType::kF32});
       l.nextn_hnorm =
           Get(p + "nextn.hnorm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-      l.nextn_eh_proj =
-          Get(p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1, dense);
+      l.nextn_eh_proj = Get(
+          p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1,
+          {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kQ4_K,
+           GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
       l.nextn_head = Mixer(p + "nextn.hc_head", c, false);
     }
     return l;
@@ -349,7 +353,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     } else {
       w.ple_table =
           b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16});
+                {GgmlType::kIQ4_NL, GgmlType::kQ4_0, GgmlType::kQ8_0,
+                 GgmlType::kBF16});
     }
   }
   w.layers.reserve(c.num_layers);

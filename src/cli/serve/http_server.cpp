@@ -586,6 +586,30 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
   return std::nullopt;
 }
 
+HttpResponse ChatInputTokens(const ChatRequest& chat, TextGenerationBackend& b,
+                             bool response_object) {
+  try {
+    const auto count = b.count_chat_tokens(chat);
+    if (!count.has_value()) {
+      return Err(501, "Not Implemented",
+                 "endpoint not implemented on this text model", "server_error",
+                 "not_implemented");
+    }
+    json::Value resp = json::Value::object();
+    if (response_object) {
+      resp["object"] = "response.input_tokens";
+    }
+    resp["input_tokens"] = *count;
+    return Ok(resp);
+  } catch (const std::length_error& error) {
+    return Err(400, "Bad Request", error.what(), "invalid_request_error",
+               "context_length_exceeded");
+  } catch (const std::invalid_argument& error) {
+    return Err(400, "Bad Request", error.what(), "invalid_request_error",
+               "invalid_prompt");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Endpoint handlers
 // ---------------------------------------------------------------------------
@@ -766,6 +790,102 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   return CreateOpenAiResponse(
       req, b, chat, max_tokens, sampling_config,
       body.find("stream") != nullptr && body.find("stream")->as_bool());
+} catch (const std::length_error& error) {
+  return Err(400, "Bad Request", error.what(), "invalid_request_error",
+             "context_length_exceeded");
+} catch (const std::invalid_argument& error) {
+  return Err(400, "Bad Request", error.what(), "invalid_request_error",
+             "invalid_prompt");
+}
+
+HttpResponse OpenAiResponsesInputTokens(const HttpRequest& req,
+                                        TextGenerationBackend& b) try {
+  json::Value body;
+  try {
+    body = json::parse(req.body);
+  } catch (const std::exception& e) {
+    return Err(400, "Bad Request", e.what(), "invalid_request_error",
+               "parse_error");
+  }
+
+  std::size_t max_tokens = 0;
+  sampling::SamplingConfig sampling_config;
+  if (auto error =
+          ReadCompatibilityOptions(body, b, "max_output_tokens", &max_tokens,
+                                   &sampling_config, {}, true)) {
+    return std::move(*error);
+  }
+
+  std::vector<tokenization::ChatMessage> messages;
+  if (const auto* instructions = body.find("instructions")) {
+    if (!instructions->is_string()) {
+      return InvalidCompatibilityRequest("'instructions' must be a string");
+    }
+    messages.push_back(
+        {tokenization::ChatRole::kSystem, instructions->str(), "", ""});
+  }
+  const auto* input = body.find("input");
+  if (input != nullptr && input->is_string() && !input->str().empty()) {
+    messages.push_back({tokenization::ChatRole::kUser, input->str(), "", ""});
+  } else if (!ReadTextMessages(input, &messages, true)) {
+    return InvalidCompatibilityRequest(
+        "'input' must be nonempty text, text messages or Gufo reasoning items; "
+        "use /v1/chat/completions for images and tools");
+  }
+
+  ChatRequest chat{std::move(messages)};
+  chat.client_id = req.client_id;
+  chat.reasoning = b.reasoning_defaults();
+  return ChatInputTokens(chat, b, true);
+} catch (const std::length_error& error) {
+  return Err(400, "Bad Request", error.what(), "invalid_request_error",
+             "context_length_exceeded");
+} catch (const std::invalid_argument& error) {
+  return Err(400, "Bad Request", error.what(), "invalid_request_error",
+             "invalid_prompt");
+}
+
+HttpResponse AnthropicCountTokens(const HttpRequest& req,
+                                  TextGenerationBackend& b) try {
+  json::Value body;
+  try {
+    body = json::parse(req.body);
+  } catch (const std::exception& e) {
+    return Err(400, "Bad Request", e.what(), "invalid_request_error",
+               "parse_error");
+  }
+
+  std::size_t max_tokens = 0;
+  sampling::SamplingConfig sampling_config;
+  if (auto error =
+          ReadCompatibilityOptions(body, b, "max_tokens", &max_tokens,
+                                   &sampling_config, "stop_sequences")) {
+    return std::move(*error);
+  }
+
+  std::vector<tokenization::ChatMessage> messages;
+  if (const auto* system = body.find("system")) {
+    std::string text;
+    if (!ReadTextContent(system, &text)) {
+      return InvalidCompatibilityRequest("'system' must contain only text");
+    }
+    messages.push_back(
+        {tokenization::ChatRole::kSystem, std::move(text), "", ""});
+  }
+  if (!ReadTextMessages(body.find("messages"), &messages)) {
+    return InvalidCompatibilityRequest(
+        "'messages' must contain text messages; use /v1/chat/completions "
+        "for images and tools");
+  }
+
+  ChatRequest chat{std::move(messages)};
+  chat.client_id = req.client_id;
+  chat.reasoning = b.reasoning_defaults();
+  if (const auto error = ParseStopSequences(body.find("stop_sequences"),
+                                            StopSequenceFormat::kAnthropic,
+                                            &chat.stop_sequences))
+    return InvalidCompatibilityRequest(*error);
+  return ChatInputTokens(chat, b, false);
 } catch (const std::length_error& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
              "context_length_exceeded");
@@ -1158,12 +1278,14 @@ void HttpServer::register_routes() {
   // ---- OpenAI ----
   add("POST", "/v1/completions", OpenAiCompletions);
   add("POST", "/v1/chat/completions", HandleOpenAiChat);
+  add("POST", "/v1/chat/completions/input_tokens", HandleOpenAiChatInputTokens);
   add("POST", "/v1/responses", OpenAiResponses);
+  add("POST", "/v1/responses/input_tokens", OpenAiResponsesInputTokens);
   add("POST", "/v1/embeddings", NotImplemented);
 
   // ---- Anthropic ----
   add("POST", "/v1/messages", AnthropicMessages);
-  add("POST", "/v1/messages/count_tokens", NotImplemented);
+  add("POST", "/v1/messages/count_tokens", AnthropicCountTokens);
 
   // ---- llama-server ----
   add("POST", "/v1/rerank", NotImplemented);

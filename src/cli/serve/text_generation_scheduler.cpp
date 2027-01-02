@@ -120,6 +120,7 @@ struct ScheduledRequest {
   TextRunnerPool::Request runner_request;
   TextGenerationScheduler::Result result;
   std::optional<TextGenerationScheduler::Clock::time_point> previous_token;
+  bool text_published{false};
   std::chrono::duration<double, std::milli> inter_token_total{0};
   std::size_t inter_token_samples{0};
   bool decode_due{false};
@@ -758,11 +759,7 @@ struct TextGenerationScheduler::Impl {
       const std::shared_ptr<ScheduledRequest>& request,
       const TextDecodeSelection& selection) {
     const auto now = Clock::now();
-    if (!request->previous_token.has_value()) {
-      request->result.ttft_ms = std::chrono::duration<double, std::milli>(
-                                    now - request->request_start)
-                                    .count();
-    } else {
+    if (request->previous_token.has_value()) {
       const auto inter_token = now - *request->previous_token;
       request->inter_token_total += inter_token;
       request->result.max_inter_token_ms = std::max(
@@ -771,6 +768,14 @@ struct TextGenerationScheduler::Impl {
       ++request->inter_token_samples;
     }
     request->previous_token = now;
+    // A hidden first token shows the client nothing: its wait ends with the
+    // first text.
+    if (!request->text_published && !selection.piece.empty()) {
+      request->text_published = true;
+      request->result.ttft_ms = std::chrono::duration<double, std::milli>(
+                                    now - request->request_start)
+                                    .count();
+    }
     if (selection.piece.size() >
         request->max_output_bytes - request->generated_output_bytes) {
       CompleteFailure(request,

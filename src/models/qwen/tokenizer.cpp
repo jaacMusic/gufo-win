@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/models/qwen/chat_template.hpp"
 
 namespace gufo::tokenization {
 
@@ -569,7 +570,10 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       pre == std::optional<std::string_view>{"qwen35"} ||
       pre == std::optional<std::string_view>{"qwen4"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
-    tokenizer->ignore_merges_ = pre == std::optional<std::string_view>{"qwen4"};
+    tokenizer->qwen4_ = pre == std::optional<std::string_view>{"qwen4"};
+    tokenizer->ignore_merges_ = tokenizer->qwen4_;
+    tokenizer->agnes_ =
+        QwenChatTemplate::DialectOf(reader) == QwenChatDialect::kAgnes;
   } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
              std::optional<std::string_view>{"inkling2"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kInkling2;

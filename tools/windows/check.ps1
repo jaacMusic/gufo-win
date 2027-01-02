@@ -164,7 +164,7 @@ Section "Models (Hugging Face cache, models folders, LM Studio$(if ($ModelDir) {
 $all = @(Find-GufoGgufs $ModelDir)
 $targets = @($all | Where-Object { $_.Kind -eq "target" })
 $servable = 0
-$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2 }
+$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2; "agnes" = 3 }
 foreach ($target in ($targets | Sort-Object @{ Expression = { $familyOrder[$_.Family] } }, Name, Quant)) {
   $info = Get-GufoFamilyInfo $target.Family
   $label = "$($target.Name) $($target.Quant)"

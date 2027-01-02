@@ -1,10 +1,10 @@
 # Shared `qwen4exp` engine
 
-`qwen4exp` is the GGUF architecture used by Qwen3.8-Flash-Next and
-Qwen4-35B-A3B. The runtime lives in
+`qwen4exp` is the GGUF architecture used by Qwen3.8-Flash-Next,
+Qwen4-35B-A3B and Agnes-3.1-Flash. The runtime lives in
 [`src/models/qwen38_flash_next`](../../src/models/qwen38_flash_next); that
 directory name is historical, not a model restriction. One executor handles
-both models, and the geometry is selected from GGUF metadata by a small
+all three models, and the geometry is selected from GGUF metadata by a small
 whitelist of profiles in `config.cpp`.
 
 Two rules keep the model list maintainable:
@@ -16,19 +16,19 @@ Two rules keep the model list maintainable:
 
 ## Profiles
 
-| | `qwen38_flash_next` | `qwen4_35b_a3b` |
-| --- | --- | --- |
-| Model | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
-| Trunk layers | 48 | 40 |
-| Hidden size | 2560 | 2048 |
-| Hyper-connections | 4 streams | 4 streams |
-| HC low rank | 320 | 256 |
-| Attention heads / KV | 24 / 2 | 16 / 2 |
-| SSM value heads | 48 | 32 |
-| Experts / used | 512 / 10 | 256 / 8 |
-| Expert FF / shared FF | 640 / 640 | 512 / 512 |
-| PLE n-gram / heads / dim | 3 / 8 / 160 | 3 / 8 / 128 |
-| PLE conv kernel | 4 | 4 |
+| | `qwen38_flash_next` | `qwen4_35b_a3b` | `agnes_3_1_flash` |
+| --- | --- | --- | --- |
+| Model | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Agnes-3.1-Flash |
+| Trunk layers | 48 | 40 | 48 |
+| Hidden size | 2560 | 2048 | 2048 |
+| Hyper-connections | 4 streams | 4 streams | 4 streams |
+| HC low rank | 320 | 256 | 256 |
+| Attention heads / KV | 24 / 2 | 16 / 2 | 16 / 2 |
+| SSM value heads | 48 | 32 | 32 |
+| Experts / used | 512 / 10 | 256 / 8 | 256 / 8 |
+| Expert FF / shared FF | 640 / 640 | 512 / 512 | 512 / 512 |
+| PLE n-gram / heads / dim | 3 / 8 / 160 | 3 / 8 / 128 | 3 / 8 / 128 |
+| PLE conv kernel | 4 | 4 | 4 |
 
 The shared structural values are:
 
@@ -99,11 +99,11 @@ model may need to re-encode a format that no production kernel reads.
 
 | Tensor class | Formats accepted by the binder | HIP load behavior |
 | --- | --- | --- |
-| Dense projections | Q8_0, Q5_K, Q6_K, BF16, F16, F32 | Q8_0/BF16/F16/F32 read directly; Q5_K re-encodes to Q8_0 (Qwen4 UD-Q4_K_XL MTP block); dense Q6_K is not a production kernel format |
+| Dense projections | Q8_0, Q4_K, Q5_K, Q6_K, BF16, F16, F32 (Q4_K only for `nextn.eh_proj`) | Q8_0/BF16/F16/F32 read directly; Q4_K/Q5_K re-encode to Q8_0 (Agnes Q4_K_M and Qwen4 UD-Q4_K_XL MTP blocks); dense Q6_K is not a production kernel format |
 | Routed experts | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, IQ3_S, IQ4_XS, IQ4_NL | Read directly; the routed kernels decode Q6_K natively |
 | Token embedding / output | Q8_0, Q5_K, Q6_K, IQ4_NL, BF16, F16, F32 | Q5_K/Q6_K/IQ4_NL re-encode to Q8_0 because the embedding path's `SmallType` is BF16/F16/Q8_0/F32 |
 | HC mixers | Q8_0, Q5_K, BF16, F16, F32 | Q8_0/BF16/F16/F32 read directly; Q5_K down/up re-encode to Q8_0 and the inject dequantizes to F32 |
-| PLE table | IQ4_NL, Q8_0, BF16 | read directly from the PLE shard |
+| PLE table | IQ4_NL, Q4_0, Q8_0, BF16 | read directly from the PLE shard |
 | `ssm_conv1d` | F32 | read directly |
 | `ple_conv1d` | F32, F16 | F16 widens to F32 at load (`PleConv` reads F32) |
 
@@ -143,8 +143,9 @@ the WMMA path.
 `per_layer_token_embd.weight` is the n-gram table. Its rows are the
 concatenation of 16 hash heads, so `ple_rows` is the sum of the head vocabulary
 sizes, not a power of two. Qwen4-35B-A3B has 160,003,584 rows of 128 values in
-an IQ4_NL tensor (about 11.5 GB) in its own shard. The row count fits `uint32_t`;
-the table is read from disk rather than expanded on the device.
+an IQ4_NL tensor (about 11.5 GB) in its own shard; Agnes-3.1-Flash carries the
+same shape as a single-file Q4_0 tensor. The row count fits `uint32_t`; the
+table is read from disk rather than expanded on the device.
 
 ## Tokenizer
 
@@ -161,16 +162,19 @@ the table is read from disk rather than expanded on the device.
 
 ## Chat template
 
-Chat rendering is separate from the architecture. `chat_template.cpp` currently
-recognizes the two Qwen3.8 template hashes and the Qwen3.8 artifact name. The
-Qwen4 template (SHA-256
-`50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78`) is valid
-GGUF metadata but is not recognized, so serve falls back to `kLegacyChatMl`.
+Chat rendering is separate from the architecture. `chat_template.cpp` recognizes
+the Qwen3.8 template hashes, the Qwen3.8 artifact name, and the Qwen4 template
+hashes (`OfficialQwen4TemplateSha256()` and SHA-256
+`50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78` for the
+Unsloth GGUF). The Qwen4 profile is selected from the tokenizer `qwen4`
+pre-tokenizer; `DialectOf` also recognizes the template metadata hash.
 
-Qwen4 template semantics, for the eventual profile:
+The Qwen4 renderer emits:
 
 - A synthetic system block `Reasoning effort is set to <xhigh|high|low|off>.`
-  (default `high`; `enable_thinking=false` means `off`).
+  (default `high` for Qwen4, `xhigh` for Agnes; `enable_thinking=false` means
+  `off`). Agnes keeps low/medium/high/xhigh distinct but prints `high` for
+  medium, and appends its fixed identity system block after the effort block.
 - Reasoning wrapped in `<think>...</think>`, not the Qwen3.8 framing.
 - `preserve_thinking` defaults true and keeps reasoning from/after the last
   user turn.
@@ -178,23 +182,23 @@ Qwen4 template semantics, for the eventual profile:
 - Tool results as `<|im_start|>tool\n...\n<|im_end|>`.
 - Generation prompt `<|im_start|>assistant\n<think>`, with an immediate
   `</think>` when effort is `off`.
-
-Until that profile exists, HTTP requests work with the legacy renderer but do
-not get the Qwen4 reasoning line or exact XML tool format. This is a formatting
-gap, not a load or decode failure.
+- `continue_final_message` continues the final assistant message without its
+  terminator or a generation prompt.
 
 ## MTP
 
 The target GGUF has `nextn_predict_layers = 1` and a block at index
-`num_layers` (block 40 for Qwen4). The trunk loader binds only
-`0 .. num_layers - 1`; the draft block is used only when `--mtp-model` points at
-a sidecar.
+`num_layers` (block 40 for Qwen4, block 48 for Agnes). The trunk loader binds
+only `0 .. num_layers - 1`; the draft block is bound from the file named by
+`--mtp-model`, which may be a sidecar or the trunk file itself when it carries
+the in-file block (Agnes-3.1-Flash Q4_K_M does).
 
-`MtpWeights::Bind` parses the sidecar with `Config::FromGguf(reader, false)`, so
-the sidecar must pass the same profile whitelist, and `MtpMatches` checks the
-trunk's inference constants. The sidecar supplies its own block tensors; token
-embedding and the LM head are borrowed from the trunk. `serve` enables MTP when
-`--mtp-model` is present; `prompt` and `bench` require `--speculative mtp`.
+`MtpWeights::Bind` parses the `--mtp-model` file with
+`Config::FromGguf(reader, false)`, so it must pass the same profile whitelist,
+and `MtpMatches` checks the trunk's inference constants. That file supplies the
+draft block tensors; token embedding and the LM head are borrowed from the
+trunk. `serve` enables MTP when `--mtp-model` is present; `prompt` and `bench`
+require `--speculative mtp`.
 
 ## Adding a profile
 
@@ -226,4 +230,5 @@ embedding and the LM head are borrowed from the trunk. `serve` enables MTP when
 
 - [Qwen3.8 Flash-Next](qwen3.8-flash-next/README.md)
 - [Qwen4-35B-A3B](qwen4-35b-a3b/README.md)
+- [Agnes-3.1-Flash](agnes-3.1-flash/README.md)
 - [Model index](README.md)

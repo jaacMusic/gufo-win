@@ -134,6 +134,9 @@ Generation responses include:
 Server-Timing: ttft;dur=<milliseconds>, inter_token;dur=<milliseconds>
 ```
 
+TTFT and prefill speed count to the first non-empty visible text rather than a
+hidden or control token; prefill speed excludes queue and cache-restore time.
+
 When `stream_options.include_usage` is enabled, the terminal Chat Completions
 usage chunk also includes a namespaced `usage.gufo` object. It reports
 privacy-safe scheduler and stage metrics used by
@@ -390,6 +393,9 @@ cache snapshots. HTTP handlers do not implement model kernels.
 | `GET` | `/v1/models` | List loaded model aliases and capabilities |
 | `POST` | `/v1/responses` | Text, optional SSE streaming |
 | `POST` | `/v1/chat/completions` | Main chat, streaming, image and tool API |
+| `POST` | `/v1/chat/completions/input_tokens` | Count Chat Completions prompt tokens without generating |
+| `POST` | `/v1/responses/input_tokens` | Count Responses prompt tokens without generating |
+| `POST` | `/v1/messages/count_tokens` | Count Messages prompt tokens without generating |
 | `POST` | `/v1/completions` | Optional legacy text completion adapter |
 | `GET` | `/health` | Process liveness (aliases: `/v1/health`, `/healthz`) |
 | `GET` | `/ready` | Model and backend readiness (aliases: `/v1/ready`, `/readyz`) |
@@ -607,8 +613,14 @@ candidates. Responses and Messages honor the server's thinking defaults.
 Native Messages rejects tools, `thinking`, and `output_config`; use Chat
 Completions for tool/reasoning controls. Completions routes accept `stop`;
 Messages accepts `stop_sequences`. Responses has no stop-sequence field.
-`/infill` and `/v1/messages/count_tokens` return 501: suffix-conditioned infill
-and template-aware message counting are not implemented.
+The token-count routes accept the same request body, template, tools, images
+and model selection as their generation endpoints, and return the complete
+prompt token count without scheduling inference or updating caches, metrics or
+generation state. They may count prompts larger than the execution context.
+Chat Completions and Responses accept `stream: true` and still return JSON
+`{"object":"response.input_tokens","input_tokens":N}`; Messages returns
+`{"input_tokens":N}`. `/infill` returns 501: suffix-conditioned infill is not
+implemented.
 
 ## Chat Completions Adapter
 

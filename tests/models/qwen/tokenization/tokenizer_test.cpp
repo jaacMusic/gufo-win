@@ -272,6 +272,21 @@ void TestStopTokensFollowVocabulary() {
   Expect(gguf && gguf->IsStopToken(1) && gguf->IsStopToken(3) &&
              !gguf->IsStopToken(gguf->GetPadTokenId()),
          "GGUF padding is not a generation terminator");
+
+  GgufTokenizerBuilder qwen4;
+  qwen4.AddMetadataString("tokenizer.ggml.model", "gpt2");
+  qwen4.AddMetadataString("tokenizer.ggml.pre", "qwen4");
+  qwen4.AddMetadataStringArray("tokenizer.ggml.tokens", vocab);
+  qwen4.AddMetadataUint32("tokenizer.ggml.eos_token_id", 3);
+  qwen4.AddMetadataUint32("tokenizer.ggml.padding_token_id", 4);
+  auto qwen4_bytes = qwen4.Build();
+  auto qwen4_reader = gufo::core::GgufReader::OpenMemory(qwen4_bytes.data(),
+                                                         qwen4_bytes.size());
+  auto qwen4_tok =
+      gufo::tokenization::QwenTokenizer::CreateFromGguf(*qwen4_reader);
+  Expect(qwen4_tok && qwen4_tok->IsQwen4() && qwen4_tok->IsStopToken(4) &&
+             qwen4_tok->IsStopToken(3),
+         "Qwen4 padding token is an extra generation terminator");
 }
 
 void TestUnicodeContractionBoundary() {

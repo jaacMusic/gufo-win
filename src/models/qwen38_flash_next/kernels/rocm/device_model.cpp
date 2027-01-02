@@ -577,6 +577,9 @@ struct Uploader {
   /// kernels read Q5_K directly. Unsloth's Q5_K MTP block reaches Dense()
   /// through the small-GEMM fallback, which has no Q5_K type, so re-encode it.
   DeviceTensor DenseCopy(const TensorRef& t) {
+    if (t.type == core::GgmlType::kQ4_K && t.cols % 256 == 0)
+      return CopyKQuantAsQ8_0(t, t.cols / 256 * 144,
+                              gufo::quant::DequantizeQ4_K);
     if (t.type == core::GgmlType::kQ5_K && t.cols % 256 == 0)
       return CopyKQuantAsQ8_0(t, t.cols / 256 * 176,
                               gufo::quant::DequantizeQ5_K);

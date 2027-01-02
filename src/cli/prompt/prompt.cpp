@@ -686,7 +686,8 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
   return std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, messages, {},
-          tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
+          tokenization::ResolveQwenChatOptions(
+              reasoning, opt.add_vision_id, tokenization::DialectOf(tokenizer)),
           encoder->identity(), kDefaultContext));
 }
 
@@ -1097,8 +1098,9 @@ int RunPrompt(std::span<const char* const> args) {
         {tokenization::ChatRole::kUser, opt.prompt_text, "", ""});
     const auto reasoning = PromptReasoningOptions(opt);
     const auto rendered = tokenization::QwenChatTemplate::Render(
-        messages,
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id));
+        messages, tokenization::ResolveQwenChatOptions(
+                      reasoning, opt.add_vision_id,
+                      tokenization::QwenChatTemplate::DialectOf(*reader)));
     if (rendered.has_value()) {
       rendered_prompt = *rendered;
     } else {
@@ -1399,7 +1401,8 @@ int RunChat(std::span<const char* const> args) {
     const auto reasoning = PromptReasoningOptions(opt);
     const auto rendered_prompt = tokenization::QwenChatTemplate::Render(
         history,
-        tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id));
+        tokenization::ResolveQwenChatOptions(
+            reasoning, opt.add_vision_id, tokenization::DialectOf(*tokenizer)));
     if (!rendered_prompt.has_value()) {
       std::cerr << "Error formatting chat template.\n";
       return 1;
@@ -1452,7 +1455,8 @@ int RunChat(std::span<const char* const> args) {
 
     std::cout << '\n';
     tokenization::ChatMessage reply{tokenization::ChatRole::kAssistant, ""};
-    if (tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id)
+    if (tokenization::ResolveQwenChatOptions(
+            reasoning, opt.add_vision_id, tokenization::DialectOf(*tokenizer))
             .enable_thinking) {
       constexpr std::string_view end = "</think>";
       const auto boundary = assistant_reply.find(end);

@@ -8,8 +8,10 @@ Supported targets: `unsloth/Qwen4-35B-A3B-GGUF`, **UD-Q4_K_M** and
 
 Status: load, greedy generation and an OpenAI-compatible chat request were
 verified on Windows/gfx1151 on 2026-12-04. Performance and quality are not
-qualified; only short prompts were run. The Qwen4 chat template is not yet
-recognized by the renderer (see [Known gaps](#known-gaps)).
+qualified; only short prompts were run. The Qwen4 chat template renders the
+model-card system lead, effort defaults (thinking on, effort high), compact
+thinking history, XML tool calls and `continue_final_message`; live tool calling
+and multi-turn reasoning remain unexercised (see [Known gaps](#known-gaps)).
 
 This model uses the same `qwen4exp` executor as Qwen3.8-Flash-Next. Shared
 architecture, tensor fusion, quantization and kernel-fallback notes are in
@@ -98,13 +100,12 @@ because the weights do not fit twice in unified memory. `serve` enables MTP
 whenever `--mtp-model` is present; `prompt` and `bench` require the explicit
 `--speculative mtp`.
 
-DFlash2 uses `--speculative dflash2 --dflash-model <Q4_K_M GGUF>` instead of
-`--mtp-model`; under a single-drafter backend the two are exclusive, but
-`--speculative timed` keeps both resident and routes solo greedy cycles between
-them by measured cost (the TimedRouter; serve and bench). The current loader
-supports Q4_K/Q6_K DFlash2 matrices only: the `Q8_0`/`BF16` files from the
-default `fetch-qwen4-35b-dflash2.ps1` repository fail with `unexpected tensor
-...`. See [DFlash2 review and benchmarks](DFLASH2.md).
+DFlash2 uses `--speculative dflash2 --dflash-model <Q4_K_M or Q8_0 GGUF>`
+instead of `--mtp-model`; under a single-drafter backend the two are exclusive,
+but `--speculative timed` keeps both resident and routes solo greedy cycles
+between them by measured cost (the TimedRouter; serve and bench). The loader
+supports the Q4_K/Q6_K/Q8_0 DFlash2 recipes; BF16 is rejected. See
+[DFlash2 review and benchmarks](DFLASH2.md).
 
 The GGUF advertises a 1,048,576-token context. The verified launch used
 262,144; longer contexts were not tested.
@@ -173,10 +174,12 @@ separate tensor names, profile and fast paths are unchanged; see
 
 ## Known gaps
 
-- **Chat template.** The Qwen4 template is not recognized, so serve uses the
-  legacy ChatML renderer. Requests work, but the synthetic
-  `Reasoning effort is set to ...` system line and Qwen4's exact `<tool_call>`
-  XML format are not emitted. The template and its semantics are recorded in
+- **Chat template.** The Qwen4 renderer emits the synthetic
+  `Reasoning effort is set to ...` system line, compact thinking history and
+  the `<tool_call>` XML format from the model card, and stops on the Qwen4
+  padding token as an extra EOS. Template output is unit-tested; live tool
+  calling, `preserve_thinking` and multi-turn reasoning were not exercised.
+  The template and its semantics are recorded in
   [the engine guide](../qwen4exp-engine.md#chat-template).
 - **Fast paths.** The WMMA attention, fused attention/SSM/HC prefill GEMMs,
   one-launch HC decode mixer and Q5_K routed down now accept both profiles;
@@ -187,8 +190,9 @@ separate tensor names, profile and fast paths are unchanged; see
 - **Quality.** No independent logit comparison, perplexity or task suite.
 - **Vision.** Text and images work with `mmproj-BF16.gguf` beside the model
   (auto-loaded); only one test image was checked.
-- **Template/HTTP edge cases.** Tool calling, `preserve_thinking`, developer
-  roles and multi-turn reasoning were not exercised.
+- **Template/HTTP edge cases.** `continue_final_message` validation is
+  unit-tested; tool calling, `preserve_thinking`, developer roles and
+  multi-turn reasoning were not exercised against the live model.
 
 See [quality](QUALITY.md), [benchmarks](BENCHMARKS.md) and
 [experiments](EXPERIMENTS.md).

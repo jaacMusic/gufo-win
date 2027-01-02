@@ -163,7 +163,7 @@ if ($Last) {
 Write-Host "Looking for models..." -ForegroundColor DarkGray
 $all = @(Find-GufoGgufs)
 $memory = Get-GufoMemory
-$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2; "muse" = 3 }
+$familyOrder = @{ "fn" = 0; "27b" = 1; "a3b" = 2; "muse" = 3; "agnes" = 4 }
 $targets = @($all | Where-Object { $_.Kind -eq "target" -and $_.MissingShards.Count -eq 0 } |
   Sort-Object @{ Expression = { $familyOrder[$_.Family] } }, Name, @{ Expression = "Bytes"; Descending = $true })
 if ($Model) {
@@ -221,6 +221,7 @@ function Get-Option($Target) {
         if ($draft) { $draftKind = "DFlash2" }
       }
     }
+    "agnes" { if ($Target.HasMtp) { $draftKind = "MTP" } }
   }
   $vision = @(Get-GufoCompanions $Target $all "mmproj" | ForEach-Object { $_.Record }) | Select-Object -First 1
   if (-not $vision -and $Target.Family -eq "a3b" -and $Target.Arch -ne "qwen4exp") {
@@ -266,7 +267,7 @@ if ($MtpInModel) {
   if ($MtpModel) { Write-Host "-MtpInModel and -MtpModel are mutually exclusive" -ForegroundColor Red; exit 1 }
   if ($DraftSel -in @("dflash", "timed")) { Write-Host "-MtpInModel and -DraftSel $DraftSel are mutually exclusive" -ForegroundColor Red; exit 1 }
   foreach ($o in $options) {
-    if ($o.Target.Family -ne "a3b" -or -not $o.Target.HasMtp) {
+    if (($o.Target.Family -ne "a3b" -and $o.Target.Family -ne "agnes") -or -not $o.Target.HasMtp) {
       Write-Host "no in-model MTP layers: $($o.Target.Name) needs an MTP sidecar" -ForegroundColor Red; exit 1
     }
     $o.Draft = $null
@@ -293,7 +294,7 @@ function Show-Models {
     Write-Host ("  {0}  {1,-26} {2,-12} {3,9}  {4,-14} {5}" -f ($i + 1), $o.Target.Name, $o.Target.Quant,
       (Format-GufoGiB ($o.Target.Bytes / 1GB)), ($tags -join " + "), $(if ($fit -eq "fits") { "" } else { $fit })) -ForegroundColor $color
   }
-  $missing = @("fn", "27b", "a3b", "muse") | Where-Object { $f = $_; -not ($targets | Where-Object { $_.Family -eq $f }) }
+  $missing = @("fn", "27b", "a3b", "muse", "agnes") | Where-Object { $f = $_; -not ($targets | Where-Object { $_.Family -eq $f }) }
   if ($missing) {
     Write-Host ""
     Write-Host "  Not on this machine (pip install -U huggingface_hub, then):" -ForegroundColor DarkGray
@@ -389,6 +390,9 @@ function New-Plan($o, $f) {
         # Muse-Glimmer serves DFlash2 only (serve rejects every other backend).
         # 15 drafts measured best at 32K: docs\models\muse-glimmer\PERF-RESEARCH.md
         $llm += @("--speculative", "dflash2", "--dflash-model", $o.Draft.Path, "--draft-tokens", $(if ($dt) { $dt } else { "15" }))
+      }
+      "agnes" {
+        $llm += @("--speculative", "mtp", "--mtp-model", $t.Path, "--draft-tokens", $(if ($dt) { $dt } else { "6" }))
       }
       "a3b" {
         if ($o.DraftKind -eq "timed") {

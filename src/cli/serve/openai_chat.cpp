@@ -612,6 +612,15 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
     output->chat.cache_prompt = cache_prompt->as_bool();
   }
+  if (const auto* continue_final = body.find("continue_final_message");
+      continue_final != nullptr && !continue_final->is_null()) {
+    if (!continue_final->is_bool()) {
+      return Error(400, "Bad Request",
+                   "'continue_final_message' must be a boolean",
+                   "invalid_continue_final_message");
+    }
+    output->chat.continue_final_message = continue_final->as_bool();
+  }
   if (const auto error =
           ParseStopSequences(body.find("stop"), StopSequenceFormat::kOpenAi,
                              &output->chat.stop_sequences)) {
@@ -632,6 +641,13 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                    "invalid_messages");
     }
     output->chat.messages.push_back(std::move(message));
+  }
+  if (output->chat.continue_final_message &&
+      output->chat.messages.back().role != tokenization::ChatRole::kAssistant) {
+    return Error(400, "Bad Request",
+                 "'continue_final_message' requires the final message to be an "
+                 "assistant message",
+                 "invalid_continue_final_message");
   }
 
   std::string parse_error;
@@ -2211,6 +2227,39 @@ HttpResponse CreateOpenAiResponse(const HttpRequest& request,
           .body = response.dump(),
           .headers = {{"Server-Timing", *timing}},
           .log_details = stream_log->details};
+}
+
+HttpResponse HandleOpenAiChatInputTokens(const HttpRequest& request,
+                                         TextGenerationBackend& backend) {
+  ParsedChatRequest parsed;
+  const auto defaults = backend.sampling_defaults();
+  parsed.max_tokens = defaults.max_tokens;
+  parsed.sampling = defaults.sampling;
+  if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
+    return std::move(*error);
+  }
+  try {
+    const auto count = backend.count_chat_tokens(parsed.chat);
+    if (!count.has_value()) {
+      json::Value response = json::Value::object();
+      json::Value error = json::Value::object();
+      error["message"] = "endpoint not implemented on this text model";
+      error["type"] = "server_error";
+      error["code"] = "not_implemented";
+      response["error"] = std::move(error);
+      return {
+          .status = 501, .reason = "Not Implemented", .body = response.dump()};
+    }
+    json::Value response = json::Value::object();
+    response["object"] = "response.input_tokens";
+    response["input_tokens"] = *count;
+    return {.status = 200, .reason = "OK", .body = response.dump()};
+  } catch (const std::invalid_argument& exception) {
+    return Error(400, "Bad Request", exception.what(), "invalid_prompt");
+  } catch (const std::length_error& exception) {
+    return Error(400, "Bad Request", exception.what(),
+                 "context_length_exceeded");
+  }
 }
 
 HttpResponse HandleOpenAiChat(const HttpRequest& request,

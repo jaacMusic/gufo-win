@@ -123,6 +123,7 @@ struct ChatRequest {
   ToolChoice tool_choice{ToolChoice::kAuto};
   ReasoningOptions reasoning;
   bool add_vision_id{false};
+  bool continue_final_message{false};
   /// Bypass prompt reuse for this request; its completed state may be retained.
   bool cache_prompt{true};
   std::vector<std::string> stop_sequences;
@@ -323,6 +324,14 @@ public:
 
   [[nodiscard]] virtual std::size_t count_tokens(
       std::string_view text) const = 0;
+
+  /// Prompt tokens for a chat request, including rendered template, tools and
+  /// image expansion. Nullopt when the backend cannot count it.
+  [[nodiscard]] virtual std::optional<std::size_t> count_chat_tokens(
+      const ChatRequest& request) const {
+    (void)request;
+    return std::nullopt;
+  }
 
   /// Maps an OpenAI logit_bias key to a single vocabulary token; nullopt
   /// when the backend has no tokenizer or the key is not one single token.

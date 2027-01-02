@@ -22,79 +22,79 @@ import (
 )
 
 var (
-	u32         = syscall.NewLazyDLL("user32.dll")
-	gdi         = syscall.NewLazyDLL("gdi32.dll")
-	comct       = syscall.NewLazyDLL("comctl32.dll")
-	cdlg        = syscall.NewLazyDLL("comdlg32.dll")
-	shl         = syscall.NewLazyDLL("shell32.dll")
-	ole         = syscall.NewLazyDLL("ole32.dll")
-	pRegClass   = u32.NewProc("RegisterClassExW")
-	pCreateWin  = u32.NewProc("CreateWindowExW")
-	pDefProc    = u32.NewProc("DefWindowProcW")
-	pShowWin    = u32.NewProc("ShowWindow")
-	pGetMsg     = u32.NewProc("GetMessageW")
-	pTranslate  = u32.NewProc("TranslateMessage")
-	pDispatch   = u32.NewProc("DispatchMessageW")
-	pPostQuit   = u32.NewProc("PostQuitMessage")
-	pPostMsg    = u32.NewProc("PostMessageW")
-	pIsDlg      = u32.NewProc("IsDialogMessageW")
-	pTrack      = u32.NewProc("TrackMouseEvent")
-	pSetCur     = u32.NewProc("SetCursor")
-	pGetCurP    = u32.NewProc("GetCursorPos")
-	pS2C        = u32.NewProc("ScreenToClient")
-	pInvalid    = u32.NewProc("InvalidateRect")
-	pBeginPaint = u32.NewProc("BeginPaint")
-	pEndPaint   = u32.NewProc("EndPaint")
-	pSetTimer   = u32.NewProc("SetTimer")
-	pGetCliRc   = u32.NewProc("GetClientRect")
-	pGetWinRc   = u32.NewProc("GetWindowRect")
-	pMoveWin    = u32.NewProc("MoveWindow")
-	pSendMsg    = u32.NewProc("SendMessageW")
-	pSetWinTxt  = u32.NewProc("SetWindowTextW")
-	pGetWinTxt  = u32.NewProc("GetWindowTextW")
-	pGetTxtLen  = u32.NewProc("GetWindowTextLengthW")
-	pEnableWin  = u32.NewProc("EnableWindow")
-	pDestroyWin = u32.NewProc("DestroyWindow")
-	pMsgBox     = u32.NewProc("MessageBoxW")
-	pLoadCursor = u32.NewProc("LoadCursorW")
-	pFillRc     = u32.NewProc("FillRect")
-	pFrameRc    = u32.NewProc("FrameRect")
-	pDrawTxt    = u32.NewProc("DrawTextW")
-	pSysMetrics = u32.NewProc("GetSystemMetrics")
-	pSetFocus   = u32.NewProc("SetFocus")
-	pGetMod     = k32.NewProc("GetModuleHandleW")
-	pCreateFont = gdi.NewProc("CreateFontW")
-	pSolidBrush = gdi.NewProc("CreateSolidBrush")
-	pCreatePen  = gdi.NewProc("CreatePen")
-	pCompDC     = gdi.NewProc("CreateCompatibleDC")
-	pCompBmp    = gdi.NewProc("CreateCompatibleBitmap")
-	pSelectObj  = gdi.NewProc("SelectObject")
-	pDeleteObj  = gdi.NewProc("DeleteObject")
-	pDeleteDC   = gdi.NewProc("DeleteDC")
-	pBitBlt     = gdi.NewProc("BitBlt")
-	pSetBkMode  = gdi.NewProc("SetBkMode")
-	pSetTxtCol  = gdi.NewProc("SetTextColor")
-	pSetBkCol   = gdi.NewProc("SetBkColor")
-	pPolyline   = gdi.NewProc("Polyline")
-	pPolygon    = gdi.NewProc("Polygon")
-	pRoundRgn   = gdi.NewProc("CreateRoundRectRgn")
-	pFillRgn    = gdi.NewProc("FillRgn")
-	pEllipse    = gdi.NewProc("Ellipse")
-	pStock      = gdi.NewProc("GetStockObject")
-	pInitComctl = comct.NewProc("InitCommonControlsEx")
-	pGetOpen    = cdlg.NewProc("GetOpenFileNameW")
-	pBrowseDir  = shl.NewProc("SHBrowseForFolderW")
-	pPathFromID = shl.NewProc("SHGetPathFromIDListW")
-	pParseName  = shl.NewProc("SHParseDisplayName")
-	pTaskFree   = ole.NewProc("CoTaskMemFree")
-	pDpiAw      = u32.NewProc("SetProcessDpiAwarenessContext")
-	pDpiSys      = u32.NewProc("GetDpiForSystem")
-	pOpenClip    = u32.NewProc("OpenClipboard")
-	pEmptyClip   = u32.NewProc("EmptyClipboard")
-	pSetClip     = u32.NewProc("SetClipboardData")
-	pCloseClip   = u32.NewProc("CloseClipboard")
-	pGlobalAlloc = k32.NewProc("GlobalAlloc")
-	pGlobalLock  = k32.NewProc("GlobalLock")
+	u32           = syscall.NewLazyDLL("user32.dll")
+	gdi           = syscall.NewLazyDLL("gdi32.dll")
+	comct         = syscall.NewLazyDLL("comctl32.dll")
+	cdlg          = syscall.NewLazyDLL("comdlg32.dll")
+	shl           = syscall.NewLazyDLL("shell32.dll")
+	ole           = syscall.NewLazyDLL("ole32.dll")
+	pRegClass     = u32.NewProc("RegisterClassExW")
+	pCreateWin    = u32.NewProc("CreateWindowExW")
+	pDefProc      = u32.NewProc("DefWindowProcW")
+	pShowWin      = u32.NewProc("ShowWindow")
+	pGetMsg       = u32.NewProc("GetMessageW")
+	pTranslate    = u32.NewProc("TranslateMessage")
+	pDispatch     = u32.NewProc("DispatchMessageW")
+	pPostQuit     = u32.NewProc("PostQuitMessage")
+	pPostMsg      = u32.NewProc("PostMessageW")
+	pIsDlg        = u32.NewProc("IsDialogMessageW")
+	pTrack        = u32.NewProc("TrackMouseEvent")
+	pSetCur       = u32.NewProc("SetCursor")
+	pGetCurP      = u32.NewProc("GetCursorPos")
+	pS2C          = u32.NewProc("ScreenToClient")
+	pInvalid      = u32.NewProc("InvalidateRect")
+	pBeginPaint   = u32.NewProc("BeginPaint")
+	pEndPaint     = u32.NewProc("EndPaint")
+	pSetTimer     = u32.NewProc("SetTimer")
+	pGetCliRc     = u32.NewProc("GetClientRect")
+	pGetWinRc     = u32.NewProc("GetWindowRect")
+	pMoveWin      = u32.NewProc("MoveWindow")
+	pSendMsg      = u32.NewProc("SendMessageW")
+	pSetWinTxt    = u32.NewProc("SetWindowTextW")
+	pGetWinTxt    = u32.NewProc("GetWindowTextW")
+	pGetTxtLen    = u32.NewProc("GetWindowTextLengthW")
+	pEnableWin    = u32.NewProc("EnableWindow")
+	pDestroyWin   = u32.NewProc("DestroyWindow")
+	pMsgBox       = u32.NewProc("MessageBoxW")
+	pLoadCursor   = u32.NewProc("LoadCursorW")
+	pFillRc       = u32.NewProc("FillRect")
+	pFrameRc      = u32.NewProc("FrameRect")
+	pDrawTxt      = u32.NewProc("DrawTextW")
+	pSysMetrics   = u32.NewProc("GetSystemMetrics")
+	pSetFocus     = u32.NewProc("SetFocus")
+	pGetMod       = k32.NewProc("GetModuleHandleW")
+	pCreateFont   = gdi.NewProc("CreateFontW")
+	pSolidBrush   = gdi.NewProc("CreateSolidBrush")
+	pCreatePen    = gdi.NewProc("CreatePen")
+	pCompDC       = gdi.NewProc("CreateCompatibleDC")
+	pCompBmp      = gdi.NewProc("CreateCompatibleBitmap")
+	pSelectObj    = gdi.NewProc("SelectObject")
+	pDeleteObj    = gdi.NewProc("DeleteObject")
+	pDeleteDC     = gdi.NewProc("DeleteDC")
+	pBitBlt       = gdi.NewProc("BitBlt")
+	pSetBkMode    = gdi.NewProc("SetBkMode")
+	pSetTxtCol    = gdi.NewProc("SetTextColor")
+	pSetBkCol     = gdi.NewProc("SetBkColor")
+	pPolyline     = gdi.NewProc("Polyline")
+	pPolygon      = gdi.NewProc("Polygon")
+	pRoundRgn     = gdi.NewProc("CreateRoundRectRgn")
+	pFillRgn      = gdi.NewProc("FillRgn")
+	pEllipse      = gdi.NewProc("Ellipse")
+	pStock        = gdi.NewProc("GetStockObject")
+	pInitComctl   = comct.NewProc("InitCommonControlsEx")
+	pGetOpen      = cdlg.NewProc("GetOpenFileNameW")
+	pBrowseDir    = shl.NewProc("SHBrowseForFolderW")
+	pPathFromID   = shl.NewProc("SHGetPathFromIDListW")
+	pParseName    = shl.NewProc("SHParseDisplayName")
+	pTaskFree     = ole.NewProc("CoTaskMemFree")
+	pDpiAw        = u32.NewProc("SetProcessDpiAwarenessContext")
+	pDpiSys       = u32.NewProc("GetDpiForSystem")
+	pOpenClip     = u32.NewProc("OpenClipboard")
+	pEmptyClip    = u32.NewProc("EmptyClipboard")
+	pSetClip      = u32.NewProc("SetClipboardData")
+	pCloseClip    = u32.NewProc("CloseClipboard")
+	pGlobalAlloc  = k32.NewProc("GlobalAlloc")
+	pGlobalLock   = k32.NewProc("GlobalLock")
 	pGlobalUnlock = k32.NewProc("GlobalUnlock")
 )
 
@@ -149,25 +149,26 @@ const (
 	esReadonly = 0x0800
 	cbsDropL   = 0x0003
 	// listview
-	lvmFirst      = 0x1000
-	lvmInsItemW   = lvmFirst + 77
-	lvmSetItemTxt = lvmFirst + 116 // LVM_SETITEMTEXTW
-	lvmInsColW    = lvmFirst + 97
-	lvmDelAll     = lvmFirst + 9
-	lvmSetExt     = lvmFirst + 54
-	lvmSetColW    = lvmFirst + 30
-	lvmSetState   = lvmFirst + 43 // LVM_SETITEMSTATE
-	lvsExFullRow  = 0x20
-	lvsExDblBuf   = 0x00010000
-	lvifText      = 0x0001
-	lvsReport     = 0x0001
-	lvsSingleSel  = 0x0004
-	lvsShowSel    = 0x0008
-	lvnItemChg    = -101
-	nmDblClk      = -3
-	lvisSelected  = 0x0002
-	swHide        = 0
-	swShow        = 5
+	lvmFirst         = 0x1000
+	lvmInsItemW      = lvmFirst + 77
+	lvmSetItemTxt    = lvmFirst + 116 // LVM_SETITEMTEXTW
+	lvmInsColW       = lvmFirst + 97
+	lvmDelAll        = lvmFirst + 9
+	lvmSetExt        = lvmFirst + 54
+	lvmSetColW       = lvmFirst + 30
+	lvmSetItemHeight = lvmFirst + 29 // LVM_SETITEMHEIGHT
+	lvmSetState      = lvmFirst + 43 // LVM_SETITEMSTATE
+	lvsExFullRow     = 0x20
+	lvsExDblBuf      = 0x00010000
+	lvifText         = 0x0001
+	lvsReport        = 0x0001
+	lvsSingleSel     = 0x0004
+	lvsShowSel       = 0x0008
+	lvnItemChg       = -101
+	nmDblClk         = -3
+	lvisSelected     = 0x0002
+	swHide           = 0
+	swShow           = 5
 )
 
 type rect struct{ l, t, r, b int32 }
@@ -234,32 +235,33 @@ type point struct{ x, y int32 }
 func rgb(r, g, b uint32) uintptr { return uintptr(b<<16 | g<<8 | r) }
 
 var (
-	colBg                                                                           = rgb(249, 250, 251)
+	colBg                                                                           = rgb(246, 248, 250)
 	colCard                                                                         = rgb(255, 255, 255)
 	colField                                                                        = rgb(255, 255, 255)
-	colTrack                                                                        = rgb(247, 247, 247) // Strata --st-surface-2 #f7f7f7
-	colBorder                                                                       = rgb(222, 229, 238) // Strata --st-line #dee5ee
-	colAccent                                                                       = rgb(16, 185, 129)  // Strata --st-accent #10b981 emerald
-	colAccent2                                                                      = rgb(12, 138, 96)   // Strata --st-accent-hover #0c8a60
-	colWarn                                                                         = rgb(227, 155, 11)  // Strata --st-warn #e39b0b
-	colDanger                                                                       = rgb(224, 40, 63)   // Strata --st-danger #e0283f
-	colText                                                                         = rgb(34, 30, 31)    // Strata --st-ink #221e1f
-	colSub                                                                          = rgb(111, 111, 111) // Strata --st-ink-muted #6f6f6f
-	colMuted                                                                        = rgb(156, 160, 168) // light neutral: hints, section labels
-	colLine                                                                         = rgb(222, 229, 238) // Strata --st-line #dee5ee
-	colAcc50                                                                        = rgb(236, 253, 245) // Strata --st-accent-tint #ecfdf5
-	colAcc6                                                                         = rgb(12, 138, 96)   // Strata --st-accent-hover #0c8a60 (primary hot)
-	colWarn50                                                                       = rgb(255, 246, 224) // Strata --st-warn-tint #fff6e0
-	colDang50                                                                       = rgb(253, 236, 238) // Strata --st-danger-tint #fdecee
-	colOk                                                                           = rgb(16, 185, 129)  // Strata --st-accent #10b981
-	colOk50                                                                         = rgb(236, 253, 245) // Strata --st-accent-tint #ecfdf5
-	colCodeBg                                                                         = rgb(27, 31, 35) // Strata --st-code-bg #1b1f23
-	colCodeIn                                                                         = rgb(230, 233, 236)
-	colSide                                                                           = rgb(255, 255, 255)
-	colSideT                                                                        = rgb(48, 48, 48)    // Strata --st-ink-soft #303030
-	colSideA                                                                        = rgb(236, 253, 245) // Strata --st-accent-tint #ecfdf5
+	colTrack                                                                        = rgb(242, 244, 247)
+	colBorder                                                                       = rgb(222, 226, 232)
+	colAccent                                                                       = rgb(5, 150, 105)
+	colAccent2                                                                      = rgb(4, 120, 87)
+	colWarn                                                                         = rgb(180, 83, 9)
+	colDanger                                                                       = rgb(190, 24, 60)
+	colText                                                                         = rgb(18, 27, 38)
+	colSub                                                                          = rgb(91, 100, 114)
+	colMuted                                                                        = rgb(125, 134, 148)
+	colLine                                                                         = rgb(222, 226, 232)
+	colAcc50                                                                        = rgb(236, 253, 245)
+	colAcc6                                                                         = rgb(4, 120, 87)
+	colWarn50                                                                       = rgb(255, 247, 237)
+	colDang50                                                                       = rgb(255, 237, 239)
+	colOk                                                                           = rgb(5, 150, 105)
+	colOk50                                                                         = rgb(236, 253, 245)
+	colCodeBg                                                                       = rgb(18, 24, 33)
+	colCodeIn                                                                       = rgb(229, 233, 238)
+	colSide                                                                         = rgb(255, 255, 255)
+	colSideT                                                                        = rgb(42, 48, 58)
+	colSideA                                                                        = rgb(236, 253, 245)
 	brBg, brCard, brField, brTrack, brBorder, brAccent, brAccent2, brDanger, brWarn uintptr
 	brAcc50, brAcc6, brWarn50, brDang50, brOk50, brLine, brMuted                    uintptr
+	brShadow, brHover                                                               uintptr
 	hFont, hFontBig, hFontSub, hFontMono, hFontTitle, hFontBold, hFontIcon          uintptr
 )
 var brSide, brSideAct, brCode uintptr
@@ -274,6 +276,7 @@ func initGDI() {
 	brHot1, brHotGhost, brHotDanger = mk(colAcc6), mk(colTrack), mk(colDang50)
 	brAcc50, brAcc6, brWarn50, brDang50, brOk50, brLine, brMuted =
 		mk(colAcc50), mk(colAcc6), mk(colWarn50), mk(colDang50), mk(colOk50), mk(colLine), mk(colMuted)
+	brShadow, brHover = mk(rgb(232, 235, 240)), mk(colTrack)
 }
 func initFonts() {
 	f := func(h int32, weight uint32, face string) uintptr {
@@ -335,24 +338,26 @@ type snap struct {
 }
 
 var (
-	hwndMain                       uintptr
-	listH                          uintptr
-	logH                           uintptr
-	findH                          uintptr
-	shown                          []int // table row -> index in uiModels after the filter
-	hInst                          uintptr
-	uiMu                           sync.Mutex
-	curS                           snap
+	hwndMain                               uintptr
+	listH                                  uintptr
+	logH                                   uintptr
+	findH                                  uintptr
+	emptyH                                 uintptr
+	scanning                               = true
+	shown                                  []int // table row -> index in uiModels after the filter
+	hInst                                  uintptr
+	uiMu                                   sync.Mutex
+	curS                                   snap
 	cpuHis, gpuHis, engHis, ramHis, genHis []float64
-	uiModels                       []Model
-	selIdx                         = -1
-	hotID                          = 0
-	sortCol                        = -1
-	sortAsc                        = true
-	curTab                         = 0
-	scanInfo                       = "scanning models..."
-	pendMu                         sync.Mutex
-	pendLog                        []string
+	uiModels                               []Model
+	selIdx                                 = -1
+	hotID                                  = 0
+	sortCol                                = -1
+	sortAsc                                = true
+	curTab                                 = 0
+	scanInfo                               = "scanning models..."
+	pendMu                                 sync.Mutex
+	pendLog                                []string
 )
 
 func post(m uintptr)      { pPostMsg.Call(hwndMain, m, 0, 0) }
@@ -453,7 +458,8 @@ func max32(a, b int32) int32 {
 func setModels(r *scanResult) {
 	uiMu.Lock()
 	uiModels = r.Models
-	scanInfo = fmt.Sprintf("%d models - scan %d ms - %s", len(r.Models), r.Ms, strings.Join(r.Roots, "  |  "))
+	scanning = false
+	scanInfo = fmt.Sprintf("%d models - scan %d ms", len(r.Models), r.Ms)
 	uiMu.Unlock()
 }
 func push(h []float64, v float64) []float64 {
@@ -625,6 +631,7 @@ const (
 	idRescan
 	idModelSet
 	idCopy
+	idClearFilter
 )
 
 type btn struct {
@@ -634,9 +641,43 @@ type btn struct {
 	style int // 0 ghost, 1 primary, 2 danger, 3 sidebar item
 }
 
+type contentLayout struct {
+	cards []rect
+	diskY int32
+	body  rect
+}
+
+// contentLayout keeps the dashboard grid responsive instead of letting five
+// cards compress into unusable slivers on narrower windows.
+func layoutContent(w, h int32) contentLayout {
+	left := sideW() + si(24)
+	avail := w - left - si(24)
+	if avail < si(100) {
+		avail = si(100)
+	}
+	cols, gap := int32(5), si(12)
+	for cols > 1 && avail/cols < si(140) {
+		cols--
+	}
+	cw := (avail - gap*(cols-1)) / cols
+	cards := make([]rect, 0, 5)
+	for i := int32(0); i < 5; i++ {
+		x := left + (i%cols)*(cw+gap)
+		y := si(80) + (i/cols)*(si(120)+si(10))
+		cards = append(cards, rc(x, y, cw, si(120)))
+	}
+	rows := (len(cards) + int(cols) - 1) / int(cols)
+	next := si(80) + int32(rows)*(si(120)+si(10))
+	body := rc(left, next+si(38), w-si(24), h-si(56))
+	if body.b < body.t {
+		body.b = body.t + si(120)
+	}
+	return contentLayout{cards: cards, diskY: next, body: body}
+}
+
 func layoutMain(w, h int32) (hdr, tabs []btn) {
-	g := si(8)
-	b1, b2, b3, b4 := si(88), si(68), si(84), si(132)
+	g := si(6)
+	b1, b2, b3, b4 := si(80), si(62), si(78), si(124)
 	// the avatar circle sits past the buttons at the far right of the top bar
 	av := si(32) + si(16)
 	mk := func(x, y, wd, ht int32, id int, label string, style int) btn {
@@ -653,11 +694,14 @@ func layoutMain(w, h int32) (hdr, tabs []btn) {
 		mk(si(12), 156, sn, 44, idTabL, "Engine log", 3),
 		mk(si(12), 208, sn, 44, idRescan, "Rescan models", 3),
 		mk(si(12), 256, sn, 44, idModelSet, "Model settings", 3))
+	b := bodyRect(w, h)
+	hdr = append(hdr, mk(b.r-si(62), b.t+si(15), si(40), si(20), idClearFilter, "×", 0))
 	return
 }
 
 // sideW is the sidebar width in device pixels (w-72.5 in the reference UI).
 func sideW() int32                 { return si(240) }
+func clearVisible() bool           { return curTab == 0 && findH != 0 }
 func inBtn(b btn, x, y int32) bool { return x >= b.r.l && x < b.r.r && y >= b.r.t && y < b.r.b }
 func rc(x, y, w, h int32) rect     { return rect{x, y, x + w, y + h} }
 
@@ -693,6 +737,7 @@ func createMainWindow() {
 		lc := lvCol{mask: 0xF, cx: si(cx), text: ptr(listColTitles[i]), sub: int32(i)}
 		pSendMsg.Call(listH, lvmInsColW, uintptr(i), uintptr(unsafe.Pointer(&lc)))
 	}
+	pSendMsg.Call(listH, lvmSetItemHeight, ^uintptr(0), uintptr(si(42)))
 	logH = createChild("EDIT", "", wsChild|wsVScroll|esMulti|esAutoV|esReadonly, si(14), si(238), si(1000), si(400), hwndMain)
 	pSendMsg.Call(logH, wmSetFont, hFontMono, 1)
 	pSendMsg.Call(logH, emLimit, 1<<20, 0)
@@ -704,6 +749,9 @@ func createMainWindow() {
 	pSendMsg.Call(findH, wmSetFont, hFont, 1)
 	pSendMsg.Call(findH, emLimit, 64, 0)
 	pSendMsg.Call(findH, 0x1501, 1, uintptr(unsafe.Pointer(ptr("Filter models")))) // EM_SETCUEBANNER
+	emptyH = createChild("STATIC", "", wsChild|wsVisible|esMulti|esReadonly, 0, 0, 0, 0, hwndMain)
+	pSendMsg.Call(emptyH, wmSetFont, hFontSub, 1)
+	pShowWin.Call(emptyH, swHide)
 	layoutChildren()
 }
 
@@ -722,7 +770,14 @@ func layoutChildren() {
 	i := bodyInner(r.r, r.b)
 	pMoveWin.Call(listH, uintptr(i.l), uintptr(i.t), uintptr(i.r-i.l), uintptr(i.b-i.t), 1)
 	pMoveWin.Call(logH, uintptr(b.l+si(1)), uintptr(b.t+si(1)), uintptr(b.r-b.l-si(2)), uintptr(b.b-b.t-si(2)), 1)
-	pMoveWin.Call(findH, uintptr(b.r-si(16)-si(220)), uintptr(b.t+si(14)), uintptr(si(220)), uintptr(si(26)), 1)
+	pMoveWin.Call(findH, uintptr(b.r-si(292)), uintptr(b.t+si(14)), uintptr(si(220)), uintptr(si(26)), 1)
+	if emptyH != 0 {
+		w := b.r - b.l - si(48)
+		if w > si(360) {
+			w = si(360)
+		}
+		pMoveWin.Call(emptyH, uintptr(b.l+si(24)), uintptr(b.t+si(58)), uintptr(w), uintptr(si(90)), 1)
+	}
 	fitColumns(i.r - i.l)
 }
 
@@ -752,16 +807,17 @@ func fitColumns(w int32) {
 	}
 }
 func bodyRect(w, h int32) rect {
-	return rc(sideW()+si(24), si(248), w-sideW()-si(48), h-si(248)-si(40)-si(16))
+	return layoutContent(w, h).body
 }
 
-var listCols = []int32{420, 112, 88, 60, 74, 160}
+var listCols = []int32{380, 100, 84, 76, 80, 150}
 var listColTitles = []string{"Model", "Quant", "Size", "Ctx", "Family", "Extras"}
 
 func fillList() {
 	uiMu.Lock()
 	ms := append([]Model(nil), uiModels...)
 	sel := selIdx
+	scan := scanning
 	uiMu.Unlock()
 	q := strings.ToLower(getT(findH))
 	shown = shown[:0]
@@ -770,6 +826,23 @@ func fillList() {
 			continue
 		}
 		shown = append(shown, i)
+	}
+	emptyText := ""
+	switch {
+	case scan:
+		emptyText = "Scanning model folders..."
+	case q != "":
+		emptyText = "No models match your search.\nTry clearing the filter or using a different name."
+	case len(ms) == 0:
+		emptyText = "No models found.\nAdd a GGUF file to one of the configured folders, then rescan."
+	}
+	if emptyH != 0 {
+		if emptyText == "" {
+			pShowWin.Call(emptyH, swHide)
+		} else {
+			setT(emptyH, emptyText)
+			pShowWin.Call(emptyH, swShow)
+		}
 	}
 	pSendMsg.Call(listH, lvmDelAll, 0, 0)
 	for row, i := range shown {
@@ -787,6 +860,7 @@ func fillList() {
 			lvSelect(int32(row))
 		}
 	}
+	pSendMsg.Call(listH, lvmSetItemHeight, ^uintptr(0), uintptr(si(42)))
 }
 func lvSub(i, col int32, s string) {
 	if s == "" {
@@ -810,6 +884,7 @@ func appendLog() {
 	text := strings.Join(ls, "\r\n") + "\r\n"
 	pSendMsg.Call(logH, emSetSel, ^uintptr(0), ^uintptr(0))
 	pSendMsg.Call(logH, emReplace, 0, uintptr(unsafe.Pointer(ptr(text))))
+	pSendMsg.Call(logH, 0x0115, 0x07, 0) // WM_VSCROLL, SB_BOTTOM
 }
 func fmtGB(gb float64) string {
 	if gb >= 1024 {
@@ -837,6 +912,9 @@ func clickMain(lp uintptr) {
 	pGetCliRc.Call(hwndMain, uintptr(unsafe.Pointer(&r)))
 	hdr, tabs := layoutMain(r.r, r.b)
 	for _, b := range append(hdr, tabs...) {
+		if b.id == idClearFilter && !clearVisible() {
+			continue
+		}
 		if !inBtn(b, x, y) {
 			continue
 		}
@@ -880,8 +958,13 @@ func clickMain(lp uintptr) {
 			if !copyText(fmt.Sprintf("http://127.0.0.1:%d/v1", port)) {
 				alert("Clipboard is busy - try again.")
 			}
+		case idClearFilter:
+			setT(findH, "")
+			fillList()
+			pSetFocus.Call(findH)
 		case idRescan:
 			uiMu.Lock()
+			scanning = true
 			scanInfo = "rescanning..."
 			uiMu.Unlock()
 			go func() {
@@ -925,6 +1008,13 @@ func wndMain(hwnd, m, wp, lp uintptr) uintptr {
 	case wmErase:
 		return 1
 	case wmSize:
+		var wr rect
+		pGetWinRc.Call(hwnd, uintptr(unsafe.Pointer(&wr)))
+		ow, oh := wr.r-wr.l, wr.b-wr.t
+		nw, nh := max32(ow, si(1000)), max32(oh, si(700))
+		if nw != ow || nh != oh {
+			pMoveWin.Call(hwnd, uintptr(wr.l), uintptr(wr.t), uintptr(nw), uintptr(nh), 1)
+		}
 		layoutChildren()
 		pInvalid.Call(hwnd, 0, 0)
 		return 0
@@ -1031,7 +1121,10 @@ func panel(hdc uintptr, r rect, rad int32, border, fill uintptr) {
 }
 
 // card is the TailAdmin panel: white fill, 1px gray-200 border, rounded corners.
-func card(hdc uintptr, r rect, rad int32) { panel(hdc, r, rad, brBorder, brCard) }
+func card(hdc uintptr, r rect, rad int32) {
+	roundRc(hdc, rc(r.l+si(1), r.t+si(2), r.r+si(2), r.b+si(2)), rad, brShadow)
+	panel(hdc, r, rad, brBorder, brCard)
+}
 
 // pill fills a fully rounded chip: badges, status pills, progress bars.
 func pill(hdc uintptr, r rect, br uintptr) { roundRc(hdc, r, (r.b-r.t)/2, br) }
@@ -1064,6 +1157,7 @@ func drawBtn(hdc uintptr, b btn, active, engineUp bool) {
 	case 3:
 		if active {
 			roundRc(hdc, b.r, rad, brSideAct)
+			roundRc(hdc, rc(b.r.l, b.r.t+si(10), b.r.l+si(3), b.r.b-si(10)), si(2), brAccent)
 		} else if hot {
 			roundRc(hdc, b.r, rad, brTrack)
 		}
@@ -1107,7 +1201,7 @@ func spark(hdc uintptr, r rect, his []float64, col uintptr) {
 			r.b - 2 - int32(v/mx*float64(r.b-r.t-4)),
 		}
 	}
-	pen, _, _ := pCreatePen.Call(0, 1, col)
+	pen, _, _ := pCreatePen.Call(0, 2, col)
 	old, _, _ := pSelectObj.Call(hdc, pen)
 	pPolyline.Call(hdc, uintptr(unsafe.Pointer(&pts[0])), uintptr(len(pts)))
 	pSelectObj.Call(hdc, old)
@@ -1115,12 +1209,18 @@ func spark(hdc uintptr, r rect, his []float64, col uintptr) {
 }
 func drawCard(hdc uintptr, r rect, title, big, sub string, frac float64, his []float64) {
 	card(hdc, r, si(20))
-	txt(hdc, title, rc(r.l+si(20), r.t+si(14), r.r-r.l-si(40), si(18)), colSub, hFontSub, dtSingle|dtEllip)
-	txt(hdc, big, rc(r.l+si(20), r.t+si(32), r.r-r.l-si(40), si(38)), colText, hFontBig, dtSingle|dtEllip)
-	if sub != "" {
-		txt(hdc, sub, rc(r.l+si(20), r.t+si(68), r.r-r.l-si(40), si(18)), colMuted, hFontSub, dtSingle|dtEllip)
+	ico := map[string]string{"CPU": "\uE950", "Memory": "\uE8F8", "GPU": "\uE7B8", "Generating": "\uE945", "Engine RAM": "\uE8D7"}[title]
+	if ico != "" {
+		ir := rc(r.r-si(38), r.t+si(14), si(24), si(24))
+		roundRc(hdc, ir, si(8), brAcc50)
+		txt(hdc, ico, ir, colAccent, hFontIcon, dtSingle|dtVCent|dtCenter)
 	}
-	track := rc(r.l+si(20), r.t+si(90), r.r-r.l-si(40), si(8))
+	txt(hdc, title, rc(r.l+si(20), r.t+si(16), r.r-r.l-si(70), si(18)), colSub, hFontSub, dtSingle|dtEllip)
+	txt(hdc, big, rc(r.l+si(20), r.t+si(32), r.r-r.l-si(40), si(34)), colText, hFontBig, dtSingle|dtEllip)
+	if sub != "" {
+		txt(hdc, sub, rc(r.l+si(20), r.t+si(66), r.r-r.l-si(40), si(18)), colMuted, hFontSub, dtSingle|dtEllip)
+	}
+	track := rc(r.l+si(20), r.t+si(88), r.r-r.l-si(40), si(8))
 	pill(hdc, track, brTrack)
 	if frac > 1 {
 		frac = 1
@@ -1128,7 +1228,7 @@ func drawCard(hdc uintptr, r rect, title, big, sub string, frac float64, his []f
 	if frac > 0.01 {
 		pill(hdc, rc(track.l, track.t, int32(float64(track.r-track.l)*frac), track.b-track.t), brAccent)
 	}
-	spark(hdc, rc(r.l+si(20), r.t+si(100), r.r-r.l-si(40), si(14)), his, colAccent)
+	spark(hdc, rc(r.l+si(20), r.t+si(98), r.r-r.l-si(40), si(14)), his, colAccent)
 }
 func paintMainWnd(hwnd uintptr) uintptr {
 	var ps paintps
@@ -1166,6 +1266,7 @@ func paintScene(hdc uintptr, w, h int32) {
 	total := len(uiModels)
 	uiMu.Unlock()
 	side := sideW()
+	cl := layoutContent(w, h)
 	sbh := si(40)
 	hdrH := si(64)
 	// sidebar: white panel, 1px right border, brand mark + menu label
@@ -1190,7 +1291,7 @@ func paintScene(hdc uintptr, w, h int32) {
 	st, fg, bg := "", colSub, brTrack
 	switch s.phase {
 	case "ready":
-		st, fg, bg = "ready on :"+fmt.Sprint(s.port), colOk, brOk50
+		st, fg, bg = "ready :"+fmt.Sprint(s.port), colOk, brOk50
 		if s.model != "" {
 			st += "  ·  " + shortModel(s.model)
 		}
@@ -1207,8 +1308,8 @@ func paintScene(hdc uintptr, w, h int32) {
 		}
 	}
 	pr := rc(side+si(232), si(22), si(340), si(24))
-	// clamp so the pill ends before the header buttons (464px with the avatar)
-	if lim := w - si(48) - si(476) - pr.l; pr.r-pr.l > lim {
+	// clamp so the pill ends before the header buttons (444px with the avatar)
+	if lim := w - si(410) - pr.l; pr.r-pr.l > lim {
 		pr.r = pr.l + max32(si(60), lim)
 	}
 	pill(hdc, pr, bg)
@@ -1223,6 +1324,9 @@ func paintScene(hdc uintptr, w, h int32) {
 		drawBtn(hdc, b, b.id == idTabM+curTab, s.up)
 	}
 	for _, b := range hdr {
+		if b.id == idClearFilter && !clearVisible() {
+			continue
+		}
 		drawBtn(hdc, b, false, s.up)
 	}
 	// engine card pinned to the bottom of the sidebar
@@ -1255,8 +1359,6 @@ func paintScene(hdc uintptr, w, h int32) {
 		}
 		txt(hdc, hint, rc(ec.l+si(14), ec.t+si(78), ec.r-ec.l-si(28), si(16)), colMuted, hFontSub, dtSingle|dtEllip)
 	}
-	n := int32(5)
-	cw := (w - side - si(48) - 4*si(12)) / n
 	cards := []struct {
 		t, b, sub string
 		frac      float64
@@ -1274,7 +1376,7 @@ func paintScene(hdc uintptr, w, h int32) {
 		cards[4].frac = s.engGB / maxF(s.ramTot, 1)
 	}
 	for i, c := range cards {
-		drawCard(hdc, rc(side+si(24)+int32(i)*(cw+si(12)), si(80), cw, si(120)), c.t, c.b, c.sub, c.frac, c.his)
+		drawCard(hdc, cl.cards[i], c.t, c.b, c.sub, c.frac, c.his)
 	}
 	if len(s.disks) > 0 {
 		dw := (w - side - si(48)) / int32(len(s.disks))
@@ -1282,10 +1384,10 @@ func paintScene(hdc uintptr, w, h int32) {
 			x := side + si(24) + int32(i)*dw
 			used := maxF(dk.tot-dk.free, 0) / maxF(dk.tot, 1)
 			txt(hdc, fmt.Sprintf("%s   %s free of %s", dk.name, fmtGB(dk.free), fmtGB(dk.tot)),
-				rc(x, si(212), dw-si(16), si(16)), colSub, hFontSub, dtSingle|dtEllip)
-			pill(hdc, rc(x, si(232), dw-si(16), si(6)), brTrack)
+				rc(x, cl.diskY+si(2), dw-si(16), si(16)), colSub, hFontSub, dtSingle|dtEllip)
+			pill(hdc, rc(x, cl.diskY+si(22), dw-si(16), si(6)), brTrack)
 			if used > 0.01 {
-				pill(hdc, rc(x, si(232), int32(float64(dw-si(16))*used), si(6)), brAccent)
+				pill(hdc, rc(x, cl.diskY+si(22), int32(float64(dw-si(16))*used), si(6)), brAccent)
 			}
 		}
 	}
@@ -1297,6 +1399,9 @@ func paintScene(hdc uintptr, w, h int32) {
 			title = fmt.Sprintf("Models  (%d of %d)", len(shown), total)
 		}
 		txt(hdc, title, rc(b.l+si(16), b.t, si(300), si(48)), colText, hFontBold, dtSingle|dtVCent|dtEllip)
+	} else {
+		txt(hdc, "Engine log", rc(b.l+si(16), b.t, si(100), si(48)), colText, hFontBold, dtSingle|dtVCent|dtEllip)
+		txt(hdc, "stdout / stderr", rc(b.l+si(110), b.t+si(14), si(150), si(18)), colMuted, hFontSub, dtSingle)
 	}
 	fillRc(hdc, rc(side, h-sbh, w-side, sbh), brBg)
 	fillRc(hdc, rc(side, h-sbh, w-side, 1), brBorder)
@@ -1342,7 +1447,8 @@ type dlgT struct {
 	ed    map[string]uintptr
 	cb    map[string]uintptr
 	cbopt map[string][]string
-	m     Model // set for the model settings dialog
+	m     Model                // set for the model settings dialog
+	paint func(uintptr, *dlgT) // parent-owned background decoration
 }
 
 var dlgLaunch, dlgSet, dlgModel *dlgT
@@ -1365,6 +1471,21 @@ func mkDlg(class, title string, w, h int32, proc uintptr) uintptr {
 func lbl(text string, x, y, w int32, parent uintptr) uintptr {
 	h := createChild("STATIC", text, wsChild|wsVisible, si(x), si(y), si(w), si(20), parent)
 	pSendMsg.Call(h, wmSetFont, hFont, 1)
+	return h
+}
+func section(text string, x, y, w int32, parent uintptr) uintptr {
+	h := createChild("STATIC", text, wsChild|wsVisible, si(x), si(y), si(w), si(18), parent)
+	pSendMsg.Call(h, wmSetFont, hFontBold, 1)
+	return h
+}
+func hint(text string, x, y, w int32, parent uintptr) uintptr {
+	h := createChild("STATIC", text, wsChild|wsVisible, si(x), si(y), si(w), si(16), parent)
+	pSendMsg.Call(h, wmSetFont, hFontSub, 1)
+	return h
+}
+func titleLbl(text string, x, y, w int32, parent uintptr) uintptr {
+	h := createChild("STATIC", text, wsChild|wsVisible, si(x), si(y), si(w), si(28), parent)
+	pSendMsg.Call(h, wmSetFont, hFontTitle, 1)
 	return h
 }
 func edt(val string, x, y, w, h int32, parent uintptr, multi bool) uintptr {
@@ -1471,7 +1592,13 @@ func openLaunch() {
 	form := launchForm()
 	dlgLaunch = &dlgT{ed: map[string]uintptr{}, cb: map[string]uintptr{}}
 	d := dlgLaunch
-	d.hwnd = mkDlg("gufoDeskLaunch", "Launch engine", 700, 600, 0)
+	d.hwnd = mkDlg("gufoDeskLaunch", "Launch engine", 720, 700, 0)
+	d.paint = func(hdc uintptr, d *dlgT) {
+		panel(hdc, rc(si(20), si(66), si(680), si(104)), si(16), brBorder, brCard)
+		panel(hdc, rc(si(20), si(180), si(680), si(100)), si(16), brBorder, brCard)
+		panel(hdc, rc(si(20), si(290), si(680), si(132)), si(16), brBorder, brCard)
+		panel(hdc, rc(si(20), si(432), si(680), si(164)), si(16), brBorder, brCard)
+	}
 	g := func(k string) string {
 		v := form[k]
 		if k == "speculative" && v == "" {
@@ -1488,53 +1615,58 @@ func openLaunch() {
 		}
 		return v
 	}
-	lbl("Model (.gguf)", 16, 18, 140, d.hwnd)
-	d.ed["model"] = edt(g("model"), 160, 16, 464, 24, d.hwnd, false)
-	lbl("Served model name", 16, 50, 140, d.hwnd)
-	d.ed["servedName"] = edt(g("servedName"), 160, 48, 464, 24, d.hwnd, false)
-	lbl("Port", 16, 82, 60, d.hwnd)
-	d.ed["port"] = edt(g("port"), 160, 80, 90, 24, d.hwnd, false)
-	lbl("Context", 290, 82, 80, d.hwnd)
-	d.ed["context"] = edt(g("context"), 376, 80, 110, 24, d.hwnd, false)
-	lbl("Think", 16, 114, 140, d.hwnd)
-	d.cb["think"] = combo(160, 112, 140, d.hwnd)
-	cbFill(d.cb["think"], thinkOpts, g("think"))
-	lbl("Reasoning effort", 330, 114, 120, d.hwnd)
-	d.cb["reasoningEffort"] = combo(460, 112, 164, d.hwnd)
-	cbFill(d.cb["reasoningEffort"], effOpts, g("reasoningEffort"))
-	lbl("Speculative", 16, 146, 140, d.hwnd)
-	d.cb["speculative"] = combo(160, 144, 140, d.hwnd)
-	cbFill(d.cb["speculative"], specLbls, g("speculative"))
-	lbl("MTP model (draft)", 330, 146, 120, d.hwnd)
-	d.ed["mtpModel"] = edt(g("mtpModel"), 460, 144, 164, 24, d.hwnd, false)
-	lbl("Vision (mmproj)", 16, 178, 140, d.hwnd)
-	d.ed["mmproj"] = edt(g("mmproj"), 160, 176, 464, 24, d.hwnd, false)
-	lbl("Bind host", 16, 210, 140, d.hwnd)
-	d.cb["host"] = combo(160, 208, 140, d.hwnd)
+	titleLbl("Start a model server", 24, 12, 500, d.hwnd)
+	hint("Select a GGUF model and tune the server before starting.", 24, 42, 650, d.hwnd)
+	section("Model", 36, 78, 120, d.hwnd)
+	lbl("Model (.gguf)", 36, 106, 120, d.hwnd)
+	d.ed["model"] = edt(g("model"), 156, 104, 470, 26, d.hwnd, false)
+	lbl("Served model name", 36, 138, 120, d.hwnd)
+	d.ed["servedName"] = edt(g("servedName"), 156, 136, 470, 26, d.hwnd, false)
+	section("Server", 36, 192, 120, d.hwnd)
+	lbl("Port", 36, 222, 80, d.hwnd)
+	d.ed["port"] = edt(g("port"), 156, 220, 100, 26, d.hwnd, false)
+	lbl("Context", 300, 222, 80, d.hwnd)
+	d.ed["context"] = edt(g("context"), 380, 220, 110, 26, d.hwnd, false)
+	lbl("Sessions", 36, 250, 80, d.hwnd)
+	d.ed["sessions"] = edt(g("sessions"), 156, 248, 100, 26, d.hwnd, false)
+	lbl("Bind host", 300, 250, 80, d.hwnd)
+	d.cb["host"] = combo(380, 248, 110, d.hwnd)
 	cbFill(d.cb["host"], hostOpts, g("host"))
-	lbl("Sessions", 330, 210, 120, d.hwnd)
-	d.ed["sessions"] = edt(g("sessions"), 460, 208, 164, 24, d.hwnd, false)
-	lbl("Draft tokens", 16, 242, 140, d.hwnd)
-	d.ed["draftTokens"] = edt(g("draftTokens"), 160, 240, 140, 24, d.hwnd, false)
-	lbl("MTP policy", 330, 242, 120, d.hwnd)
-	d.cb["mtpPolicy"] = combo(460, 240, 164, d.hwnd)
+	section("Generation", 36, 302, 120, d.hwnd)
+	lbl("Think", 36, 332, 80, d.hwnd)
+	d.cb["think"] = combo(156, 330, 140, d.hwnd)
+	cbFill(d.cb["think"], thinkOpts, g("think"))
+	lbl("Reasoning effort", 330, 332, 110, d.hwnd)
+	d.cb["reasoningEffort"] = combo(440, 330, 160, d.hwnd)
+	cbFill(d.cb["reasoningEffort"], effOpts, g("reasoningEffort"))
+	lbl("Speculative", 36, 360, 100, d.hwnd)
+	d.cb["speculative"] = combo(156, 358, 140, d.hwnd)
+	cbFill(d.cb["speculative"], specLbls, g("speculative"))
+	lbl("MTP model (draft)", 330, 360, 110, d.hwnd)
+	d.ed["mtpModel"] = edt(g("mtpModel"), 440, 358, 160, 26, d.hwnd, false)
+	lbl("Vision (mmproj)", 36, 388, 110, d.hwnd)
+	d.ed["mmproj"] = edt(g("mmproj"), 156, 386, 470, 26, d.hwnd, false)
+	section("Advanced", 36, 444, 120, d.hwnd)
+	lbl("Draft tokens", 36, 474, 100, d.hwnd)
+	d.ed["draftTokens"] = edt(g("draftTokens"), 156, 472, 100, 26, d.hwnd, false)
+	lbl("MTP policy", 300, 474, 90, d.hwnd)
+	d.cb["mtpPolicy"] = combo(390, 472, 110, d.hwnd)
 	cbFill(d.cb["mtpPolicy"], polLbls, g("mtpPolicy"))
-	lbl("Extra flags - appended verbatim, e.g. --temperature 0.7 --top-p 0.8", 16, 274, 660, d.hwnd)
-	d.ed["extra"] = edt(g("extra"), 16, 296, 660, 150, d.hwnd, true)
-	lbl("Template - pick to load, type a new name and Save to store the form above", 16, 450, 660, d.hwnd)
-	d.cb["tpl"] = createChild("COMBOBOX", "", wsChild|wsVisible|0x0002|wsVScroll|wsTabStop, si(160), si(468), si(260), si(200), d.hwnd)
+	lbl("Extra flags - appended verbatim, e.g. --temperature 0.7 --top-p 0.8", 36, 502, 500, d.hwnd)
+	d.ed["extra"] = edt(g("extra"), 36, 522, 640, 52, d.hwnd, true)
+	hint("Engine defaults apply unless you set a value.", 36, 580, 500, d.hwnd)
+	section("Templates", 20, 604, 70, d.hwnd)
+	d.cb["tpl"] = createChild("COMBOBOX", "", wsChild|wsVisible|0x0002|wsVScroll|wsTabStop, si(100), si(600), si(220), si(26), d.hwnd)
 	pSendMsg.Call(d.cb["tpl"], wmSetFont, hFont, 1)
 	refillTpl(d)
-	txtHint := "Every flag of 'gufo serve llm --help' can go in the box above; the fields above are the common ones."
-	lbl(txtHint, 16, 494, 660, d.hwnd)
 	d.btns = []btn{
-		{drc(700-14-200, 522, 92, 28), dLaunchAct, "Launch", 1},
-		{drc(700-14-100, 522, 86, 28), dCancel, "Cancel", 0},
-		{drc(628, 16, 52, 22), dBrModel, "...", 0},
-		{drc(628, 144, 52, 22), dBrMtp, "...", 0},
-		{drc(628, 176, 52, 22), dBrVis, "...", 0},
-		{drc(430, 466, 70, 22), dTplSave, "Save", 0},
-		{drc(506, 466, 70, 22), dTplDel, "Delete", 0},
+		{drc(610, 632, 100, 30), dLaunchAct, "Launch", 1},
+		{drc(520, 632, 86, 30), dCancel, "Cancel", 0},
+		{drc(632, 104, 44, 26), dBrModel, "...", 0},
+		{drc(608, 358, 44, 26), dBrMtp, "...", 0},
+		{drc(632, 386, 44, 26), dBrVis, "...", 0},
+		{drc(330, 600, 70, 26), dTplSave, "Save", 0},
+		{drc(408, 600, 70, 26), dTplDel, "Delete", 0},
 	}
 	pEnableWin.Call(hwndMain, 0)
 	pShowWin.Call(d.hwnd, swShow)
@@ -1706,6 +1838,9 @@ func paintDlg(hwnd uintptr, d *dlgT) uintptr {
 	old, _, _ := pSelectObj.Call(mem, bmp)
 	fillRc(mem, rc(0, 0, r.r, r.b), brBg)
 	if d != nil {
+		if d.paint != nil {
+			d.paint(mem, d)
+		}
 		for _, b := range d.btns {
 			drawBtn(mem, b, false, false)
 		}
@@ -1728,6 +1863,9 @@ func wndLaunch(hwnd, m, wp, lp uintptr) uintptr {
 			applyTemplate(strings.TrimSpace(getT(dlgLaunch.cb["tpl"])))
 			return 0
 		}
+		if lp == dlgLaunch.ed["extra"] && wp>>16 == 0x300 {
+			return 0
+		}
 		switch int(wp & 0xffff) {
 		case 1:
 			saveLaunchForm()
@@ -1737,7 +1875,14 @@ func wndLaunch(hwnd, m, wp, lp uintptr) uintptr {
 		return 0
 	case wmKeyDown:
 		if wp == 13 {
-			saveLaunchForm()
+			if lp != dlgLaunch.ed["extra"] {
+				saveLaunchForm()
+			}
+			return 0
+		}
+		if wp == 27 {
+			closeLaunch()
+			return 0
 		}
 		return 0
 	case wmClose:
@@ -1767,18 +1912,27 @@ func openSettings() {
 	setMu.Unlock()
 	dlgSet = &dlgT{ed: map[string]uintptr{}}
 	d := dlgSet
-	d.hwnd = mkDlg("gufoDeskSet", "Settings", 700, 300, 0)
-	lbl("Engine (gufo.exe)", 16, 18, 140, d.hwnd)
-	d.ed["engine"] = edt(eng, 160, 16, 464, 24, d.hwnd, false)
-	lbl("TheRock bin dir", 16, 50, 140, d.hwnd)
-	d.ed["rock"] = edt(rock, 160, 48, 464, 24, d.hwnd, false)
-	lbl("Extra model dirs - one per line, scanned for .gguf", 16, 82, 500, d.hwnd)
-	d.ed["dirs"] = edt(dirs, 16, 104, 660, 100, d.hwnd, true)
+	d.hwnd = mkDlg("gufoDeskSet", "Settings", 720, 420, 0)
+	d.paint = func(hdc uintptr, d *dlgT) {
+		panel(hdc, rc(si(20), si(76), si(680), si(96)), si(16), brBorder, brCard)
+		panel(hdc, rc(si(20), si(182), si(680), si(132)), si(16), brBorder, brCard)
+	}
+	titleLbl("Settings", 24, 12, 500, d.hwnd)
+	hint("Configure engine paths and model locations.", 24, 42, 650, d.hwnd)
+	section("Engine", 36, 88, 120, d.hwnd)
+	lbl("Engine (gufo.exe)", 36, 118, 120, d.hwnd)
+	d.ed["engine"] = edt(eng, 156, 116, 480, 26, d.hwnd, false)
+	lbl("TheRock bin dir", 36, 150, 120, d.hwnd)
+	d.ed["rock"] = edt(rock, 156, 148, 480, 26, d.hwnd, false)
+	section("Model folders", 36, 194, 160, d.hwnd)
+	hint("One directory per line; subdirectories are scanned for .gguf files.", 36, 222, 500, d.hwnd)
+	d.ed["dirs"] = edt(dirs, 36, 246, 640, 48, d.hwnd, true)
+	hint("Paths are saved locally on this machine.", 36, 296, 500, d.hwnd)
 	d.btns = []btn{
-		{drc(700-14-200, 224, 92, 28), dSave, "Save", 1},
-		{drc(700-14-100, 224, 86, 28), dCancel2, "Cancel", 0},
-		{drc(628, 16, 52, 22), dBrEng, "...", 0},
-		{drc(628, 48, 52, 22), dBrRock, "...", 0},
+		{drc(610, 320, 100, 30), dSave, "Save", 1},
+		{drc(520, 320, 86, 30), dCancel2, "Cancel", 0},
+		{drc(644, 116, 44, 26), dBrEng, "...", 0},
+		{drc(644, 148, 44, 26), dBrRock, "...", 0},
 	}
 	pEnableWin.Call(hwndMain, 0)
 	pShowWin.Call(d.hwnd, swShow)
@@ -1837,7 +1991,14 @@ func wndSet(hwnd, m, wp, lp uintptr) uintptr {
 		return 0
 	case wmKeyDown:
 		if wp == 13 {
-			doSave()
+			if lp != dlgSet.ed["dirs"] {
+				doSave()
+			}
+			return 0
+		}
+		if wp == 27 {
+			closeSet()
+			return 0
 		}
 		return 0
 	case wmClose:
@@ -1872,19 +2033,23 @@ func openModelSet() {
 	uiMu.Unlock()
 	dlgModel = &dlgT{ed: map[string]uintptr{}, m: m}
 	d := dlgModel
-	d.hwnd = mkDlg("gufoDeskModel", "Model settings", 560, 216, 0)
-	lbl(m.Name, 16, 14, 524, d.hwnd)
+	d.hwnd = mkDlg("gufoDeskModel", "Model settings", 620, 280, 0)
+	d.paint = func(hdc uintptr, d *dlgT) {
+		panel(hdc, rc(si(20), si(76), si(580), si(116)), si(16), brBorder, brCard)
+	}
+	titleLbl(m.Name, 24, 12, 560, d.hwnd)
+	hint("Override the context window for this model.", 24, 42, 540, d.hwnd)
 	nat := "has no native context stored"
 	if m.Ctx > 0 {
 		nat = "native context " + fmtCtx(m.Ctx)
 	}
-	lbl("Model "+nat+". An override wins over it and over the default Context field.", 16, 42, 524, d.hwnd)
-	lbl("Context override", 16, 76, 100, d.hwnd)
-	d.ed["ctx"] = edt(ctxOverride(m.Path), 122, 74, 160, 24, d.hwnd, false)
-	lbl("Empty clears the override. 0 or native keeps the GGUF value.", 16, 106, 524, d.hwnd)
+	hint("Model "+nat+". An override wins over it and over the default Context field.", 36, 88, 540, d.hwnd)
+	hint("Leave empty to use engine defaults. Enter 0 or native to use the GGUF value.", 36, 112, 540, d.hwnd)
+	lbl("Context override", 36, 160, 120, d.hwnd)
+	d.ed["ctx"] = edt(ctxOverride(m.Path), 160, 158, 180, 26, d.hwnd, false)
 	d.btns = []btn{
-		{drc(560-14-200, 148, 92, 28), dMSSave, "Save", 1},
-		{drc(560-14-100, 148, 86, 28), dCancel3, "Cancel", 0},
+		{drc(510, 210, 100, 30), dMSSave, "Save", 1},
+		{drc(420, 210, 86, 30), dCancel3, "Cancel", 0},
 	}
 	pEnableWin.Call(hwndMain, 0)
 	pShowWin.Call(d.hwnd, swShow)
@@ -1957,6 +2122,11 @@ func wndModel(hwnd, m, wp, lp uintptr) uintptr {
 	case wmKeyDown:
 		if wp == 13 {
 			doMSave()
+			return 0
+		}
+		if wp == 27 {
+			closeModelSet()
+			return 0
 		}
 		return 0
 	case wmClose:
@@ -2077,7 +2247,14 @@ func allBtns() []btn {
 	var r rect
 	pGetCliRc.Call(hwndMain, uintptr(unsafe.Pointer(&r)))
 	hdr, tabs := layoutMain(r.r, r.b)
-	return append(hdr, tabs...)
+	out := make([]btn, 0, len(hdr)+len(tabs))
+	for _, b := range hdr {
+		if b.id == idClearFilter && !clearVisible() {
+			continue
+		}
+		out = append(out, b)
+	}
+	return append(out, tabs...)
 }
 func hotset(id int) {
 	if id != hotID {
@@ -2217,6 +2394,7 @@ func doSave() {
 	saveSettings()
 	closeSet()
 	uiMu.Lock()
+	scanning = true
 	scanInfo = "rescanning..."
 	uiMu.Unlock()
 	go func() {

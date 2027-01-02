@@ -125,14 +125,18 @@ std::unique_ptr<NgramTable> NgramTable::Open(
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
   std::unique_ptr<NgramTable> t(new NgramTable());
   // Unsloth swaps this table between BF16, Q8_0 and IQ4_NL (engram/ in the
-  // UD repo); Q8_0 is also what UD-Q5_K_XL and UD-Q6_K_XL bundle.
-  const bool block32 =
-      type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ8_0;
+  // UD repo); Q8_0 is also what UD-Q5_K_XL and UD-Q6_K_XL bundle. Other
+  // converters emit Q4_0.
+  const bool block32 = type == core::GgmlType::kIQ4_NL ||
+                       type == core::GgmlType::kQ4_0 ||
+                       type == core::GgmlType::kQ8_0;
   const std::size_t block = block32 ? 32 : 1;
   const std::size_t block_bytes =
-      type == core::GgmlType::kIQ4_NL ? 18 : (block32 ? 34 : 2);
-  if ((type != core::GgmlType::kIQ4_NL && type != core::GgmlType::kQ8_0 &&
-       type != core::GgmlType::kBF16) ||
+      (type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ4_0)
+          ? 18
+          : (block32 ? 34 : 2);
+  if ((type != core::GgmlType::kIQ4_NL && type != core::GgmlType::kQ4_0 &&
+       type != core::GgmlType::kQ8_0 && type != core::GgmlType::kBF16) ||
       row_dim == 0 || row_dim % block != 0) {
     if (error_msg != nullptr) {
       *error_msg = "unsupported n-gram table format";
@@ -186,6 +190,8 @@ std::unique_ptr<NgramTable> NgramTable::Open(
 void NgramTable::DecodeRow(const std::uint8_t* src, float* dst) const {
   if (type_ == core::GgmlType::kIQ4_NL) {
     gufo::quant::DequantizeIQ4_NL(src, dst, row_dim_);
+  } else if (type_ == core::GgmlType::kQ4_0) {
+    gufo::quant::DequantizeQ4_0(src, dst, row_dim_);
   } else if (type_ == core::GgmlType::kQ8_0) {
     gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
   } else {

@@ -420,6 +420,59 @@ void TestQ8Rows() {
   std::filesystem::remove(path);
 }
 
+// The Q4_0 table that Agnes-3.1-Flash ships uses the same five-block geometry.
+void TestQ4Rows() {
+  const auto path =
+      std::filesystem::temp_directory_path() / "qwen38_ngram_q40.bin";
+  constexpr std::uint32_t dim = 160;
+  constexpr std::uint32_t rows = 5;
+  constexpr std::uint64_t offset = 4096 + 90;
+  {
+    std::ofstream file(path, std::ios::binary);
+    file.seekp(offset);
+    for (std::uint32_t row = 0; row < rows; ++row) {
+      for (std::uint32_t block = 0; block < dim / 32; ++block) {
+        const std::uint16_t scale = 0x3800;  // 0.5, exact
+        file.write(reinterpret_cast<const char*>(&scale), sizeof(scale));
+        for (std::uint32_t i = 0; i < 16; ++i) {
+          const auto low = static_cast<std::uint8_t>((row + block + i) % 16);
+          const auto high =
+              static_cast<std::uint8_t>((row + block + i + 7) % 16);
+          file.put(static_cast<char>(low | (high << 4)));
+        }
+      }
+    }
+    Check(file.good(), "Q4_0 fixture written");
+  }
+  std::string error;
+  auto table =
+      OpenTable(path, offset, rows, dim, gufo::core::GgmlType::kQ4_0, &error);
+  Check(table != nullptr, error.c_str());
+  if (table) {
+    const auto gather = [&](std::span<const std::uint32_t> ids) {
+      std::vector<float> out(ids.size() * dim, -123.0F);
+      Check(table->Read(ids, out), "Q4_0 gather completes");
+      for (std::size_t i = 0; i < ids.size(); ++i) {
+        for (std::uint32_t col = 0; col < dim; ++col) {
+          const std::uint32_t lane = col % 16;
+          const std::uint32_t high = col % 32 >= 16 ? 7 : 0;
+          const int q =
+              static_cast<int>((ids[i] + col / 32 + lane + high) % 16);
+          Check(out[i * dim + col] == 0.5F * static_cast<float>(q - 8),
+                "Q4_0 exact decoded value");
+        }
+      }
+    };
+    const std::array<std::uint32_t, 5> warm{0, 4, 2, 4, 0};
+    gather(warm);
+    gather(warm);
+    const std::array<std::uint32_t, 3> mixed{4, 1, 3};
+    gather(mixed);
+  }
+  table.reset();
+  std::filesystem::remove(path);
+}
+
 // Widely spaced rows exercise cache eviction, including simultaneous readers
 // whose compressed rows map to the same bounded-cache slot.
 void TestDistantRows() {
@@ -516,6 +569,7 @@ int main() {
   TestTable();
   TestQuantizedRows();
   TestQ8Rows();
+  TestQ4Rows();
   TestDistantRows();
   if (failures != 0) {
     std::fprintf(stderr, "%d failures\n", failures);

@@ -91,9 +91,12 @@ public:
   }
   [[nodiscard]] TokenId GetBosTokenId() const noexcept { return bos_token_id_; }
   [[nodiscard]] TokenId GetPadTokenId() const noexcept { return pad_token_id_; }
+  [[nodiscard]] bool IsQwen4() const noexcept { return qwen4_; }
+  [[nodiscard]] bool IsAgnes() const noexcept { return agnes_; }
   [[nodiscard]] bool IsStopToken(TokenId token) const noexcept {
     return token != kInvalidTokenId &&
-           (token == eos_token_id_ || token == endoftext_token_id_);
+           (token == eos_token_id_ || token == endoftext_token_id_ ||
+            (qwen4_ && token == pad_token_id_));
   }
 
   [[nodiscard]] std::optional<TokenId> FindSpecialToken(
@@ -145,6 +148,8 @@ private:
   PreTokenizer pre_tokenizer_{PreTokenizer::kNone};
   /// Qwen4 reads a whole pre-tokenized piece as one token before BPE.
   bool ignore_merges_{false};
+  bool qwen4_{false};
+  bool agnes_{false};
 };
 
 }  // namespace gufo::tokenization

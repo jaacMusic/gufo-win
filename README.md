@@ -16,8 +16,9 @@ zip you unpack and run. Port details live in
 Qwen3.8-Flash-Next (text and images), Qwen4-35B-A3B (text) and
 Muse-Glimmer-1.5-30B (text). Flash-Next and Qwen4 run adaptive MTP
 speculative decoding; Muse-Glimmer runs DFlash2. The launcher also serves
-Qwen3.8-27B and Qwen3.6-35B-A3B. Everything else is documented under
-[docs/models](docs/models/README.md) but not validated here.
+Qwen3.8-27B, Qwen3.6-35B-A3B and Agnes-3.1-Flash (text and images). Everything
+else is documented under [docs/models](docs/models/README.md) but not
+validated here.
 
 ## Headline results
 
@@ -164,6 +165,18 @@ available through `--loop-adapter` and `--loop-passes`
 
 Guides: [model](docs/models/qwen4-35b-a3b/README.md) ·
 [benchmarks](docs/models/qwen4-35b-a3b/BENCHMARKS.md).
+
+### Agnes-3.1-Flash
+
+| Model | Inference modes | Hugging Face weights |
+| --- | --- | --- |
+| Agnes-3.1-Flash | Q4, images, AR | Preyazz [Q4_K_M + mmproj](https://huggingface.co/Preyazz/Agnes-3.1-Flash-GGUF) |
+
+A hybrid recurrent/QSA mixture-of-experts text and image model on the same
+`qwen4exp` executor as Qwen4-35B-A3B, with 48 trunk layers and a single-file
+Q4_K_M checkpoint plus an optional BF16 vision projector. It has no separate
+MTP sidecar, so it decodes autoregressively. Guide:
+[docs/models/agnes-3.1-flash/README.md](docs/models/agnes-3.1-flash/README.md).
 
 ### Muse-Glimmer-1.5-30B
 
