@@ -974,6 +974,7 @@ void TestQwenToolBoundariesAndSchema() {
         const auto response =
             gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
         Expect(response.status == 200, "tool boundary request succeeds");
+        std::string wire = response.body;
         std::vector<Value> calls;
         if (!stream) {
           const auto output = gufo::json::parse(response.body);
@@ -984,6 +985,7 @@ void TestQwenToolBoundariesAndSchema() {
         } else {
           std::string output;
           response.streaming_body([&](std::string_view part) {
+            wire += part;
             output += part;
             return true;
           });
@@ -1010,6 +1012,10 @@ void TestQwenToolBoundariesAndSchema() {
           }
         }
         Expect(calls.size() == item.calls, "only complete tool calls emitted");
+        if (item.calls == 0)
+          Expect(wire.find("<tool_call>") == std::string::npos &&
+                     wire.find("</tool_call>") == std::string::npos,
+                 "rejected tool markup is not emitted as content");
         if (!calls.empty())
           Expect(calls.back().find("function")->member_str("arguments") ==
                      item.argument,

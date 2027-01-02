@@ -1463,17 +1463,14 @@ ParsedGeneration ParseGeneration(
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });
     });
-    // An explicit stop can interrupt a call before its closing tags. Keep
-    // complete calls, but do not expose an unfinished call as ordinary text.
-    if (!parsed.tool_calls.empty() || !enforce_required) {
-      // The newline a model writes between or after its calls is layout, not
-      // a reply: a turn of parallel calls would otherwise carry "\n" (#676).
-      parsed.text =
-          Trim(text_before_tools).empty() && !parsed.tool_calls.empty()
-              ? ""
-              : text_before_tools;
-      parsed.hide_tool_markup = true;
-    }
+    // Keep complete calls, but never expose rejected or interrupted call
+    // markup as ordinary text.
+    // The newline a model writes between or after its calls is layout, not
+    // a reply: a turn of parallel calls would otherwise carry "\n" (#676).
+    parsed.text = Trim(text_before_tools).empty() && !parsed.tool_calls.empty()
+                      ? ""
+                      : text_before_tools;
+    parsed.hide_tool_markup = true;
   }
   if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
       parsed.tool_calls.empty())
