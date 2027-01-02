@@ -80,6 +80,7 @@ void AllocateBuffer(T*& pointer, std::size_t elements) {
 
 /// Widest proposal block; BF16 context injection also uses sixteen rows.
 constexpr std::size_t kDFlashMaxSharedBatch = 8;
+constexpr std::size_t kDFlashMinMatrixRows = 32;
 
 void NormalizeAndRotateQK(float* query, float* key, const float* query_weight,
                           const float* key_weight,
@@ -262,8 +263,8 @@ void QwenDFlashGpuExecutor::Allocate() {
   if (block_size > kDFlashMaxSharedBatch) {
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle_));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle_, stream_));
-    hipblaslt_gemm_ = std::make_unique<HipblasLtGemm>();
   }
+  hipblaslt_gemm_ = std::make_unique<HipblasLtGemm>();
 
   // Attention only reads the sliding window. Preserve FP32 values and global
   // RoPE positions, but reuse physical slots as history advances.
@@ -318,17 +319,13 @@ void QwenDFlashGpuExecutor::Allocate() {
   allocate_scratch(d_selector_uniforms_, block_size);
   allocate_scratch(d_confidences_, block_size);
   allocate_scratch(d_out_token_, block_size);
-  if (block_size > kDFlashMaxSharedBatch)
-    allocate_scratch(d_bf16_input_, block_size * intermediate_size);
+  allocate_scratch(d_bf16_input_, std::max(block_size * intermediate_size,
+                                           injection_capacity_ * enc_in_dim));
 
   PrewarmBlockGemms();
 }
 
 void QwenDFlashGpuExecutor::PrewarmBlockGemms() {
-  if (hipblaslt_gemm_ == nullptr) {
-    return;
-  }
-
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
   const auto& df_cfg = model_->GetDFlashConfig();
@@ -366,6 +363,17 @@ void QwenDFlashGpuExecutor::PrewarmBlockGemms() {
       RunBlockGemm(weight, input, output, batch_size, output_size, input_size);
     }
   };
+
+  if (weights.fc_projection.data != nullptr) {
+    const std::size_t width = GetTargetFeaturesSize();
+    HIP_CHECK(hipMemsetAsync(d_target_features_, 0,
+                             injection_capacity_ * width * sizeof(float),
+                             stream_));
+    RunContextGemm(weights.fc_projection, d_target_features_, d_fused_features_,
+                   injection_capacity_, hidden_size, width);
+    RunContextGemm(layer.transformer.attn_k, d_fused_features_, d_k_block_,
+                   injection_capacity_, kv_dim, hidden_size);
+  }
 
   for (std::size_t block_count = 2; block_count <= df_cfg.block_size;
        ++block_count) {
@@ -488,6 +496,26 @@ void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
   }
 }
 
+void QwenDFlashGpuExecutor::RunContextGemm(const models::QwenTensorRef& weight,
+                                           const float* input, float* output,
+                                           std::size_t num_tokens,
+                                           std::size_t output_size,
+                                           std::size_t input_size) {
+  // Prompt rows use the matrix cores. Every scratch buffer holds a complete
+  // injection, so a shorter one runs at the same prewarmed shape and its
+  // surplus rows are ignored.
+  if (weight.type == core::GgmlType::kBF16 && weight.data != nullptr &&
+      num_tokens >= kDFlashMinMatrixRows) {
+    LaunchFloatToBfloat16(input, d_bf16_input_, num_tokens * input_size,
+                          stream_);
+    if (hipblaslt_gemm_->RunBf16(weight.data, d_bf16_input_, output,
+                                 injection_capacity_, output_size, input_size,
+                                 stream_))
+      return;
+  }
+  RunInjectGemm(weight, input, output, num_tokens, output_size, input_size);
+}
+
 void QwenDFlashGpuExecutor::Free() noexcept {
   for (auto*& ptr : d_injected_k_) {
     if (ptr != nullptr) {
@@ -604,9 +632,10 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
                              kv * sizeof(float),
       .temporary_scratch_bytes = scratch_elements * sizeof(float),
   };
-  if (block > kDFlashMaxSharedBatch)
-    usage.temporary_scratch_bytes +=
-        block * config.intermediate_size * sizeof(hip_bfloat16);
+  usage.temporary_scratch_bytes +=
+      std::max(block * config.intermediate_size,
+               injection * draft.target_layer_ids.size() * hidden) *
+      sizeof(hip_bfloat16);
   if (max_batch_width > 1 && config.head_dim <= 256)
     usage.temporary_scratch_bytes += BatchScratchBytes(
         model, max_batch_width * std::min<std::size_t>(block, max_context));
@@ -845,8 +874,8 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
   }
 
   // FC Projection & Norm
-  RunInjectGemm(weights.fc_projection, d_target_features_, d_fused_features_,
-                num_tokens, hidden_size, enc_in_dim);
+  RunContextGemm(weights.fc_projection, d_target_features_, d_fused_features_,
+                 num_tokens, hidden_size, enc_in_dim);
 
   LaunchBatchedRMSNorm(
       d_fused_features_, static_cast<const float*>(weights.fc_norm.data),
@@ -861,10 +890,10 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
   for (std::size_t i = 0; i < weights.layers.size(); ++i) {
     const auto& layer = weights.layers[i].transformer;
     if (layer.attn_k.data != nullptr && layer.attn_v.data != nullptr) {
-      RunInjectGemm(layer.attn_k, d_block_normed_, d_k_block_, num_tokens,
-                    kv_dim, hidden_size);
-      RunInjectGemm(layer.attn_v, d_block_normed_, d_v_block_, num_tokens,
-                    kv_dim, hidden_size);
+      RunContextGemm(layer.attn_k, d_block_normed_, d_k_block_, num_tokens,
+                     kv_dim, hidden_size);
+      RunContextGemm(layer.attn_v, d_block_normed_, d_v_block_, num_tokens,
+                     kv_dim, hidden_size);
     }
 
     if (layer.attn_k_norm.data != nullptr) {
